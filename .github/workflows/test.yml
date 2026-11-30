@@ -57,11 +57,14 @@ jobs:
           echo "XDG_RUNTIME_DIR=/run/user/$uid" >> "$GITHUB_ENV"
           echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" >> "$GITHUB_ENV"
           if [ "${{ matrix.containment }}" = auto ]; then echo "HOSTKIT_TEST_REQUIRE_CGROUP=1" >> "$GITHUB_ENV"; fi
+      # 临时：浏览器联调使用 pi-pane pi-version-policy 分支的 aa88bb7（支持 pi 1.7），合并前改回 pi-pane main 的合并提交。
+      # 协议副本仍与 8aeca04 比对，需要完整历史。
       - name: 取得固定版本的 pi-pane
         uses: actions/checkout@v4
         with:
           repository: PosvdM/pi-pane
-          ref: 8aeca0466d518034af2373c76ef05ced47744c05
+          ref: aa88bb7c3043408cb1d1c6e28913bbaa9ab737a4
+          fetch-depth: 0
           path: .pi-tmp-pane-api
           token: ${{ secrets.PANE_SOURCE_TOKEN || github.token }}
       - name: 构建 pi-pane（浏览器联调使用其服务端、前端和测试设施）
