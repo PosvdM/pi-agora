@@ -17,7 +17,7 @@
     "test": "node --test --test-concurrency=1 \"test/**/*.test.mjs\""
   },
   "dependencies": {
-    "pi-hostkit": "github:PosvdM/pi-hostkit#ebb76757038e622f7d12b4da0cf2091f8a3c89e9"
+    "pi-hostkit": "github:PosvdM/pi-hostkit#d3bbd73450eceee36bf49a41885e02e824418d2f"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",

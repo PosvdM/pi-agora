@@ -31,6 +31,9 @@ export default function (pi) {
   pi.registerCommand("driver-extension-error", { description: "测试扩展故障", handler() {
     throw new Error("受控扩展命令故障");
   } });
+  pi.registerCommand("driver-new-session", { description: "测试会话被替换（本扩展不取消替换）", async handler(_args, ctx) {
+    await ctx.newSession();
+  } });
   pi.registerCommand("driver-crash", { description: "测试进程异常退出", handler() {
     process.stderr.write("驱动崩溃诊断标记\n");
     process.exit(17);

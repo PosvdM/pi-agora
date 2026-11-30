@@ -5,6 +5,7 @@ import { Auth, type Connection, type RunPolicy } from "./auth.js";
 import { AgoraError, invalid, text, object } from "./errors.js";
 import { Store, id, now, type RunRow, type TaskRow } from "./store.js";
 import type { DriverHandle, DriverExit, SessionDriver } from "./driver.js";
+import type { HarnessStatus } from "./harness/types.js";
 import { Worktrees } from "./worktrees.js";
 import { optionalBoolean } from "./errors.js";
 import { SessionViews } from "./sessions.js";
@@ -336,7 +337,7 @@ export class TaskManager {
       });
       handle.onExit(exit => {
         if (exit.cleanupConfirmed) runtime.usageClosed = true;
-        runtime.rejectReady(new Error("运行在就绪前退出"));
+        runtime.rejectReady(new AgoraError(503, "exited_before_ready", "运行在就绪前退出"));
         void this.control(taskId, () => this.exited(runtime, exit)).catch(() => {});
       });
       resolveHandle(handle);
@@ -348,6 +349,9 @@ export class TaskManager {
       if (!Array.isArray(available.models) || !available.models.some(value => modelName(value) === task.model)) throw new AgoraError(400, "model_unavailable", "指定模型不在可用列表中");
       const state = data(await handle.send({ type: "get_state" }, { timeoutMs: 10_000 }));
       if (modelName(state.model) !== policy.model || state.thinkingLevel !== policy.thinking || typeof state.sessionFile !== "string" || path.resolve(state.sessionFile) !== path.resolve(session.session_file)) throw new AgoraError(403, "rpc_state_mismatch", "RPC 模型、推理级别或会话路径不匹配");
+      if (runtime.stopped) throw new Error("任务已停止");
+      phase = "runtime_check_failed";
+      await handle.verifyLaunch?.();
       if (runtime.stopped) throw new Error("任务已停止");
       this.store.run("UPDATE agora_sessions SET pi_session_id=? WHERE id=?", typeof state.sessionId === "string" ? state.sessionId : null, session.id);
       handle.markReady();
@@ -370,11 +374,17 @@ export class TaskManager {
       const messages: Record<string, string> = {
         process_start_failed: "协作进程启动失败", ready_timeout: "受管扩展就绪超时",
         ready_rejected: "受管扩展就绪报告不匹配", model_unavailable: "指定模型不在可用列表中",
+        permission_check_failed: "受管扩展权限检查失败", exited_before_ready: "pi 在就绪前退出",
         rpc_state_mismatch: "RPC 模型、推理级别或会话路径不匹配", rpc_check_failed: "RPC 状态检查失败",
+        runtime_check_failed: "运行时安全核对未通过",
         prompt_rejected: "pi 未接受任务书",
       };
       const failureCode = error instanceof AgoraError && messages[error.code] ? error.code : phase;
-      const message = runtime.stopped ? "运行已停止，任务不会自动重放" : `任务启动失败：${messages[failureCode]}`;
+      // Harness 拒绝拉起或运行时核对不通过时，把原因（含版本号）写进任务状态说明。
+      const code = String((error as { code?: unknown })?.code), detail = String((error as Error)?.message).slice(0, 1200);
+      const harnessRefusal = ["EAGORA_PI_VERSION", "EAGORA_PI_RULES"].includes(code) ? detail
+        : code === "EAGORA_RUNTIME_CHECK" ? `${messages.runtime_check_failed}：${detail}` : undefined;
+      const message = runtime.stopped && failureCode !== "permission_check_failed" ? "运行已停止，任务不会自动重放" : `任务启动失败：${harnessRefusal ?? messages[failureCode]}`;
       let stopped = false;
       if (runtime.handle) {
         try { await runtime.handle.stop(); stopped = true; }
@@ -416,7 +426,7 @@ export class TaskManager {
   }
   fatal(conn: Connection, runId: string) {
     const runtime = this.childRun(conn, runId);
-    runtime.rejectReady(new Error("权限检查失败"));
+    runtime.rejectReady(new AgoraError(403, "permission_check_failed", "权限检查失败"));
     runtime.stopped = true;
     runtime.terminal = runtime.accepted ? "interrupted" : "failed";
     this.auth.revokeRun(runId);
@@ -1095,6 +1105,7 @@ export class TaskManager {
     }
   }
   activeCount(): number { return this.occupied; }
+  harnessStatus(): Promise<HarnessStatus | undefined> { return this.driver.describe ? this.driver.describe() : Promise.resolve(undefined); }
   async shutdown(force: boolean, timeoutMs: number): Promise<void> {
     this.draining = true;
     for (const taskId of this.quotaTimers.keys()) this.clearQuotaTimer(taskId);

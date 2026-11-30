@@ -10,6 +10,7 @@ import agoraExtension from '../packages/extension/dist/index.js';
 import { gitEnvironment, gitExec, gitRead, gitHasGitlinks } from '../packages/protocol/dist/git.js';
 import { Worktrees } from '../packages/daemon/dist/worktrees.js';
 import { extensionWire } from './fixtures/extension-wire.mjs';
+import { allTools } from './fixtures/pi-tools.mjs';
 
 async function fixture(t) {
   // Windows runner 的 TEMP 可能含 8.3 短名，先规范化再与 Git 的真实根比较。
@@ -36,13 +37,13 @@ async function fixture(t) {
   process.env.AGORA_URL = wire.url; process.env.AGORA_LAUNCH_TICKET = 'one-use-ticket';
   try {
     agoraExtension({ on: (name, handler) => handlers.set(name, handler), registerTool: tool => registered.push(tool),
-      appendEntry() {}, getActiveTools: () => tools, getThinkingLevel: () => 'off', sendMessage() {} });
+      appendEntry() {}, getActiveTools: () => tools, getAllTools: () => allTools(tools), getThinkingLevel: () => 'off', sendMessage() {} });
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
   }
-  const ctx = { cwd: repo, model: { provider: 'fake', id: 'model' }, shutdown() {},
+  const ctx = { cwd: repo, model: { provider: 'fake', id: 'model' }, isProjectTrusted: () => false, shutdown() {},
     sessionManager: { getSessionId: () => 'git-layout', getSessionFile: () => path.join(root, 'session.jsonl'), getEntries: () => [], getBranch: () => [] } };
   t.after(async () => { await handlers.get('session_shutdown')?.({}, ctx); await wire.close(); await rm(root, { recursive: true, force: true }); });
   await handlers.get('session_start')({}, ctx);

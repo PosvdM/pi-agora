@@ -70,8 +70,7 @@ const mockUrl = `data:text/javascript;base64,${Buffer.from(mockSource).toString(
 const driverSource = await readFile(new URL("../packages/daemon/src/harness/pi/driver.ts", import.meta.url), "utf8");
 const compiled = stripTypeScriptTypes(driverSource, { mode: "transform" })
   .replace('from "pi-hostkit"', `from ${JSON.stringify(mockUrl)}`)
-  .replaceAll('from "./events.js"', `from ${JSON.stringify(new URL("../packages/daemon/dist/harness/pi/events.js", import.meta.url).href)}`)
-  .replaceAll('from "./launch.js"', `from ${JSON.stringify(new URL("../packages/daemon/dist/harness/pi/launch.js", import.meta.url).href)}`);
+  .replace(/from "\.\/([a-z-]+)\.js"/g, (_match, name) => `from ${JSON.stringify(new URL(`../packages/daemon/dist/harness/pi/${name}.js`, import.meta.url).href)}`);
 const { RpcSubprocessDriver, normalizePiEvent } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`);
 delete globalThis[globalKey];
 
@@ -276,7 +275,8 @@ test("R3：真实驱动未确认停止后的 message_end 记入数据库原代�
       control = current;
       control.respond = (command) => ({ type: "response", success: true,
         data: command.type === "get_available_models" ? { models: [{ provider: "test", id: "model" }] }
-          : command.type === "get_state" ? { model: { provider: "test", id: "model" }, thinkingLevel: spec.thinking, sessionFile: spec.sessionFile } : {} });
+          : command.type === "get_state" ? { model: { provider: "test", id: "model" }, thinkingLevel: spec.thinking, sessionFile: spec.sessionFile, sessionId: `pi-${spec.agoraSessionId}` }
+          : command.type === "get_commands" ? { commands: [] } : {} });
       const launch = await fetch(spec.env.AGORA_URL + "/v1/auth/launch", { method: "POST",
         headers: { "Agora-Protocol": "1", "Content-Type": "application/json" }, body: JSON.stringify({ ticket: spec.env.AGORA_LAUNCH_TICKET }) }).then(response => response.json());
       childClient = createClient({ url: spec.env.AGORA_URL, token: launch.token });
@@ -339,7 +339,8 @@ test("N2：真实驱动未知额度停止未确认时，silent 子任务唤醒�
       runs.set(spec.agoraSessionId, run);
       control.respond = (command) => ({ type: "response", success: true,
         data: command.type === "get_available_models" ? { models: [{ provider: "test", id: "model" }] }
-          : command.type === "get_state" ? { model: { provider: "test", id: "model" }, thinkingLevel: spec.thinking, sessionFile: spec.sessionFile }
+          : command.type === "get_state" ? { model: { provider: "test", id: "model" }, thinkingLevel: spec.thinking, sessionFile: spec.sessionFile, sessionId: `pi-${spec.agoraSessionId}` }
+          : command.type === "get_commands" ? { commands: [] }
           : command.type === "get_last_assistant_text" ? { text: "等待下级" } : {} });
       const launch = await fetch(spec.env.AGORA_URL + "/v1/auth/launch", { method: "POST",
         headers: { "Agora-Protocol": "1", "Content-Type": "application/json" }, body: JSON.stringify({ ticket: spec.env.AGORA_LAUNCH_TICKET }) }).then(response => response.json());

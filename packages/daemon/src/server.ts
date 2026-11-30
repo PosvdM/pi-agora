@@ -359,7 +359,7 @@ async function route(context: ServerContext, method: string, url: URL, conn: Con
   if (pathname === "/v1/inbox/ack" && method === "POST") return ok(auth.ack(conn, body));
   if (pathname === "/v1/status" && method === "GET") {
     auth.requireMain(conn);
-    return ok({ daemonVersion: VERSION, instanceId: context.instanceId, protocol: PROTOCOL_RANGE, draining: tasks.draining, activeRuns: tasks.activeCount(), archiveBytes: await archiveStorageBytes(store.home), security: security.state(), taskCounts: store.all("SELECT status,COUNT(*) AS count FROM tasks GROUP BY status LIMIT 20") });
+    return ok({ daemonVersion: VERSION, instanceId: context.instanceId, protocol: PROTOCOL_RANGE, draining: tasks.draining, activeRuns: tasks.activeCount(), harness: await tasks.harnessStatus() ?? null, archiveBytes: await archiveStorageBytes(store.home), security: security.state(), taskCounts: store.all("SELECT status,COUNT(*) AS count FROM tasks GROUP BY status LIMIT 20") });
   }
   if (pathname === "/v1/changes" && method === "GET") {
     await streamChanges(store, auth, conn, url, request, response, context.closing);

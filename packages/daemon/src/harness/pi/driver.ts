@@ -4,16 +4,18 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  acquireSessionWriterLock, comparisonKey, currentProcessIdentity, isSameProcess,
+  acquireSessionWriterLock, checkPiRules, comparisonKey, currentProcessIdentity, isSameProcess,
   isSessionWriterLock, locatePi, realPathOrPending, stopByIdentity,
   type Containment, type ExtensionUiRequest, type ExtensionUiResponse,
-  type ManagedProcess, type ProcessIdentity, type RpcCommand, type RpcEvent,
+  type ManagedProcess, type PiInstall, type ProcessIdentity, type RpcCommand, type RpcEvent,
   type RpcResponse, type SessionWriterLock, type StopOptions, type StopReport,
 } from "pi-hostkit";
 
-import type { LaunchSpec, ResolvedSkill } from "../types.js";
+import type { HarnessStatus, LaunchSpec, ResolvedSkill } from "../types.js";
 import { cacheWarmEntryId, normalizePiEvent } from "./events.js";
 import { buildPiArgv } from "./launch.js";
+import { commandSourceProblem, sessionIdentity } from "./runtime-checks.js";
+import { isTestedPiVersion } from "./versions.js";
 export type { LaunchSpec } from "../types.js";
 export { normalizePiEvent } from "./events.js";
 
@@ -27,6 +29,8 @@ export interface DriverOptions {
   skillDirectories?: string[];
   /** 仅供驱动层隔离测试注入；daemon 的配置和 HTTP 不接受此项。 */
   extraExtensions?: string[];
+  /** 仅供测试构造核对失败的启动参数，追加在全部参数之后；daemon 的配置和 HTTP 不接受此项。 */
+  extraArgs?: string[];
   containment?: Containment;
   readyTimeoutMs?: number;
   heartbeatIntervalMs?: number;
@@ -81,12 +85,15 @@ export interface DriverHandle {
   onEvent(listener: (event: RpcEvent) => void): () => void;
   onExit(listener: (exit: DriverExit) => void): () => void;
   respondUi(response: ExtensionUiResponse): void;
+  /** 放行任务书之前核对 Harness 的运行时状态；不通过时拒绝，调用方停止运行。 */
+  verifyLaunch?(): Promise<void>;
   markReady(): void;
   diagnostics(): DriverDiagnostics;
   stop(opts?: StopOptions): Promise<StopReport>;
 }
 export interface SessionDriver {
   resolveSkills?(names: string[]): Promise<ResolvedSkill[]>;
+  describe?(): Promise<HarnessStatus>;
   start(spec: LaunchSpec): Promise<DriverHandle>;
   recoverOldRun(identity: ProcessIdentity, sessionFile?: string): Promise<StopReport>;
 }
@@ -131,6 +138,8 @@ function userPath(value: string, base: string): string {
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
+const UNSUPPORTED_REASONS: Record<string, string> = { "too-old": "低于最低版本", prerelease: "预发布版", unparseable: "版本号无法解析" };
+const RULES_REASONS: Record<string, string> = { mismatch: "与 pi-hostkit 不一致", unverifiable: "无法核对" };
 /** 会话锁在写者放行前取得，直到停止报告及进程身份均通过检查后才释放。 */
 export class RpcSubprocessDriver implements SessionDriver {
   private readonly recovering = new Map<string, Set<string>>();
@@ -158,8 +167,7 @@ export class RpcSubprocessDriver implements SessionDriver {
       }
       directories = [path.join(agentDir, "skills"), ...(settings.skills as string[] | undefined ?? [])];
     }
-    const pi = await locatePi(this.options.piPath ? { piPath: this.options.piPath } : {});
-    if (!pi.supported) throw failure("EAGORA_PI_VERSION", `不支持的 pi 版本：${pi.version}`);
+    const pi = await this.usablePi();
     const { loadSkillsFromDir } = await import(pathToFileURL(path.join(pi.packageDir, "dist", "core", "skills.js")).href) as {
       loadSkillsFromDir(options: { dir: string; source: string }): { skills: { name: string; filePath: string }[] };
     };
@@ -187,6 +195,30 @@ export class RpcSubprocessDriver implements SessionDriver {
       if (candidates.size > 1) throw failure("EAGORA_SKILL_AMBIGUOUS", `用户技能名称有歧义：${name}`);
       return { name, path: candidates.values().next().value! };
     });
+  }
+  /** 不支持的版本拒绝；未测过的版本还要先通过 pi-hostkit 对路径规则和参数解析的当场核对。 */
+  private async usablePi(): Promise<PiInstall> {
+    const pi = await locatePi(this.options.piPath ? { piPath: this.options.piPath } : {});
+    if (!pi.supported) {
+      throw failure("EAGORA_PI_VERSION", `不支持的 pi 版本：${pi.version}（${UNSUPPORTED_REASONS[pi.unsupportedReason ?? ""] ?? "原因未知"}）`);
+    }
+    if (!isTestedPiVersion(pi.version)) {
+      const check = await checkPiRules(pi);
+      if (!check.ok) {
+        throw failure("EAGORA_PI_RULES", `pi ${pi.version} 未经测试，路径规则和参数解析的核对未通过（${RULES_REASONS[check.reason] ?? check.reason}）：${check.details.join("；").slice(0, 1000)}`);
+      }
+    }
+    return pi;
+  }
+  async describe(): Promise<HarnessStatus> {
+    let pi: PiInstall;
+    try { pi = await locatePi(this.options.piPath ? { piPath: this.options.piPath } : {}); }
+    catch (error) { return { name: "pi", status: "unavailable", detail: error instanceof Error ? error.message : String(error) }; }
+    if (!pi.supported) return { name: "pi", version: pi.version, status: "unsupported", detail: UNSUPPORTED_REASONS[pi.unsupportedReason ?? ""] };
+    if (isTestedPiVersion(pi.version)) return { name: "pi", version: pi.version, status: "tested" };
+    const check = await checkPiRules(pi);
+    return { name: "pi", version: pi.version, status: "untested", rulesCheck: check.ok ? "ok" : check.reason,
+      ...(check.ok ? {} : { detail: check.details.join("；").slice(0, 1000) }) };
   }
   async recoverOldRun(identity: ProcessIdentity, sessionFile?: string): Promise<StopReport> {
     const key = sessionFile && sessionKey(sessionFile);
@@ -221,8 +253,7 @@ export class RpcSubprocessDriver implements SessionDriver {
     }
     const key = sessionKey(spec.sessionFile);
     if (this.recovering.has(key)) throw failure("EAGORA_RECOVERY_PENDING", "旧运行尚未确认退出，不能恢复会话");
-    const pi = await locatePi(this.options.piPath ? { piPath: this.options.piPath } : {});
-    if (!pi.supported) throw failure("EAGORA_PI_VERSION", `不支持的 pi 版本：${pi.version}`);
+    const pi = await this.usablePi();
     if (!this.options.extensionPath) throw failure("EAGORA_EXTENSION", "缺少受管扩展路径");
     const lock = await acquireSessionWriterLock(spec.sessionFile, {
       app: "pi-agora", identity: currentProcessIdentity(spec.instanceId),
@@ -246,7 +277,7 @@ export class RpcSubprocessDriver implements SessionDriver {
       await lock.release();
       throw failure("EAGORA_RECOVERY_PENDING", "旧运行尚未确认退出，不能恢复会话");
     }
-    const argv = buildPiArgv(pi.cliEntry, spec, this.options.extensionPath, this.options.extraExtensions);
+    const argv = buildPiArgv(pi.cliEntry, spec, this.options.extensionPath, this.options.extraExtensions, this.options.extraArgs);
     const env = { ...this.options.env, ...spec.env };
     for (const name of Object.keys(env)) if (name.toUpperCase() === "AGORA_HOME") delete env[name];
     let proc: ManagedProcess;
@@ -330,6 +361,8 @@ class RpcDriverHandle implements DriverHandle {
   private readonly readyTimer: ReturnType<typeof setTimeout>;
   private readonly heartbeatTimer: ReturnType<typeof setInterval>;
   private heartbeatPending = false;
+  /** 第一次核对到的 pi sessionId；之后每次心跳都要求不变。 */
+  private sessionId?: string;
   constructor(private readonly proc: ManagedProcess, private readonly lock: SessionWriterLock,
     private readonly spec: LaunchSpec, private readonly options: DriverOptions) {
     this.identity = proc.identity;
@@ -348,6 +381,24 @@ class RpcDriverHandle implements DriverHandle {
       if (!this.stopping) this.fatal(this.ready ? "进程意外退出" : "就绪前退出");
     });
     void proc.rpc.closed.then(() => { if (!this.stopping) this.fatal("RPC 管道关闭"); });
+  }
+  async verifyLaunch(): Promise<void> {
+    const commands = await this.send({ type: "get_commands" }, { timeoutMs: 10_000 });
+    const commandProblem = commands.success ? commandSourceProblem(commands.data, { extensionPath: this.options.extensionPath!, skillPaths: this.spec.skillPaths ?? [] })
+      : `get_commands 失败：${commands.error ?? "没有错误信息"}`;
+    if (commandProblem) throw failure("EAGORA_RUNTIME_CHECK", commandProblem);
+    const state = await this.send({ type: "get_state" }, { timeoutMs: 10_000 });
+    const sessionProblem = state.success ? this.sessionProblem(state.data) : `get_state 失败：${state.error ?? "没有错误信息"}`;
+    if (sessionProblem) throw failure("EAGORA_RUNTIME_CHECK", sessionProblem);
+  }
+  /** 会话文件必须是拉起时指定的文件，sessionId 必须等于第一次核对到的值。 */
+  private sessionProblem(data: unknown): string | undefined {
+    const identity = sessionIdentity(data);
+    if (!identity) return "get_state 缺少会话文件或会话 ID";
+    if (sessionKey(identity.sessionFile) !== sessionKey(this.spec.sessionFile)) return "pi 的会话文件与拉起时指定的不一致";
+    this.sessionId ??= identity.sessionId;
+    if (identity.sessionId !== this.sessionId) return "pi 的会话 ID 发生变化";
+    return undefined;
   }
   markReady(): void {
     if (this.stopping) throw failure("EAGORA_STOPPING", "运行正在停止");
@@ -403,7 +454,6 @@ class RpcDriverHandle implements DriverHandle {
     }
     emit(this.listeners, event);
     if (event.type === "extension_error") this.fatal("扩展故障", new Error(summary(event)));
-    if (event.type === "session_shutdown" && ["new", "resume", "fork"].includes(String(event.reason))) this.fatal("会话发生未授权替换");
   }
   private ui(request: ExtensionUiRequest): void {
     const dialog = ["select", "confirm", "input", "editor"].includes(request.method);
@@ -424,6 +474,9 @@ class RpcDriverHandle implements DriverHandle {
     try {
       const response = await this.proc.rpc.send({ type: "get_state" }, { timeoutMs: duration(this.options.heartbeatTimeoutMs, 30_000) });
       if (!response.success) throw new Error(response.error ?? "心跳被拒绝");
+      // pi 的 RPC 不转发 session_shutdown，会话被替换只能从 get_state 的会话身份发现。
+      const problem = this.sessionProblem(response.data);
+      if (problem && !this.stopping) this.fatal("会话发生未授权替换", new Error(problem));
     } catch (error) { if (!this.stopping) this.fatal("心跳超时或失败", error); }
     finally { this.heartbeatPending = false; }
   }

@@ -37,3 +37,15 @@ export interface QuotaExhaustedEvent extends Record<string, unknown> {
   reason: string;
 }
 export type HarnessDerivedEvent = UsageRecordEvent | QuotaExhaustedEvent;
+
+/**
+ * `GET /v1/status` 报告的 Harness 状态。`tested` 和 `untested` 都可以拉起子代理；
+ * `untested` 时 `rulesCheck` 不是 `ok` 会拒绝拉起，`unsupported` 和 `unavailable` 总是拒绝。
+ */
+export interface HarnessStatus {
+  name: string;
+  version?: string;
+  status: "tested" | "untested" | "unsupported" | "unavailable";
+  rulesCheck?: "ok" | "mismatch" | "unverifiable";
+  detail?: string;
+}

@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import agoraExtension from '../packages/extension/dist/index.js';
 import { gitRead, gitEnvironment } from '../packages/protocol/dist/git.js';
 import { extensionWire } from './fixtures/extension-wire.mjs';
+import { allTools } from './fixtures/pi-tools.mjs';
 
 test('F1：真实 Git 的 glob 按字面处理，省略路径只读 cwd，安全路径可正常查询', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agora-git-paths-'));
@@ -33,13 +34,13 @@ test('F1：真实 Git 的 glob 按字面处理，省略路径只读 cwd，安全
   process.env.AGORA_URL = wire.url; process.env.AGORA_LAUNCH_TICKET = 'one-use-ticket';
   try {
     agoraExtension({ on: (name, handler) => handlers.set(name, handler), registerTool: tool => registered.push(tool),
-      appendEntry() {}, getActiveTools: () => tools, getThinkingLevel: () => 'off', sendMessage() {} });
+      appendEntry() {}, getActiveTools: () => tools, getAllTools: () => allTools(tools), getThinkingLevel: () => 'off', sendMessage() {} });
   } finally {
     for (const [key, value] of [['AGORA_URL', original.url], ['AGORA_LAUNCH_TICKET', original.ticket]]) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
   }
-  const ctx = { cwd: repo, model: { provider: 'fake', id: 'model' }, shutdown() {},
+  const ctx = { cwd: repo, model: { provider: 'fake', id: 'model' }, isProjectTrusted: () => false, shutdown() {},
     sessionManager: { getSessionId: () => 'git-paths', getSessionFile: () => join(root, 'session.jsonl'), getEntries: () => [], getBranch: () => [] } };
   t.after(async () => { await handlers.get('session_shutdown')?.({}, ctx); await wire.close(); await rm(root, { recursive: true, force: true }); });
   await handlers.get('session_start')({}, ctx);
