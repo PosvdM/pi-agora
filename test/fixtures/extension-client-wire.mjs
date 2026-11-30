@@ -1,11 +1,10 @@
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hmacProof } from '../../packages/protocol/dist/client.js';
 
 export async function extensionWire(root) {
-  const key = randomBytes(32);
   const instanceId = 'instance-one';
   let sequence = 0;
   const challenges = new Map();
@@ -14,7 +13,16 @@ export async function extensionWire(root) {
   const state = { calls, invalidProof: false, refreshCount: 0, protocol: { min: 1, max: 1 } };
   await mkdir(join(root, 'secret'), { recursive: true });
   await mkdir(join(root, 'run'), { recursive: true });
-  await writeFile(join(root, 'secret', 'host.key'), key);
+  // 与真实 daemon 一致：同一 home 已有主机密钥时沿用。客户端可能先按旧发现记录读取密钥，
+  // 而新进程恰好绑定旧端口；若每次启动都换密钥，换钥之前读到的密钥会导致身份核验失败。
+  const keyFile = join(root, 'secret', 'host.key');
+  let key;
+  try { key = await readFile(keyFile); }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    key = randomBytes(32);
+    await writeFile(keyFile, key);
+  }
   const server = createServer(async (req, res) => {
     // 隔离夹具不复用TCP连接，避免关闭后随机端口再分配撞上客户端旧连接池。
     res.setHeader('Connection', 'close');

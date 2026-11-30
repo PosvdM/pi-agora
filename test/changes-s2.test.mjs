@@ -283,7 +283,8 @@ for (const reason of ['expire', 'revoke']) test(`SSE 空闲期间连接 ${reason
 
 test('过期 SSE 只发送 reset 并关闭，数据库读取批次不超过 256', { timeout: 5000 }, async t => {
   const f = await httpFixture(t);
-  for (let n = 0; n < 300; n++) f.store.change('task', `task-${n}`);
+  // 在一个事务里准备数据：逐条提交在 synchronous=FULL 下每条都要 fsync，Windows CI 上会占掉大部分用例期限。
+  f.store.transaction(() => { for (let n = 0; n < 300; n++) f.store.change('task', `task-${n}`); });
   const cursor = changesCursor(f.store);
   assert.equal(readChanges(f.store, cursor.epoch, 0).rows.length, 256);
   f.store.run('DELETE FROM changes WHERE seq<=10');
