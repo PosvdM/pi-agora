@@ -5,6 +5,9 @@
 name: 跟踪 pi 最新版
 
 on:
+  # 仅用于试运行：push 到本分支时运行一次。
+  push:
+    branches: [pi-latest-trial-pr]
   schedule:
     - cron: "23 2 * * *"
   workflow_dispatch:
@@ -38,7 +41,7 @@ jobs:
           node-version: 24
       - id: check
         env:
-          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_VERSION: ${{ inputs.version || '' }}
         run: |
           version="$INPUT_VERSION"
           if [ -z "$version" ]; then
