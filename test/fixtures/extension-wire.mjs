@@ -83,6 +83,11 @@ export async function extensionWire(root) {
         else if (path === '/v1/failure') return fail(403, 'forbidden');
         else if (path === '/v1/test/shutdown') { result = {}; res.once('finish', () => { server.closeAllConnections(); server.close(); }); }
         else {
+          // 测试可以让 POST /v1/tasks 返回指定的错误（含 daemon 的说明），核对客户端交给调用方的内容。
+          if (path === '/v1/tasks' && req.method === 'POST' && state.taskFailure) {
+            const { status, code, message } = state.taskFailure;
+            res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: { code, message } })); return;
+          }
           if (path === '/v1/tasks' && req.method === 'POST') state.taskEffects.push(body);
           result = { taskId: 'task-one', status: 'completed', resultText: '测试结果' };
         }

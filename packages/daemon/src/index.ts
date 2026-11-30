@@ -113,6 +113,8 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       env: childEnvironment(options.env), skillDirectories: options.skillDirectories, containment: options.containment, readyTimeoutMs: options.readyTimeoutMs });
     const taskOptions = { ...options, home, instanceId, url: "" };
     const tasks = new TaskManager(store, auth, driver, taskOptions);
+    // 提前定位 Harness，未测过的版本在后台开始规则核对，第一次状态查询和拉起不用从头等。
+    void tasks.harnessStatus().catch(() => {});
     await tasks.recoverPreviousRuns();
     let closePromise: Promise<void> | undefined;
     const close = (opts: { force?: boolean; timeoutMs?: number } = {}): Promise<void> => {

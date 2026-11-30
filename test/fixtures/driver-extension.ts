@@ -34,6 +34,10 @@ export default function (pi) {
   pi.registerCommand("driver-new-session", { description: "测试会话被替换（本扩展不取消替换）", async handler(_args, ctx) {
     await ctx.newSession();
   } });
+  pi.registerCommand("driver-change-session-id", { description: "测试会话文件不变、会话 ID 变化", handler(_args, ctx) {
+    // 直接改 SessionManager 的字段，模拟 pi 换了会话身份却沿用原来的会话文件。
+    (ctx.sessionManager as unknown as { sessionId: string }).sessionId = "replaced-session-id";
+  } });
   pi.registerCommand("driver-crash", { description: "测试进程异常退出", handler() {
     process.stderr.write("驱动崩溃诊断标记\n");
     process.exit(17);

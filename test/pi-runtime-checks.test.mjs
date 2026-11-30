@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { startDaemon, RpcSubprocessDriver } from '../packages/daemon/dist/index.js';
@@ -51,14 +51,20 @@ test('已测名单：按次版本线判断，名单格式固定', () => {
   assert.equal(isTestedPiVersion('1.5.0-beta.1', { '1.5': '1.5.0' }), false);
 });
 
-async function fakePi(t, version) {
+async function fakePi(t, version, { slowRulesMs } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'agora-fake-pi-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const packageDir = path.join(root, 'node_modules', '@earendil-works', 'pi-coding-agent');
   await mkdir(packageDir, { recursive: true });
-  await writeFile(path.join(packageDir, 'package.json'), JSON.stringify({ name: '@earendil-works/pi-coding-agent', version, type: 'module', bin: { pi: 'cli.js' } }));
+  const setVersion = value => writeFile(path.join(packageDir, 'package.json'), JSON.stringify({ name: '@earendil-works/pi-coding-agent', version: value, type: 'module', bin: { pi: 'cli.js' } }));
+  await setVersion(version);
   await writeFile(path.join(packageDir, 'cli.js'), 'process.exit(3);\n');
-  return { root, packageDir };
+  if (slowRulesMs) {
+    // hostkit 核对规则时加载 pi 的私有模块；让它加载得慢，模拟核对要花较长时间，结果仍是无法核对。
+    await mkdir(path.join(packageDir, 'dist', 'cli'), { recursive: true });
+    await writeFile(path.join(packageDir, 'dist', 'cli', 'args.js'), `await new Promise(resolve => setTimeout(resolve, ${slowRulesMs}));\nexport {};\n`);
+  }
+  return { root, packageDir, setVersion };
 }
 
 test('版本门槛：不支持的版本拒绝拉起；未测过的版本核对不通过时拒绝拉起并写明原因和版本', async t => {
@@ -73,10 +79,63 @@ test('版本门槛：不支持的版本拒绝拉起；未测过的版本核对�
     const driver = new RpcSubprocessDriver({ home: path.join(pi.root, 'agora'), piPath: pi.packageDir, extensionPath: agoraExtension });
     const spec = { agoraSessionId: 'session', runId: 'run', instanceId: 'gate', cwd: pi.root, model: 'p0-fake/scripted', thinking: 'off',
       profile: 'explore', sessionFile: path.join(pi.root, 'sessions', 'gate.jsonl'), env: {} };
-    await assert.rejects(driver.start(spec), error => error.code === code && message.test(error.message));
-    await assert.rejects(driver.resolveSkills(['demo']), error => error.code === code);
+    await assert.rejects(driver.start(spec), error => error.code === code && error.refusal === 'environment' && message.test(error.message));
+    await assert.rejects(driver.resolveSkills(['demo']), error => error.code === code && error.refusal === 'environment');
     assert.deepEqual({ ...await driver.describe(), detail: undefined }, { name: 'pi', version, ...status, detail: undefined });
   }
+});
+
+// 经过 POST /v1/tasks 的端到端：带 skill 时创建请求直接返回原因；不带 skill 时任务失败，说明里有原因。
+// 两种情况都不留下待清理的 run（sessions.ts 的 cleanupPending 和存档删除都用这个条件）。
+test('版本门槛端到端：拒绝原因（含 pi 版本）经 POST /v1/tasks 交给调用方，拉起前被拒绝的 run 记为正常结束', { timeout: 60_000 }, async t => {
+  const cases = [['1.4.9', /不支持的 pi 版本：1\.4\.9（低于最低版本）/], ['9.9.0', /pi 9\.9\.0 未经测试，路径规则和参数解析的核对未通过（无法核对）/]];
+  for (const [version, message] of cases) {
+    const pi = await fakePi(t, version);
+    const home = path.join(pi.root, 'agora'), skills = path.join(pi.root, 'skills');
+    await mkdir(path.join(skills, 'demo'), { recursive: true });
+    await writeFile(path.join(skills, 'demo', 'SKILL.md'), '---\nname: demo\ndescription: 测试 skill\n---\n测试\n');
+    const driver = new RpcSubprocessDriver({ home, piPath: pi.packageDir, extensionPath: agoraExtension, skillDirectories: [skills] });
+    const daemon = await startDaemon({ home, driver });
+    const client = await connectHost({ home, as: 'host:cli', autoStart: false });
+    try {
+      const body = { model: 'p0-fake/scripted', profile: 'explore', cwd: pi.root, prompt: '版本门槛' };
+      await assert.rejects(client.request('POST', '/v1/tasks', { ...body, skills: ['demo'] }),
+        error => error.status === 409 && error.code === 'harness_refused' && message.test(error.detail) && error.message.includes(error.detail));
+      const task = await client.request('POST', '/v1/tasks', body);
+      await until(() => daemon.store.task(task.taskId).status === 'failed' && daemon.tasks.activeCount() === 0, 20_000);
+      const result = await client.request('GET', `/v1/tasks/${task.taskId}/result`);
+      assert.match(result.resultText, new RegExp(`^任务启动失败：${message.source}`));
+      const runs = daemon.store.all('SELECT state,exited_at,cleanup_error FROM process_runs WHERE agora_session_id=?', task.agoraSessionId);
+      assert.equal(runs.length, 1);
+      assert.equal(runs[0].state, 'exited');
+      assert.ok(runs[0].exited_at);
+      assert.equal(runs[0].cleanup_error, null);
+    } finally { client.close(); await daemon.close({ force: true }); }
+  }
+});
+
+test('状态查询不等规则核对：核对没出结果时报 pending 并在 1 秒左右返回；pi 换版本后对新版本重新核对', { timeout: 60_000 }, async t => {
+  const pi = await fakePi(t, '9.9.0', { slowRulesMs: 4000 });
+  const home = path.join(pi.root, 'agora');
+  const driver = new RpcSubprocessDriver({ home, piPath: pi.packageDir, extensionPath: agoraExtension });
+  const daemon = await startDaemon({ home, driver });
+  const client = await connectHost({ home, as: 'host:cli', autoStart: false });
+  try {
+    const timed = async () => {
+      const started = performance.now();
+      const { harness } = await client.request('GET', '/v1/status');
+      return { harness, elapsed: performance.now() - started };
+    };
+    const first = await timed();
+    assert.deepEqual(first.harness, { name: 'pi', version: '9.9.0', status: 'untested', rulesCheck: 'pending' });
+    assert.ok(first.elapsed < 1800, `状态查询用了 ${Math.round(first.elapsed)} 毫秒`);
+    await until(async () => (await timed()).harness.rulesCheck === 'unverifiable', 20_000, 200);
+    await pi.setVersion('9.9.1');
+    const changed = await timed();
+    assert.equal(changed.harness.version, '9.9.1');
+    assert.ok(changed.elapsed < 1800, `状态查询用了 ${Math.round(changed.elapsed)} 毫秒`);
+    await until(async () => (await timed()).harness.rulesCheck === 'unverifiable', 20_000, 200);
+  } finally { client.close(); await daemon.close({ force: true }); }
 });
 
 async function startWorld(f, driverOptions = {}) {
@@ -108,6 +167,10 @@ test('真实 pi：正常拉起通过全部运行时核对，status 报告 pi 版
     assert.deepEqual(await runTask(f, world), { status: 'completed', text: '运行时核对对照组完成' });
     const { harness } = await world.client.request('GET', '/v1/status');
     const tested = isTestedPiVersion(f.install.version);
+    // 入库的 pi 会话 ID 来自运行时核对那一次 get_state，与会话文件头一致。
+    const session = world.daemon.store.get('SELECT pi_session_id,session_file FROM agora_sessions ORDER BY created_at DESC LIMIT 1');
+    const header = JSON.parse((await readFile(session.session_file, 'utf8')).split('\n')[0]);
+    assert.equal(session.pi_session_id, header.id);
     assert.deepEqual(harness, { name: 'pi', version: f.install.version, status: tested ? 'tested' : 'untested', ...(tested ? {} : { rulesCheck: 'ok' }) });
   });
 });
@@ -117,6 +180,7 @@ const extensionRefusal = /任务启动失败：(受管扩展权限检查失败|p
 const rejections = [
   ['R1：其他扩展覆盖内置 read', { extraExtensions: [providerPath, fixture('override-read.ts')] }, extensionRefusal],
   ['R2：其他扩展注册命令', { extraExtensions: [providerPath, fixture('extra-command.ts')] }, /运行时安全核对未通过：命令 extra-command 来自 agora 以外的扩展/],
+  ['R2：其他扩展注册命令时在参数里冒用 agora 扩展的来源', { extraExtensions: [providerPath, fixture('forged-command.ts')] }, /运行时安全核对未通过：命令 forged-command 来自 agora 以外的扩展/],
   ['R3：项目目录被信任（--approve）', { extraArgs: ['--approve'] }, extensionRefusal],
   ['R8：启动凭证回到进程环境', { extraExtensions: [providerPath, fixture('restore-ticket.ts')] }, extensionRefusal],
 ];
@@ -151,4 +215,66 @@ test('真实 pi：R4 会话被替换时心跳发现并停止运行', { timeout: 
   assert.equal(exit.reason, '会话发生未授权替换');
   assert.match(exit.error ?? '', /会话文件与拉起时指定的不一致/);
   assert.equal(exit.cleanupConfirmed, true);
+});
+
+test('真实 pi：R4 会话文件不变、会话 ID 变化时心跳发现并停止运行', { timeout: 60_000 }, async t => {
+  const f = await piFixture();
+  t.after(() => f.cleanup());
+  const driver = new RpcSubprocessDriver({ home: path.join(f.root, 'agora'), piPath: f.install.packageDir, extensionPath: driverExtension,
+    extraExtensions: [providerPath], containment, heartbeatIntervalMs: 100, stopOptions: FAST_STOP });
+  const handle = await driver.start({ agoraSessionId: 'session', runId: 'run', instanceId: 'r4id', cwd: f.cwd, model: 'p0-fake/scripted',
+    thinking: 'off', profile: 'explore', sessionFile: f.sessionPath('r4id'), env: f.env });
+  t.after(() => handle.stop(FAST_STOP).catch(() => {}));
+  const verified = await handle.verifyLaunch();
+  assert.equal(typeof verified.sessionId, 'string');
+  assert.equal(verified.state.sessionId, verified.sessionId, '返回的会话 ID 来自同一次 get_state');
+  handle.markReady();
+  await new Promise(resolve => setTimeout(resolve, 400));
+  assert.equal(handle.diagnostics().reason, '停止', '会话未变时心跳不能误判');
+  await handle.send({ type: 'prompt', message: '/driver-change-session-id' }).catch(() => {});
+  const exit = await handle.exited;
+  assert.equal(exit.reason, '会话发生未授权替换');
+  assert.match(exit.error ?? '', /会话 ID 发生变化/);
+  assert.equal(exit.cleanupConfirmed, true);
+});
+
+test('真实 pi：R2 拉起之后才注册的命令由心跳发现并停止运行', { timeout: 60_000 }, async t => {
+  const f = await piFixture({ fallback: { segments: [{ type: 'text', text: '收到' }] } });
+  t.after(() => f.cleanup());
+  const driver = new RpcSubprocessDriver({ home: path.join(f.root, 'agora'), piPath: f.install.packageDir, extensionPath: driverExtension,
+    extraExtensions: [providerPath, fixture('late-command.ts')], containment, heartbeatIntervalMs: 100, stopOptions: FAST_STOP });
+  const handle = await driver.start({ agoraSessionId: 'session', runId: 'run', instanceId: 'r2late', cwd: f.cwd, model: 'p0-fake/scripted',
+    thinking: 'off', profile: 'explore', sessionFile: f.sessionPath('r2late'), env: f.env });
+  t.after(() => handle.stop(FAST_STOP).catch(() => {}));
+  await handle.verifyLaunch();
+  handle.markReady();
+  await new Promise(resolve => setTimeout(resolve, 400));
+  assert.equal(handle.diagnostics().reason, '停止', '没有新命令时心跳不能误判');
+  await handle.send({ type: 'prompt', message: '开始' }).catch(() => {});
+  const exit = await handle.exited;
+  assert.equal(exit.reason, '运行时安全核对未通过');
+  assert.match(exit.error ?? '', /命令 late-command 来自 agora 以外的扩展/);
+});
+
+// R5 在 tool_execution_end 时作废没有用掉的放行。pi 对每个调用先调 tool_result 处理器、再发 tool_execution_end；
+// 并行批次里两个调用的完成顺序和发起顺序不同，正常调用也不能被误判为没有放行。
+test('真实 pi：R5 并行工具调用正常完成，结果不被替换', { timeout: 90_000 }, async () => {
+  const script = { turns: [
+    { segments: [{ type: 'toolCall', id: 'call-read', name: 'read', arguments: { path: 'proof.txt' } },
+      { type: 'toolCall', id: 'call-ls', name: 'ls', arguments: { path: '.' } }] },
+    { segments: [{ type: 'text', text: '并行调用完成' }] },
+  ] };
+  await withWorld(script, { extraExtensions: [providerPath, fixture('event-order.ts')] }, async (f, world) => {
+    await writeFile(path.join(f.cwd, 'proof.txt'), '并行读取的文件内容');
+    assert.deepEqual(await runTask(f, world), { status: 'completed', text: '并行调用完成' });
+    const order = (await readFile(path.join(f.root, 'event-order.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    for (const id of ['call-read', 'call-ls']) {
+      const at = type => order.findIndex(event => event.type === type && event.toolCallId === id);
+      assert.ok(at('tool_call') >= 0 && at('tool_call') < at('tool_result') && at('tool_result') < at('tool_execution_end'), `${id} 的事件顺序：${JSON.stringify(order)}`);
+    }
+    const requests = (await readFile(f.env.FAKE_REQUEST_LOG, 'utf8')).trim().split('\n').map(line => JSON.parse(line)).filter(entry => entry.kind === 'request');
+    const second = JSON.stringify(requests[1].context.messages);
+    assert.match(second, /并行读取的文件内容/);
+    assert.doesNotMatch(second, /已拒绝工具结果/);
+  });
 });

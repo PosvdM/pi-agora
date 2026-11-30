@@ -285,6 +285,19 @@ test("daemon 明确以 draining 拒绝创建时返回 failed，不伪装成永�
   assert.match(result.message, /排空/);
 });
 
+test("daemon 以 harness_refused 拒绝创建时返回 failed，原样展示原因，不当成未结束", async () => {
+  const s = setup();
+  const inv = await invocation(s, 'spawn', spawn, 'refused-key', { type: 'global' });
+  const reason = '不支持的 pi 版本：1.4.9（低于最低版本）';
+  s.replies.push({ status: 409, body: { error: { code: 'harness_refused', message: reason } } });
+  assert.deepEqual(await s.actions.invoke(inv, origin), { status: 'failed', message: reason });
+  assert.equal(s.calls.length, 1, '插件自己不重试');
+  // 同 key 再次调用仍转给 daemon（daemon 对同 key 返回缓存的最终结果），插件不把它变成 pending。
+  s.replies.push({ status: 409, body: { error: { code: 'harness_refused', message: reason } } });
+  assert.deepEqual(await s.actions.invoke(inv, origin), { status: 'failed', message: reason });
+  assert.equal(s.calls.length, 2);
+});
+
 test("静态目录仅开放六个任务动作，返回副本且文案为中文", () => {
   const s = setup();
   const list = s.actions.list();

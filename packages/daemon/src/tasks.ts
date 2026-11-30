@@ -5,7 +5,7 @@ import { Auth, type Connection, type RunPolicy } from "./auth.js";
 import { AgoraError, invalid, text, object } from "./errors.js";
 import { Store, id, now, type RunRow, type TaskRow } from "./store.js";
 import type { DriverHandle, DriverExit, SessionDriver } from "./driver.js";
-import type { HarnessStatus } from "./harness/types.js";
+import { harnessRefusal, type HarnessStatus } from "./harness/types.js";
 import { Worktrees } from "./worktrees.js";
 import { optionalBoolean } from "./errors.js";
 import { SessionViews } from "./sessions.js";
@@ -151,7 +151,11 @@ export class TaskManager {
     if (skills.length) {
       if (!this.driver.resolveSkills) throw new AgoraError(400, "skill_not_found", "当前驱动无法解析 skill");
       try { resolved = await this.driver.resolveSkills(skills); }
-      catch { throw new AgoraError(400, "skill_not_found", "skill 不存在、名字有歧义或目录不可访问"); }
+      catch (error) {
+        // 解析 skill 要用 Harness 自己的代码，Harness 整体被拒绝时把原因（含版本）交给调用方，不当作 skill 不存在。
+        if (harnessRefusal(error)) throw new AgoraError(409, "harness_refused", (error as Error).message.slice(0, 1200));
+        throw new AgoraError(400, "skill_not_found", "skill 不存在、名字有歧义或目录不可访问");
+      }
       if (resolved.length !== skills.length || skills.some(name => !resolved.some(item => item.name === name))) throw new AgoraError(400, "skill_not_found", "skill 解析结果不完整");
     }
     if (body.isolation !== undefined && !["none", "worktree"].includes(String(body.isolation))) invalid("隔离方式无效");
@@ -299,8 +303,6 @@ export class TaskManager {
     this.runtimes.set(taskId, runtime);
     this.store.run("INSERT INTO process_runs(id,agora_session_id,daemon_instance_id,state,started_at) VALUES(?,?,?,'starting',?)", runId, session.id, this.options.instanceId, now());
     const ticket = this.auth.ticket(session.principal_id, runId, policy);
-    runtime.timer = setTimeout(() => rejectReady(new AgoraError(503, "ready_timeout", "受管扩展就绪超时")), this.options.readyTimeoutMs ?? 30_000);
-    runtime.timer.unref();
     let phase = "process_start_failed";
     try {
       await mkdir(path.dirname(session.session_file), { recursive: true });
@@ -308,6 +310,9 @@ export class TaskManager {
         cwd: task.cwd, model: task.model, thinking: task.thinking, profile: policy.profile, tools: policy.tools, skillPaths: JSON.parse(task.skill_paths), sessionFile: session.session_file,
         env: { AGORA_URL: this.options.url, AGORA_LAUNCH_TICKET: ticket } });
       runtime.handle = handle;
+      // 就绪计时从进程拉起后开始。start() 里的版本和规则核对可能耗时较长，计时不应把它算进去；计时也取消不了 start()。
+      runtime.timer = setTimeout(() => rejectReady(new AgoraError(503, "ready_timeout", "受管扩展就绪超时")), this.options.readyTimeoutMs ?? 30_000);
+      runtime.timer.unref();
       this.store.run("UPDATE process_runs SET identity=?,pid=?,process_start_time=? WHERE id=?", JSON.stringify(handle.identity), handle.identity.pid, handle.identity.startTime, runId);
       handle.onEvent(event => {
         runtime.lastEvent = Date.now();
@@ -347,13 +352,15 @@ export class TaskManager {
       phase = "rpc_check_failed";
       const available = data(await handle.send({ type: "get_available_models" }, { timeoutMs: 10_000 }));
       if (!Array.isArray(available.models) || !available.models.some(value => modelName(value) === task.model)) throw new AgoraError(400, "model_unavailable", "指定模型不在可用列表中");
-      const state = data(await handle.send({ type: "get_state" }, { timeoutMs: 10_000 }));
+      // 驱动提供运行时核对时，模型、推理级别和会话都用它那一次 get_state 的结果，入库的会话 ID 就是心跳的基准。
+      phase = "runtime_check_failed";
+      const verified = handle.verifyLaunch ? await handle.verifyLaunch() : undefined;
+      phase = "rpc_check_failed";
+      const state = verified?.state ?? data(await handle.send({ type: "get_state" }, { timeoutMs: 10_000 }));
       if (modelName(state.model) !== policy.model || state.thinkingLevel !== policy.thinking || typeof state.sessionFile !== "string" || path.resolve(state.sessionFile) !== path.resolve(session.session_file)) throw new AgoraError(403, "rpc_state_mismatch", "RPC 模型、推理级别或会话路径不匹配");
       if (runtime.stopped) throw new Error("任务已停止");
-      phase = "runtime_check_failed";
-      await handle.verifyLaunch?.();
-      if (runtime.stopped) throw new Error("任务已停止");
-      this.store.run("UPDATE agora_sessions SET pi_session_id=? WHERE id=?", typeof state.sessionId === "string" ? state.sessionId : null, session.id);
+      const piSessionId = verified ? verified.sessionId : typeof state.sessionId === "string" ? state.sessionId : null;
+      this.store.run("UPDATE agora_sessions SET pi_session_id=? WHERE id=?", piSessionId, session.id);
       handle.markReady();
       await this.sessions.begin(session.id, runId, handle);
       this.store.run("UPDATE process_runs SET state='ready' WHERE id=?", runId);
@@ -381,14 +388,16 @@ export class TaskManager {
       };
       const failureCode = error instanceof AgoraError && messages[error.code] ? error.code : phase;
       // Harness 拒绝拉起或运行时核对不通过时，把原因（含版本号）写进任务状态说明。
-      const code = String((error as { code?: unknown })?.code), detail = String((error as Error)?.message).slice(0, 1200);
-      const harnessRefusal = ["EAGORA_PI_VERSION", "EAGORA_PI_RULES"].includes(code) ? detail
-        : code === "EAGORA_RUNTIME_CHECK" ? `${messages.runtime_check_failed}：${detail}` : undefined;
-      const message = runtime.stopped && failureCode !== "permission_check_failed" ? "运行已停止，任务不会自动重放" : `任务启动失败：${harnessRefusal ?? messages[failureCode]}`;
+      const refusal = harnessRefusal(error), detail = String((error as Error)?.message).slice(0, 1200);
+      const refusalMessage = refusal === "environment" ? detail : refusal === "runtime_check" ? `${messages.runtime_check_failed}：${detail}` : undefined;
+      const message = runtime.stopped && failureCode !== "permission_check_failed" ? "运行已停止，任务不会自动重放" : `任务启动失败：${refusalMessage ?? messages[failureCode]}`;
       let stopped = false;
       if (runtime.handle) {
         try { await runtime.handle.stop(); stopped = true; }
         catch { this.store.run("UPDATE process_runs SET cleanup_error=? WHERE id=?", "运行尚未确认退出", runId); }
+      } else if (refusal === "environment") {
+        // 驱动在取写锁、拉起进程之前就拒绝了，没有什么要清理：run 记为正常结束，不留待清理状态。
+        stopped = true;
       } else {
         // start 抛错时写者可能已过启动门闩，必须保留记录供重启按锁文件复查。
         const detail = error as { identity?: ProcessIdentity; stopReport?: unknown; recoveryReports?: unknown };

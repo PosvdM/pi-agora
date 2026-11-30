@@ -2,16 +2,17 @@ import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/prom
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import {
   acquireSessionWriterLock, checkPiRules, comparisonKey, currentProcessIdentity, isSameProcess,
   isSessionWriterLock, locatePi, realPathOrPending, stopByIdentity,
   type Containment, type ExtensionUiRequest, type ExtensionUiResponse,
-  type ManagedProcess, type PiInstall, type ProcessIdentity, type RpcCommand, type RpcEvent,
+  type ManagedProcess, type PiInstall, type PiRulesCheck, type ProcessIdentity, type RpcCommand, type RpcEvent,
   type RpcResponse, type SessionWriterLock, type StopOptions, type StopReport,
 } from "pi-hostkit";
 
-import type { HarnessStatus, LaunchSpec, ResolvedSkill } from "../types.js";
+import type { HarnessRefusal, HarnessStatus, LaunchSpec, ResolvedSkill } from "../types.js";
 import { cacheWarmEntryId, normalizePiEvent } from "./events.js";
 import { buildPiArgv } from "./launch.js";
 import { commandSourceProblem, sessionIdentity } from "./runtime-checks.js";
@@ -85,8 +86,11 @@ export interface DriverHandle {
   onEvent(listener: (event: RpcEvent) => void): () => void;
   onExit(listener: (exit: DriverExit) => void): () => void;
   respondUi(response: ExtensionUiResponse): void;
-  /** 放行任务书之前核对 Harness 的运行时状态；不通过时拒绝，调用方停止运行。 */
-  verifyLaunch?(): Promise<void>;
+  /**
+   * 放行任务书之前核对 Harness 的运行时状态；不通过时抛出 `refusal: "runtime_check"` 的错误，调用方停止运行。
+   * 返回这次核对取得的 RPC 状态和其中核对过的会话 ID；之后的心跳以这个会话 ID 为基准，调用方入库的也必须是它。
+   */
+  verifyLaunch?(): Promise<{ state: Record<string, unknown>; sessionId: string }>;
   markReady(): void;
   diagnostics(): DriverDiagnostics;
   stop(opts?: StopOptions): Promise<StopReport>;
@@ -98,9 +102,11 @@ export interface SessionDriver {
   recoverOldRun(identity: ProcessIdentity, sessionFile?: string): Promise<StopReport>;
 }
 
-function failure(code: string, message: string): Error {
-  return Object.assign(new Error(message), { code });
+function failure(code: string, message: string, refusal?: HarnessRefusal): Error {
+  return Object.assign(new Error(message), { code }, refusal ? { refusal } : {});
 }
+/** `GET /v1/status` 等 pi 定位和规则核对的最长时间；到时核对在后台继续。 */
+const STATUS_WAIT_MS = 1_000;
 function duration(value: number | undefined, fallback: number): number {
   const result = value ?? fallback;
   if (!Number.isSafeInteger(result) || result < 1 || result > 2 ** 31 - 1) {
@@ -145,6 +151,9 @@ export class RpcSubprocessDriver implements SessionDriver {
   private readonly recovering = new Map<string, Set<string>>();
   private readonly recoveryOperations = new Map<string, Promise<StopReport>>();
   private readonly retainedLocks = new Map<string, SessionWriterLock>();
+  /** 按 pi 包路径和版本缓存的规则核对；第一次发现某个未测过的版本时开始，拉起和状态查询共用同一次核对。 */
+  private readonly rulesChecks = new Map<string, Promise<PiRulesCheck>>();
+  private lastStatus?: HarnessStatus;
   constructor(private readonly options: DriverOptions) {
     duration(options.readyTimeoutMs, 30_000);
     duration(options.heartbeatIntervalMs, 10_000);
@@ -196,28 +205,51 @@ export class RpcSubprocessDriver implements SessionDriver {
       return { name, path: candidates.values().next().value! };
     });
   }
-  /** 不支持的版本拒绝；未测过的版本还要先通过 pi-hostkit 对路径规则和参数解析的当场核对。 */
-  private async usablePi(): Promise<PiInstall> {
-    const pi = await locatePi(this.options.piPath ? { piPath: this.options.piPath } : {});
-    if (!pi.supported) {
-      throw failure("EAGORA_PI_VERSION", `不支持的 pi 版本：${pi.version}（${UNSUPPORTED_REASONS[pi.unsupportedReason ?? ""] ?? "原因未知"}）`);
+  private locate(): Promise<PiInstall> {
+    return locatePi(this.options.piPath ? { piPath: this.options.piPath } : {});
+  }
+  /** 未测过的版本开始（或取回已有的）规则核对；已测过和不支持的版本不核对。 */
+  private rulesCheck(pi: PiInstall): Promise<PiRulesCheck> | undefined {
+    if (!pi.supported || isTestedPiVersion(pi.version)) return undefined;
+    const key = `${pi.packageDir}\0${pi.version}`;
+    let check = this.rulesChecks.get(key);
+    if (!check) {
+      check = checkPiRules(pi).catch((error: unknown): PiRulesCheck => ({ ok: false, reason: "unverifiable", details: [String(error)] }));
+      this.rulesChecks.set(key, check);
     }
-    if (!isTestedPiVersion(pi.version)) {
-      const check = await checkPiRules(pi);
-      if (!check.ok) {
-        throw failure("EAGORA_PI_RULES", `pi ${pi.version} 未经测试，路径规则和参数解析的核对未通过（${RULES_REASONS[check.reason] ?? check.reason}）：${check.details.join("；").slice(0, 1000)}`);
-      }
+    return check;
+  }
+  /** 不支持的版本拒绝；未测过的版本还要先通过 pi-hostkit 对路径规则和参数解析的当场核对。拒绝发生在取写锁和拉起进程之前。 */
+  private async usablePi(): Promise<PiInstall> {
+    const pi = await this.locate();
+    if (!pi.supported) {
+      throw failure("EAGORA_PI_VERSION", `不支持的 pi 版本：${pi.version}（${UNSUPPORTED_REASONS[pi.unsupportedReason ?? ""] ?? "原因未知"}）`, "environment");
+    }
+    const check = await this.rulesCheck(pi);
+    if (check && !check.ok) {
+      throw failure("EAGORA_PI_RULES", `pi ${pi.version} 未经测试，路径规则和参数解析的核对未通过（${RULES_REASONS[check.reason] ?? check.reason}）：${check.details.join("；").slice(0, 1000)}`, "environment");
     }
     return pi;
   }
+  /**
+   * 最多等 STATUS_WAIT_MS。规则核对还没有结果时报 `pending`，核对在后台继续；定位 pi 本身超时（如刚启动时第一次查全局安装目录）
+   * 时报上一次的结果，还没有结果时报 `unavailable`。每次都重新定位 pi，pi 换了版本时就在这里开始对新版本的核对。
+   */
   async describe(): Promise<HarnessStatus> {
-    let pi: PiInstall;
-    try { pi = await locatePi(this.options.piPath ? { piPath: this.options.piPath } : {}); }
-    catch (error) { return { name: "pi", status: "unavailable", detail: error instanceof Error ? error.message : String(error) }; }
-    if (!pi.supported) return { name: "pi", version: pi.version, status: "unsupported", detail: UNSUPPORTED_REASONS[pi.unsupportedReason ?? ""] };
-    if (isTestedPiVersion(pi.version)) return { name: "pi", version: pi.version, status: "tested" };
-    const check = await checkPiRules(pi);
-    return { name: "pi", version: pi.version, status: "untested", rulesCheck: check.ok ? "ok" : check.reason,
+    const timeout = delay(STATUS_WAIT_MS, undefined, { ref: false });
+    const located = this.locate().then((pi) => ({ pi }), (error: unknown) => ({ error }));
+    const first = await Promise.race([located, timeout]);
+    if (!first) return this.lastStatus ?? { name: "pi", status: "unavailable", detail: "正在查找 pi" };
+    if ("error" in first) {
+      return this.lastStatus = { name: "pi", status: "unavailable", detail: first.error instanceof Error ? first.error.message : String(first.error) };
+    }
+    const pi = first.pi;
+    if (!pi.supported) return this.lastStatus = { name: "pi", version: pi.version, status: "unsupported", detail: UNSUPPORTED_REASONS[pi.unsupportedReason ?? ""] };
+    const pending = this.rulesCheck(pi);
+    if (!pending) return this.lastStatus = { name: "pi", version: pi.version, status: "tested" };
+    const check = await Promise.race([pending, timeout]);
+    if (!check) return this.lastStatus = { name: "pi", version: pi.version, status: "untested", rulesCheck: "pending" };
+    return this.lastStatus = { name: "pi", version: pi.version, status: "untested", rulesCheck: check.ok ? "ok" : check.reason,
       ...(check.ok ? {} : { detail: check.details.join("；").slice(0, 1000) }) };
   }
   async recoverOldRun(identity: ProcessIdentity, sessionFile?: string): Promise<StopReport> {
@@ -382,16 +414,21 @@ class RpcDriverHandle implements DriverHandle {
     });
     void proc.rpc.closed.then(() => { if (!this.stopping) this.fatal("RPC 管道关闭"); });
   }
-  async verifyLaunch(): Promise<void> {
-    const commands = await this.send({ type: "get_commands" }, { timeoutMs: 10_000 });
-    const commandProblem = commands.success ? commandSourceProblem(commands.data, { extensionPath: this.options.extensionPath!, skillPaths: this.spec.skillPaths ?? [] })
-      : `get_commands 失败：${commands.error ?? "没有错误信息"}`;
-    if (commandProblem) throw failure("EAGORA_RUNTIME_CHECK", commandProblem);
+  async verifyLaunch(): Promise<{ state: Record<string, unknown>; sessionId: string }> {
+    const commandProblem = await this.commandProblem(10_000);
+    if (commandProblem) throw failure("EAGORA_RUNTIME_CHECK", commandProblem, "runtime_check");
     const state = await this.send({ type: "get_state" }, { timeoutMs: 10_000 });
     const sessionProblem = state.success ? this.sessionProblem(state.data) : `get_state 失败：${state.error ?? "没有错误信息"}`;
-    if (sessionProblem) throw failure("EAGORA_RUNTIME_CHECK", sessionProblem);
+    if (sessionProblem) throw failure("EAGORA_RUNTIME_CHECK", sessionProblem, "runtime_check");
+    return { state: record(state.data), sessionId: this.sessionId! };
   }
-  /** 会话文件必须是拉起时指定的文件，sessionId 必须等于第一次核对到的值。 */
+  /** R2：命令只能来自 agora 扩展和本次传入的 skill。拉起时和每次心跳都核对，发现运行中才注册的命令。 */
+  private async commandProblem(timeoutMs: number): Promise<string | undefined> {
+    const commands = await this.send({ type: "get_commands" }, { timeoutMs });
+    return commands.success ? commandSourceProblem(commands.data, { extensionPath: this.options.extensionPath!, skillPaths: this.spec.skillPaths ?? [] })
+      : `get_commands 失败：${commands.error ?? "没有错误信息"}`;
+  }
+  /** 会话文件必须是拉起时指定的文件，sessionId 必须等于拉起核对时取得的值。 */
   private sessionProblem(data: unknown): string | undefined {
     const identity = sessionIdentity(data);
     if (!identity) return "get_state 缺少会话文件或会话 ID";
@@ -472,11 +509,14 @@ class RpcDriverHandle implements DriverHandle {
     if (!this.ready || this.stopping || this.heartbeatPending) return;
     this.heartbeatPending = true;
     try {
-      const response = await this.proc.rpc.send({ type: "get_state" }, { timeoutMs: duration(this.options.heartbeatTimeoutMs, 30_000) });
+      const timeoutMs = duration(this.options.heartbeatTimeoutMs, 30_000);
+      const response = await this.proc.rpc.send({ type: "get_state" }, { timeoutMs });
       if (!response.success) throw new Error(response.error ?? "心跳被拒绝");
       // pi 的 RPC 不转发 session_shutdown，会话被替换只能从 get_state 的会话身份发现。
       const problem = this.sessionProblem(response.data);
-      if (problem && !this.stopping) this.fatal("会话发生未授权替换", new Error(problem));
+      if (problem) { if (!this.stopping) this.fatal("会话发生未授权替换", new Error(problem)); return; }
+      const commandProblem = await this.commandProblem(timeoutMs);
+      if (commandProblem && !this.stopping) this.fatal("运行时安全核对未通过", new Error(commandProblem));
     } catch (error) { if (!this.stopping) this.fatal("心跳超时或失败", error); }
     finally { this.heartbeatPending = false; }
   }
