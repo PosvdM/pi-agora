@@ -1,0 +1,131 @@
+# 每天用 npm 上 pi 的最新正式版跑一次三平台全量测试。
+# 通过且它的次版本线不在 packages/daemon/pi-tested.json 中：开 PR 把它加进名单，并在 PR 分支上触发一次 CI。
+# 失败：开 issue；已有同标题、未关闭的 issue 时追加评论。
+# 开 PR 需要在仓库设置中打开“Allow GitHub Actions to create and approve pull requests”。
+name: 跟踪 pi 最新版
+
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 要测试的 pi 版本（x.y.z）；留空时取 npm 上的最新正式版
+        required: false
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: pi-latest-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: 确定 pi 版本
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      line: ${{ steps.check.outputs.line }}
+      listed: ${{ steps.check.outputs.listed }}
+      versions: ${{ steps.check.outputs.versions }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - id: check
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          version="$INPUT_VERSION"
+          if [ -z "$version" ]; then
+            version=$(npm view @earendil-works/pi-coding-agent dist-tags.latest)
+          fi
+          # 不是 x.y.z 正式版时报错退出。
+          result=$(node scripts/pi-tested.mjs check "$version")
+          echo "$result"
+          echo "$result" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: resolve
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+    with:
+      pi-versions: ${{ needs.resolve.outputs.versions }}
+
+  propose:
+    name: 开 PR 加入已测名单
+    needs: [resolve, test]
+    if: needs.test.result == 'success' && needs.resolve.outputs.listed == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      LINE: ${{ needs.resolve.outputs.line }}
+      BASE: ${{ github.ref_name }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      # 从测过的那个提交开分支。
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: |
+          title="已测 pi ${LINE}：将 ${VERSION} 加入已测名单"
+          existing=$(gh pr list --base "$BASE" --state open --limit 500 --json number,title \
+            | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty')
+          if [ -n "$existing" ]; then
+            echo "已有同内容的 PR #$existing，不重复开。"
+            exit 0
+          fi
+          branch="pi-tested/${VERSION}-${GITHUB_RUN_ID}"
+          git switch -c "$branch"
+          node scripts/pi-tested.mjs add "$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add packages/daemon/pi-tested.json
+          git commit -m "已测名单加入 pi ${VERSION}"
+          git push origin "$branch"
+          body=$(printf '%s\n' \
+            "定时跟踪在三平台上用 pi ${VERSION} 跑通了全量测试：${RUN_URL}" \
+            "" \
+            "这个 PR 把次版本线 ${LINE} 加进 \`packages/daemon/pi-tested.json\`，普通 CI 随之改为测试名单中最旧和最新的版本。" \
+            "" \
+            "PR 由 GITHUB_TOKEN 创建，不会自动触发 CI；工作流已在本分支上手动触发一次 CI，结果见本 PR 的检查列表。")
+          gh pr create --base "$BASE" --head "$branch" --title "$title" --body "$body"
+          gh workflow run ci.yml --ref "$branch"
+
+  report-failure:
+    name: 开 issue 报告失败
+    needs: [resolve, test]
+    if: always() && needs.resolve.result == 'success' && needs.test.result == 'failure'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      BASE: ${{ github.ref_name }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - run: |
+          title="pi ${VERSION} 未通过 CI 测试"
+          body="定时跟踪在 ${BASE} 分支上用 pi ${VERSION} 跑三平台全量测试失败：${RUN_URL}"
+          existing=$(gh issue list --state open --limit 500 --json number,title \
+            | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
