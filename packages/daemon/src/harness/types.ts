@@ -53,7 +53,7 @@ export interface HarnessStatus {
 
 /**
  * 驱动拒绝运行时抛出的错误带 `refusal` 字段，取值是中立的拒绝分类；领域层只看这个字段，不看驱动自己的 `code`。
- * - `environment`：运行环境不满足（如 Harness 版本不支持、未测过的版本核对不通过），在取会话写锁、拉起任何进程之前就拒绝。
+ * - `environment`：运行环境不满足（如找不到 Harness、Harness 版本不支持、未测过的版本核对不通过），在取会话写锁、拉起任何进程之前就拒绝。
  * - `runtime_check`：已经拉起，放行任务书之前的运行时安全核对不通过。
  * 错误的 `message` 是给用户看的原因，应包含 Harness 版本等排查所需的信息。
  */

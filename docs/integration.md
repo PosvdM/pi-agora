@@ -169,7 +169,7 @@ HTTP 签名入口的同步动作（包括 task takeover、limits、提问答复�
 
 - `status`：`tested`（在已测名单中）、`untested`（不在名单中，仍可拉起）、`unsupported`（pi-hostkit 判为不支持，拒绝拉起）、`unavailable`（找不到 pi，`detail` 为原因）。
 - `rulesCheck`：只在 `untested` 时出现，是 pi-hostkit `checkPiRules` 的结果：`ok`、`mismatch` 或 `unverifiable`。`mismatch` 和 `unverifiable` 时拒绝拉起子代理，`detail` 为差异说明。核对还没有结果时为 `pending`，此时拉起会等核对结果再决定。
-- 状态查询最多等约 1 秒，不等核对完成。daemon 启动时就定位 pi，未测过的版本在后台开始核对；之后每次状态查询都重新定位 pi，发现 pi 换了版本时对新版本开始核对。定位 pi 本身超过 1 秒时返回上一次的结果，还没有结果时返回 `unavailable`。
+- 状态查询最多等约 1 秒，不等核对完成。daemon 启动时就定位 pi，未测过的版本在后台开始核对；之后每次状态查询都重新定位 pi，发现 pi 换了版本时对新版本开始核对。定位 pi 本身超过 1 秒时返回上一次的结果，还没有结果时返回 `unavailable`；定位结果晚到时仍在后台开始核对。几次查询重叠时，后开始的查询的结果优先。
 - 使用自定义驱动、驱动不提供状态时为 `null`。
 
 判断规则见 [security.md](security.md#pi-版本与运行时核对)。

@@ -61,6 +61,8 @@ interface SessionRuntime {
   fatal: boolean;
   /** 本扩展 tool_call 已放行、尚未收到 tool_result 的调用。 */
   approvedCalls: Set<string>;
+  /** 各调用标识已发出 tool_execution_start、尚未收到 tool_execution_end 的执行数。 */
+  executions: Map<string, number>;
   initializing?: Promise<void>;
   authorizing?: Promise<void>;
   reconnecting?: Promise<void>;
@@ -263,13 +265,29 @@ export default function agoraExtension(pi: PiExtensionApi): void {
     if (r) recordFatal(r);
     return { content: [{ type: 'text', text: REJECTED_RESULT }], details: {}, isError: true };
   });
-  // pi 对每个调用先调用 tool_result 处理器，再发 tool_execution_end（1.5.0、1.7.0 实测，并行批次相同）。
-  // 放行后被取消或被后续钩子阻断的调用没有 tool_result，放行记录在这里作废，不能留给之后复用同一标识的执行。
+  // pi 对每个调用先发 tool_execution_start 再调 tool_call；执行过的调用先调 tool_result 处理器，再发 tool_execution_end（1.5.0、1.7.0 实测，
+  // 并行批次相同）。放行后被取消或被后续钩子阻断的调用没有 tool_result，放行记录在 tool_execution_end 作废，不能留给之后
+  // 复用同一标识的执行。并行批次里有几个调用用同一标识时，被阻断的那个在准备阶段就发 tool_execution_end，此时被放行的调用还没执行；
+  // 事件里只有标识，分不出是哪一个结束了，所以同一标识还有其他执行未结束时保留放行，最后一个结束时再作废。
+  pi.on('tool_execution_start', event => {
+    const id = (event as { toolCallId?: unknown } | undefined)?.toolCallId;
+    const r = runtime;
+    if (managed && r && typeof id === 'string') r.executions.set(id, (r.executions.get(id) ?? 0) + 1);
+  });
   pi.on('tool_execution_end', event => {
     const id = (event as { toolCallId?: unknown } | undefined)?.toolCallId;
-    if (managed && typeof id === 'string') runtime?.approvedCalls.delete(id);
+    const r = runtime;
+    if (!managed || !r || typeof id !== 'string') return;
+    const running = r.executions.get(id) ?? 0;
+    if (running > 1) { r.executions.set(id, running - 1); return; }
+    r.executions.delete(id);
+    r.approvedCalls.delete(id);
   });
-  pi.on('agent_end', () => { if (managed) runtime?.approvedCalls.clear(); });
+  pi.on('agent_end', () => {
+    if (!managed || !runtime) return;
+    runtime.approvedCalls.clear();
+    runtime.executions.clear();
+  });
   pi.on('user_bash', () => managed ? { result: { output: '只读协作会话不能执行命令', exitCode: 1, cancelled: false, truncated: false } } : undefined);
   pi.on('session_start', (_event, ctx) => {
     const sessionId = ctx.sessionManager.getSessionId();
@@ -277,7 +295,7 @@ export default function agoraExtension(pi: PiExtensionApi): void {
       if (runtime.sessionId === sessionId) return runtime.initializing;
       throw new Error('agora 不能在释放旧会话之前初始化其他会话');
     }
-    const r: SessionRuntime = { ctx, sessionId, controller: new AbortController(), ready: false, fatal: false, approvedCalls: new Set(), reconnectAfter: 0 };
+    const r: SessionRuntime = { ctx, sessionId, controller: new AbortController(), ready: false, fatal: false, approvedCalls: new Set(), executions: new Map(), reconnectAfter: 0 };
     runtime = r;
     r.initializing = initialize(r);
     return r.initializing;
@@ -298,6 +316,7 @@ export default function agoraExtension(pi: PiExtensionApi): void {
     runtime = undefined;
     r.ready = false;
     r.approvedCalls.clear();
+    r.executions.clear();
     r.controller.abort();
     clearInterval(r.leaseTimer);
     clearInterval(r.refreshTimer);

@@ -35,3 +35,14 @@ export function sessionIdentity(data: unknown): SessionIdentity | undefined {
   return typeof state.sessionFile === "string" && state.sessionFile && typeof state.sessionId === "string" && state.sessionId
     ? { sessionFile: state.sessionFile, sessionId: state.sessionId } : undefined;
 }
+
+/**
+ * RPC 响应是否表示成功：只认 `success === true`，其他值（含非布尔的真值）都按失败处理。
+ * 成功时返回 undefined，否则返回说明。
+ */
+export function rpcFailure(response: { command?: unknown; success?: unknown; error?: unknown }): string | undefined {
+  if (response.success === true) return undefined;
+  const command = typeof response.command === "string" && response.command ? response.command : "RPC 命令";
+  if (response.success !== false) return `${command} 的响应没有有效的成功标记`;
+  return `${command} 失败：${typeof response.error === "string" && response.error ? response.error : "没有错误信息"}`;
+}

@@ -107,10 +107,11 @@ daemon 拉起协作会话时生成一次性 launch ticket，经环境变量 `AGO
 
 ### 版本门槛
 
+- 找不到 pi（没有安装、配置的 `piPath` 失效，或 pi-hostkit 定位时出错）时拒绝拉起，错误码 `EAGORA_PI_NOT_FOUND`。
 - pi-hostkit 判为不支持的版本（低于 1.5.0、预发布版、版本号无法解析）一律拒绝拉起，错误码 `EAGORA_PI_VERSION`。
 - 已测过的版本记录在 `packages/daemon/pi-tested.json`，键为次版本线，同一次版本线上的补丁版本都算已测过；名单的维护见 [development.md](development.md#pi-版本)。
-- 未测过的版本，拉起子代理（以及按名字解析 skill）之前先调用 pi-hostkit 的 `checkPiRules`，当场比对这个 pi 的路径规则和参数解析与 hostkit 是否一致。结果不是 `ok` 时拒绝拉起，错误码 `EAGORA_PI_RULES`；任务的状态说明写明 pi 版本和原因（不一致或无法核对）。hostkit 按 pi 包路径和版本在进程内缓存结果，驱动也按同样的键保存进行中的核对，拉起和状态查询共用一次核对。
-- 这两种拒绝都发生在取会话写锁、拉起进程之前。驱动抛出的错误带中立的 `refusal: "environment"`（定义在 `packages/daemon/src/harness/types.ts`），daemon 的任务层只看这个字段：带 skill 的 spawn 返回 `409 harness_refused`；已创建的任务失败，run 记为正常结束，不留待清理状态。运行时核对不通过的错误带 `refusal: "runtime_check"`。
+- 未测过的版本，拉起子代理（以及按名字解析 skill）之前先调用 pi-hostkit 的 `checkPiRules`，当场比对这个 pi 的路径规则和参数解析与 hostkit 是否一致。结果不是 `ok` 时拒绝拉起，错误码 `EAGORA_PI_RULES`；任务的状态说明写明 pi 版本和原因（不一致或无法核对）。驱动按 pi 包路径和版本保存核对，拉起和状态查询共用一次核对；核对结束后只保留确定的结果（`ok`、`mismatch`）。`unverifiable` 可能来自 hostkit 的核对子进程临时起不来或异常退出，从结果上分不出能否复现，驱动不保留，下次拉起或状态查询重新调用 hostkit；能复现的 `unverifiable` 由 hostkit 自己缓存，重新调用不会再起子进程。
+- 以上拒绝都发生在取会话写锁、拉起进程之前，缺少受管扩展路径（`EAGORA_EXTENSION`）也一样。驱动抛出的错误带中立的 `refusal: "environment"`（定义在 `packages/daemon/src/harness/types.ts`），daemon 的任务层只看这个字段：带 skill 的 spawn 返回 `409 harness_refused`；已创建的任务失败，run 记为正常结束，不留待清理状态。运行时核对不通过的错误带 `refusal: "runtime_check"`。
 - `agora status`（`GET /v1/status`）的 `harness` 字段报告 pi 版本、已测过 / 未测过，以及未测过时的核对结果，见 [integration.md](integration.md#运行状态)。
 
 ### 运行时核对
@@ -123,7 +124,7 @@ daemon 拉起协作会话时生成一次性 launch ticket，经环境变量 `AGO
 | 项目目录不被信任（`--no-approve` 生效） | `ctx.isProjectTrusted()` 必须为 `false` | 同上 | 同上 |
 | 启动凭证不在进程环境中 | `process.env` 里没有 `AGORA_LAUNCH_TICKET` | 同上 | 同上 |
 | 没有加载其他扩展的命令、提示词模板或名单外的 skill | RPC `get_commands`：扩展命令的来源只能是 agora 扩展路径，skill 命令只能来自本次 `--skill` 传入的目录，不能有提示词模板，不认识的来源一律拒绝。命令的来源由 pi 按注册它的扩展填写，注册参数里的 `sourceInfo` 不被采用（1.5.0、1.7.0 实测） | daemon：RPC 二次核对之后、发送任务书之前，以及每次心跳 | 拉起时：拒绝拉起，任务失败，说明为“运行时安全核对未通过”；心跳时：停止运行 |
-| 每次工具执行都经过 `tool_call` 并遵守 `block` | 扩展记录 `tool_call` 放行的调用 ID，同一 ID 还有未用掉的放行时不再放行；`tool_result` 的调用 ID 不在其中，或扩展的会话运行时不存在，就把结果替换成“agora 权限检查失败，已拒绝工具结果”（`isError: true`，`details` 一并清空）并停止运行。pi 对每个调用先调用 `tool_result` 处理器、再发 `tool_execution_end`（1.5.0、1.7.0 实测，并行批次相同），放行记录在 `tool_execution_end`、`agent_end` 和会话关闭时作废，被取消的调用留下的放行不能被之后复用同一 ID 的执行使用。pi 只为实际执行过的调用发 `tool_result`，未知工具和参数错误不执行，不会误判 | 扩展 | 替换结果，上报 fatal 并关闭 pi。越权工具的输出不写入会话、不发给模型，但这次执行本身已经发生 |
+| 每次工具执行都经过 `tool_call` 并遵守 `block` | 扩展记录 `tool_call` 放行的调用 ID，同一 ID 还有未用掉的放行时不再放行；`tool_result` 的调用 ID 不在其中，或扩展的会话运行时不存在，就把结果替换成“agora 权限检查失败，已拒绝工具结果”（`isError: true`，`details` 一并清空）并停止运行。pi 对每个调用先调用 `tool_result` 处理器、再发 `tool_execution_end`（1.5.0、1.7.0 实测，并行批次相同），放行记录在 `tool_execution_end`、`agent_end` 和会话关闭时作废，被取消的调用留下的放行不能被之后复用同一 ID 的执行使用。并行批次里几个调用用同一 ID 时，被阻断的那个在准备阶段就发 `tool_execution_end`，事件里分不出是哪一个结束了，所以扩展按 `tool_execution_start` 计数，同一 ID 还有执行未结束时保留放行，最后一个结束时再作废。pi 只为实际执行过的调用发 `tool_result`，未知工具和参数错误不执行，不会误判 | 扩展 | 替换结果，上报 fatal 并关闭 pi。越权工具的输出不写入会话、不发给模型，但这次执行本身已经发生 |
 | 进程内不替换会话 | RPC `get_state`：会话文件必须是拉起时指定的文件，sessionId 必须存在且等于拉起核对时取得的值。daemon 入库的 pi 会话 ID 和心跳的基准取自同一次 `get_state` | daemon：拉起核对时，以及每次心跳（默认 10 秒） | 拉起时：拒绝拉起；心跳时：停止运行，原因为“会话发生未授权替换” |
 
 pi 的 RPC 不转发扩展事件 `session_shutdown`，所以会话被替换只能从 `get_state` 发现。扩展取消 `session_before_*` 仍是第一道防线，心跳核对是它失效时的兜底。
@@ -530,6 +531,7 @@ CI 的 `git-minimum` job 在 Ubuntu 22.04 容器中安装发行版 Git 2.34.1 �
 - **工具层权限**：路径校验和工具白名单不是沙箱，见 [architecture.md](architecture.md#权限档位)。
 - **pi 运行时核对的边界**（见[运行时核对](#运行时核对)）：
   - 跳过 `tool_call` 的执行要等 `tool_result` 才能发现。工具一直不返回，或 pi 不为它调用 `tool_result` 处理器时，扩展发现不了；执行期间 pi 经 RPC 发出的 `tool_execution_update` 部分输出会到达 daemon，替换不掉。
+  - 放行按调用 ID 记录。跳过 `tool_call` 的执行复用了另一个还在执行的合法调用的 ID、并且先于它返回时，会用掉那个调用的放行，结果不被替换；合法调用随后返回时结果被替换并停止运行。
   - 拉起之后才注册的命令要等下一次心跳（默认 10 秒）才能发现，两次心跳之间可以被调用。
   - 工具和命令的来源由 pi 按注册它的扩展填写。同一 pi 进程里有意篡改 pi 内部对象的代码可以改写来源；进程内的代码本来就能绕过任何进程内检查，这超出本设计的范围。
   - 版本和规则核对通过之后、写者进程启动之前，原地升级 pi 会让拉起的版本与核对的版本不同。

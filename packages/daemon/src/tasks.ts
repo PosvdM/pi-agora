@@ -47,7 +47,7 @@ export interface TaskOptions extends BudgetOptions {
   quotaRecovery?: "notify" | "auto";
 }
 function data(response: RpcResponse): Record<string, unknown> {
-  if (!response.success) throw new Error("pi 拒绝了控制命令");
+  if (response.success !== true) throw new Error("pi 拒绝了控制命令");
   return (response.data ?? {}) as Record<string, unknown>;
 }
 function failureDiagnostic(error: unknown, depth = 0): unknown {

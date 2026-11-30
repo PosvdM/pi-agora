@@ -651,6 +651,30 @@ test('child运行时核对：同一标识还有未用掉的放行时不再放行
   assert.deepEqual(f.handlers.get('tool_result')(toolResult('twice'), f.ctx), REJECTED, '两次 tool_call 只留下一次放行');
 });
 
+// pi 并行批次先逐个准备调用（tool_execution_start、tool_call），被阻断的调用当场发 tool_execution_end，放行的调用之后才执行。
+test('child运行时核对：并行批次里复用同一标识、被阻断的调用先结束，不作废另一个调用的放行', async t => {
+  const f = await readyChild(t);
+  const start = id => f.handlers.get('tool_execution_start')({ type: 'tool_execution_start', toolCallId: id, toolName: 'read', args: {} }, f.ctx);
+  const end = id => f.handlers.get('tool_execution_end')({ type: 'tool_execution_end', toolCallId: id, toolName: 'read', result: {}, isError: false }, f.ctx);
+  const call = id => f.handlers.get('tool_call')({ toolCallId: id, toolName: 'read', input: { path: 'public.txt' } }, f.ctx);
+  const result = id => f.handlers.get('tool_result')(toolResult(id), f.ctx);
+  // 第一个调用被放行，第二个复用标识被阻断并当场结束；第一个随后正常执行。
+  start('dup'); assert.equal(await call('dup'), undefined);
+  start('dup'); assert.match((await call('dup')).reason, /标识重复/);
+  end('dup');
+  assert.equal(result('dup'), undefined, '合法调用的结果不被替换');
+  end('dup');
+  assert.equal(f.shutdown, false);
+  assert.equal(f.wire.state.fatalCount, 0);
+  // 同样的批次里放行的调用被取消、没有 tool_result：同一标识的执行全部结束后放行作废。
+  start('cancelled'); assert.equal(await call('cancelled'), undefined);
+  start('cancelled'); assert.equal((await call('cancelled')).block, true);
+  end('cancelled'); end('cancelled');
+  assert.deepEqual(result('cancelled'), REJECTED);
+  assert.equal(f.shutdown, true);
+  await until(() => f.wire.state.fatalCount === 1);
+});
+
 test('child运行时核对：并行调用按 pi 的顺序（各自先 tool_result 再 tool_execution_end，完成顺序与发起顺序不同）不误判', async t => {
   const f = await readyChild(t);
   const end = id => f.handlers.get('tool_execution_end')({ type: 'tool_execution_end', toolCallId: id, toolName: 'read', result: {}, isError: false }, f.ctx);
