@@ -13,6 +13,8 @@ import type { ChildPolicy, LaunchIdentity, PiExtensionApi, SessionContext } from
 const taskSchema = agoraTaskSchema;
 /** pi 记录的扩展工具来源路径就是加载本模块的路径，受管子会话用它核对工具来源。 */
 const EXTENSION_FILE = fileURLToPath(import.meta.url);
+/** 没有经过本扩展放行的工具结果被替换成这段文字。 */
+const REJECTED_RESULT = 'agora 权限检查失败，已拒绝工具结果';
 function principalReference(ctx: SessionContext): string | undefined {
   const entries = ctx.sessionManager.getEntries();
   for (let i = entries.length - 1; i >= 0; i--) {
@@ -238,6 +240,8 @@ export default function agoraExtension(pi: PiExtensionApi): void {
         return { block: true, reason: 'agora 子会话尚未通过就绪检查' };
       }
       if (typeof event.toolCallId !== 'string' || !event.toolCallId) throw new Error('工具调用缺少标识');
+      // 同一标识还有一次放行没有用掉时不再放行，避免一次放行对应两次执行。
+      if (r.approvedCalls.has(event.toolCallId)) return { block: true, reason: 'agora 工具调用标识重复，已拒绝' };
       verifyChild(r, ctx);
       const reason = await checkToolPath(event, ctx, r.policy);
       if (!current(r) || !r.ready || r.fatal) return { block: true, reason: 'agora 协作会话已经关闭' };
@@ -250,13 +254,22 @@ export default function agoraExtension(pi: PiExtensionApi): void {
     }
   });
   // pi 只为实际执行过的工具调用发出 tool_result；没有经过本扩展放行的执行说明 pi 跳过了 tool_call 钩子。
+  // 这时替换掉结果，越权工具的输出不落盘、不回传模型；details 也要替换，否则 pi 保留原来的 details。
   pi.on('tool_result', event => {
+    if (!managed) return;
     const r = runtime;
-    if (!managed || !r) return;
     const id = (event as { toolCallId?: unknown } | undefined)?.toolCallId;
-    if (typeof id === 'string' && r.approvedCalls.delete(id)) return;
-    recordFatal(r);
+    if (r && typeof id === 'string' && r.approvedCalls.delete(id)) return;
+    if (r) recordFatal(r);
+    return { content: [{ type: 'text', text: REJECTED_RESULT }], details: {}, isError: true };
   });
+  // pi 对每个调用先调用 tool_result 处理器，再发 tool_execution_end（1.5.0、1.7.0 实测，并行批次相同）。
+  // 放行后被取消或被后续钩子阻断的调用没有 tool_result，放行记录在这里作废，不能留给之后复用同一标识的执行。
+  pi.on('tool_execution_end', event => {
+    const id = (event as { toolCallId?: unknown } | undefined)?.toolCallId;
+    if (managed && typeof id === 'string') runtime?.approvedCalls.delete(id);
+  });
+  pi.on('agent_end', () => { if (managed) runtime?.approvedCalls.clear(); });
   pi.on('user_bash', () => managed ? { result: { output: '只读协作会话不能执行命令', exitCode: 1, cancelled: false, truncated: false } } : undefined);
   pi.on('session_start', (_event, ctx) => {
     const sessionId = ctx.sessionManager.getSessionId();
@@ -284,6 +297,7 @@ export default function agoraExtension(pi: PiExtensionApi): void {
     if (!r) return;
     runtime = undefined;
     r.ready = false;
+    r.approvedCalls.clear();
     r.controller.abort();
     clearInterval(r.leaseTimer);
     clearInterval(r.refreshTimer);
