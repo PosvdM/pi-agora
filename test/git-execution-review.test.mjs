@@ -168,6 +168,10 @@ test('Git 辅助程序：difftool、browser、archive 和 IMAP 命令的真实�
   await f.positive('imap', () => f.raw(['imap-send'], f.raw(['format-patch', '-1', '--stdout'])));
   await assert.rejects(gitRead(f.cwd, 'imap-send'), /允许列表/);
   await t.test('send-email 本地 sendmail 程序正控', async sub => {
+    // git-send-email 在 Git for Windows 上经 MSYS2 Perl 的 fork 模拟运行。GitHub Windows 运行器上，19 次中有 2 次卡在探针执行之前，
+    // 直到 15 秒超时；本机用 Git 2.55 和 CI 同版本 2.56.1 运行 1000 多次未复现。macOS CI 覆盖这项正控；下方加固层拒绝 send-email 的断言三平台照常执行。
+    // Git for Windows 修复后删除这个跳过条件。
+    if (process.platform === 'win32') { sub.skip('Git for Windows 的 MSYS2 Perl 在 CI 上偶发卡死；正控由 macOS CI 执行，加固层拒绝仍有断言。'); return; }
     const execPath = f.raw(['--exec-path']).trim();
     if (!existsSync(path.join(execPath, 'git-send-email'))) { sub.skip('此 Git 安装未提供可选的 git-send-email；命令拒绝仍有断言。'); return; }
     const sendmail = await f.program('sendmail-probe', 'sendmail'), patch = path.join(f.root, 'message.patch');
