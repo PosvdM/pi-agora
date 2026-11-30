@@ -162,7 +162,7 @@ HTTP 签名入口的同步动作（包括 task takeover、limits、提问答复�
 `GET /v1/status` 的 `harness` 字段报告 daemon 用来拉起子代理的 Harness，目前只有 pi：
 
 ```json
-{ "name": "pi", "version": "1.7.0", "status": "untested", "rulesCheck": "ok" }
+{ "name": "pi", "version": "1.8.0", "status": "untested", "rulesCheck": "ok" }
 ```
 
 - `status`：`tested`（在已测名单中）、`untested`（不在名单中，仍可拉起）、`unsupported`（pi-hostkit 判为不支持，拒绝拉起）、`unavailable`（找不到 pi，`detail` 为原因）。

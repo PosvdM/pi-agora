@@ -227,7 +227,7 @@ macOS 完整测试后额外执行 25 次“忽略 abort 的 provider”真实用
 
 ### pi 版本
 
-`packages/daemon/pi-tested.json` 是已测名单，格式为 `{ "tested": { "1.5": "1.5.0", "1.6": "1.6.0" } }`：键是次版本线，值是三平台 CI 实际通过的确切版本。daemon 运行时（`harness/pi/versions.ts`）和 CI（`scripts/pi-tested.mjs`）读同一个文件，`test/pi-tested.test.mjs` 核对两者一致。
+`packages/daemon/pi-tested.json` 是已测名单，格式为 `{ "tested": { "1.5": "1.5.0", "1.7": "1.7.0" } }`：键是次版本线，值是三平台 CI 实际通过的确切版本。daemon 运行时（`harness/pi/versions.ts`）和 CI（`scripts/pi-tested.mjs`）读同一个文件，`test/pi-tested.test.mjs` 核对两者一致。
 
 - 普通 CI 的 `pi-versions` 任务运行 `node scripts/pi-tested.mjs matrix`，取名单中最旧和最新的确切版本作为矩阵，workflow 里不写版本号。
 - `.github/workflows/pi-latest.yml` 每天（UTC 2:23）和手动触发时，取 npm 上 `@earendil-works/pi-coding-agent` 的最新正式版（手动触发可指定版本）跑三平台全量测试。通过且它的次版本线不在名单中时，开 PR 把它加进名单，再用 `workflow_dispatch` 在 PR 分支上触发一次 CI（`GITHUB_TOKEN` 开的 PR 不会自动触发 CI）；已有同标题的未关闭 PR 时不重复开。失败时开标题为“pi <版本> 未通过 CI 测试”的 issue，已有同标题的未关闭 issue 时追加评论。
