@@ -87,7 +87,8 @@ class MockDriver {
 async function setup(t, options = {}) {
   const home = await mkdtemp(join(tmpdir(), 'agora-daemon-'));
   const driver = new MockDriver(options.driverOptions);
-  const daemon = await startDaemon({ home, driver, readyTimeoutMs: options.readyTimeoutMs ?? 500, maxConcurrentRuns: options.maxConcurrentRuns ?? 1 });
+  // 就绪期限默认沿用产品值；CI 磁盘慢时 SQLite 同步写会拖慢模拟启动，只有验证就绪超时的用例才传短期限。
+  const daemon = await startDaemon({ home, driver, readyTimeoutMs: options.readyTimeoutMs, maxConcurrentRuns: options.maxConcurrentRuns ?? 1 });
   const clients = [];
   t.after(async () => {
     for (const client of clients) client.close();
@@ -273,7 +274,7 @@ for (const [name, driverOptions] of [
   ['RPC会话路径不符', { stateOverride: { sessionFile: '/其他会话' } }],
   ['就绪超时', { noReady: true }],
 ]) test(`就绪失败关闭：${name}，无任务书且 ticket/token 失效`, async t => {
-  const f = await setup(t, { driverOptions, readyTimeoutMs: 100 }), main = await f.client();
+  const f = await setup(t, { driverOptions, ...(driverOptions.noReady ? { readyTimeoutMs: 100 } : {}) }), main = await f.client();
   const spawned = await f.spawn(main);
   await until(() => f.daemon.store.task(spawned.taskId).status === 'failed');
   const handle = f.driver.handles[0];

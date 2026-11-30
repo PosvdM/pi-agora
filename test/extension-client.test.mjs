@@ -221,6 +221,14 @@ test('stale daemon.json只在连接失败时自动拉起，fixture使用隔离HO
         try { await access(join(home, 'client-fixture-exited')); break; }
         catch { if (Date.now() >= deadline) throw new Error('测试后台进程没有退出，保留现场'); await delay(20); }
       }
+      // 退出标记在 exit 事件里写下，此时进程尚未结束；Windows 上它的工作目录仍占用 home，须等 pid 消失后再删除。
+      const { pid } = JSON.parse(await readFile(join(home, 'client-fixture-pid.json'), 'utf8'));
+      for (;;) {
+        try { process.kill(pid, 0); }
+        catch (error) { if (error.code === 'ESRCH') break; throw error; }
+        if (Date.now() >= deadline) throw new Error(`测试后台进程 ${pid} 写下退出标记后仍未结束，保留现场`);
+        await delay(20);
+      }
       await rm(home, { recursive: true, force: true });
     } catch (error) {
       // 仅终止本测试目录中记录的单进程 fixture，失败现场保留以供检查。
