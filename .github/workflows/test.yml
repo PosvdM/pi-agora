@@ -44,7 +44,9 @@ jobs:
           cache: npm
       - run: npm ci
       - name: 安装 pi ${{ matrix.pi }}
-        run: npm install -g @earendil-works/pi-coding-agent@${{ matrix.pi }}
+        # 版本取自上面的 HOSTKIT_TEST_PI_VERSION，不把 matrix 值直接拼进命令；Windows 默认是 pwsh，这里统一用 bash 读环境变量。
+        shell: bash
+        run: npm install -g "@earendil-works/pi-coding-agent@$HOSTKIT_TEST_PI_VERSION"
       - name: 启动 Linux 用户 systemd 实例
         if: runner.os == 'Linux'
         run: |

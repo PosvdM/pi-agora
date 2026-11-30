@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { isSupportedPiVersion } from 'pi-hostkit';
 import { testedPiVersions } from '../packages/daemon/dist/harness/pi/versions.js';
-import { TESTED_FILE, addVersion, lineOf, matrixVersions, parseTested } from '../scripts/pi-tested.mjs';
+import { TESTED_FILE, addVersion, latestRelease, lineOf, matrixVersions, parseTested } from '../scripts/pi-tested.mjs';
 
 test('已测名单：仓库里的名单合法，版本都受 pi-hostkit 支持，运行时与 CI 读到的内容一致', () => {
   const entries = parseTested(readFileSync(TESTED_FILE, 'utf8'));
@@ -16,6 +16,13 @@ test('已测名单：CI 测最旧和最新的确切版本，次版本线按数�
   assert.deepEqual(entries.map(([line]) => line), ['1.5', '1.9', '1.10']);
   assert.deepEqual(matrixVersions(entries), ['1.5.0', '1.10.2']);
   assert.deepEqual(matrixVersions(parseTested(JSON.stringify({ tested: { '1.5': '1.5.0' } }))), ['1.5.0']);
+});
+
+test('已测名单：定时跟踪取最新的正式版，跳过更新的预发布版', () => {
+  assert.equal(latestRelease(JSON.stringify(['1.5.0', '1.10.0', '1.9.3', '1.11.0-rc.1', '2.0.0-beta.1'])), '1.10.0');
+  assert.equal(latestRelease(JSON.stringify('1.7.0')), '1.7.0');
+  assert.equal(latestRelease(JSON.stringify(['1.1000000.0', '2.0.0', '1.999999.9'])), '2.0.0');
+  assert.throws(() => latestRelease(JSON.stringify(['1.8.0-rc.1'])), /正式版/);
 });
 
 test('已测名单：拒绝格式不对的名单', () => {

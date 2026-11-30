@@ -230,7 +230,7 @@ macOS 完整测试后额外执行 25 次“忽略 abort 的 provider”真实用
 `packages/daemon/pi-tested.json` 是已测名单，格式为 `{ "tested": { "1.5": "1.5.0", "1.7": "1.7.0" } }`：键是次版本线，值是三平台 CI 实际通过的确切版本。daemon 运行时（`harness/pi/versions.ts`）和 CI（`scripts/pi-tested.mjs`）读同一个文件，`test/pi-tested.test.mjs` 核对两者一致。
 
 - 普通 CI 的 `pi-versions` 任务运行 `node scripts/pi-tested.mjs matrix`，取名单中最旧和最新的确切版本作为矩阵，workflow 里不写版本号。
-- `.github/workflows/pi-latest.yml` 每天（UTC 2:23）和手动触发时，取 npm 上 `@earendil-works/pi-coding-agent` 的最新正式版（手动触发可指定版本）跑三平台全量测试。通过且它的次版本线不在名单中时，开 PR 把它加进名单，再用 `workflow_dispatch` 在 PR 分支上触发一次 CI（`GITHUB_TOKEN` 开的 PR 不会自动触发 CI）；已有同标题的未关闭 PR 时不重复开。失败时开标题为“pi <版本> 未通过 CI 测试”的 issue，已有同标题的未关闭 issue 时追加评论。
+- `.github/workflows/pi-latest.yml` 每天（UTC 2:23）和手动触发时，取 npm 上 `@earendil-works/pi-coding-agent` 的最新正式版（手动触发可指定版本）跑三平台全量测试。通过且它的次版本线不在名单中时，从分支 `pi-tested/<目标分支>/<版本>` 开 PR 把它加进名单，再用 `workflow_dispatch` 在 PR 分支上触发一次 CI（`GITHUB_TOKEN` 开的 PR 不会自动触发 CI）。是否已开 PR 按这个分支判断，只认本仓库分支开的 PR，fork 里同名分支开的不算；是否已触发 CI 按分支当前的提交判断。这个任务可以重跑，已有的分支、PR 和手动触发的 CI 不重复建，缺哪一步补哪一步。失败时开标题为“pi <版本> 未通过 CI 测试”的 issue，已有同标题的未关闭 issue 时追加评论。
 - 开 PR 需要仓库设置中的“Allow GitHub Actions to create and approve pull requests”（`can_approve_pull_request_reviews`）保持打开；权限按任务分配，测试任务只有 `contents: read`。
 - 定时任务只在默认分支运行；公开仓库 60 天没有提交时 GitHub 会停用定时任务，需要在 Actions 页面重新启用。
 - 手动加入新版本：先在三平台 CI 上用该版本跑通全量测试，再运行 `node scripts/pi-tested.mjs add <版本>` 并提交。不要在 CI 通过之前改名单。

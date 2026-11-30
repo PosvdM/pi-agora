@@ -1,5 +1,6 @@
 # 每天用 npm 上 pi 的最新正式版跑一次三平台全量测试。
 # 通过且它的次版本线不在 packages/daemon/pi-tested.json 中：开 PR 把它加进名单，并在 PR 分支上触发一次 CI。
+# 开 PR 的任务可以重跑：已有的分支、PR 和手动触发的 CI 都不重复建，缺哪一步补哪一步。
 # 失败：开 issue；已有同标题、未关闭的 issue 时追加评论。
 # 开 PR 需要在仓库设置中打开“Allow GitHub Actions to create and approve pull requests”。
 name: 跟踪 pi 最新版
@@ -42,7 +43,9 @@ jobs:
         run: |
           version="$INPUT_VERSION"
           if [ -z "$version" ]; then
-            version=$(npm view @earendil-works/pi-coding-agent dist-tags.latest)
+            # latest 标签可能指向预发布版，所以从全部版本中取最新的正式版。
+            npm view @earendil-works/pi-coding-agent versions --json > "$RUNNER_TEMP/pi-versions.json"
+            version=$(node scripts/pi-tested.mjs latest "$RUNNER_TEMP/pi-versions.json")
           fi
           # 不是 x.y.z 正式版时报错退出。
           result=$(node scripts/pi-tested.mjs check "$version")
@@ -82,28 +85,48 @@ jobs:
           node-version: 24
       - run: |
           title="已测 pi ${LINE}：将 ${VERSION} 加入已测名单"
-          existing=$(gh pr list --base "$BASE" --state open --limit 500 --json number,title \
-            | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty')
+          # 分支名由目标分支和版本决定，同一目标分支、同一版本只有一个 PR 分支。按分支而不是按标题判断 PR 是否已开。
+          # --head 只按分支名匹配，不区分来源仓库；只认来自本仓库的 PR，fork 里同名分支开的 PR 不算。
+          branch="pi-tested/${BASE}/${VERSION}"
+          existing=$(gh pr list --base "$BASE" --head "$branch" --state open --json number,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository == false)][0].number // empty')
           if [ -n "$existing" ]; then
-            echo "已有同内容的 PR #$existing，不重复开。"
-            exit 0
+            echo "已有从 $branch 开到 $BASE 的 PR #$existing，不重复开。"
+          elif git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            # 上次推送了分支、没开成 PR（或 PR 已关闭）：确认分支上的名单加了这个版本，再用它开 PR。
+            git fetch --no-tags origin "$branch"
+            if ! git show FETCH_HEAD:packages/daemon/pi-tested.json | jq -e --arg l "$LINE" --arg v "$VERSION" '.tested[$l] == $v' > /dev/null; then
+              echo "::error::分支 $branch 已存在，但它的 packages/daemon/pi-tested.json 中没有 $LINE: $VERSION"
+              exit 1
+            fi
+            echo "分支 $branch 已存在，用它开 PR。"
+          else
+            git switch -c "$branch"
+            node scripts/pi-tested.mjs add "$VERSION"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add packages/daemon/pi-tested.json
+            git commit -m "已测名单加入 pi ${VERSION}"
+            git push origin "$branch"
           fi
-          branch="pi-tested/${VERSION}-${GITHUB_RUN_ID}"
-          git switch -c "$branch"
-          node scripts/pi-tested.mjs add "$VERSION"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add packages/daemon/pi-tested.json
-          git commit -m "已测名单加入 pi ${VERSION}"
-          git push origin "$branch"
-          body=$(printf '%s\n' \
-            "定时跟踪在三平台上用 pi ${VERSION} 跑通了全量测试：${RUN_URL}" \
-            "" \
-            "这个 PR 把次版本线 ${LINE} 加进 \`packages/daemon/pi-tested.json\`，普通 CI 随之改为测试名单中最旧和最新的版本。" \
-            "" \
-            "PR 由 GITHUB_TOKEN 创建，不会自动触发 CI；工作流已在本分支上手动触发一次 CI，结果见本 PR 的检查列表。")
-          gh pr create --base "$BASE" --head "$branch" --title "$title" --body "$body"
-          gh workflow run ci.yml --ref "$branch"
+          if [ -z "$existing" ]; then
+            body=$(printf '%s\n' \
+              "定时跟踪在三平台上用 pi ${VERSION} 跑通了全量测试：${RUN_URL}" \
+              "" \
+              "这个 PR 把次版本线 ${LINE} 加进 \`packages/daemon/pi-tested.json\`，普通 CI 随之改为测试名单中最旧和最新的版本。" \
+              "" \
+              "PR 由 GITHUB_TOKEN 创建，它的 pull_request CI 要维护者在本 PR 上批准后才运行。工作流已在本分支上手动触发一次 CI，这次运行不显示在本 PR 的检查列表里，结果见：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/workflows/ci.yml?query=branch%3A${branch//\//%2F}")
+            gh pr create --base "$BASE" --head "$branch" --title "$title" --body "$body"
+          fi
+          # GITHUB_TOKEN 开的 PR 不会自动运行 CI。分支当前的提交还没有手动触发过 CI 时触发一次；上次触发失败的，
+          # 重跑本任务即可补上。按提交判断，分支上旧提交的 CI 不算。
+          head=$(git ls-remote --exit-code origin "refs/heads/$branch" | cut -f1)
+          dispatched=$(gh run list --workflow ci.yml --branch "$branch" --commit "$head" --event workflow_dispatch --limit 1 --json databaseId --jq length)
+          if [ "$dispatched" = 0 ]; then
+            gh workflow run ci.yml --ref "$branch"
+          else
+            echo "分支 $branch 的提交 $head 已手动触发过 CI，不重复触发。"
+          fi
 
   report-failure:
     name: 开 issue 报告失败

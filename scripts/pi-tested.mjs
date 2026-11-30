@@ -7,6 +7,7 @@
 //   node scripts/pi-tested.mjs matrix           输出普通 CI 要测的版本（名单中最旧和最新的确切版本）的 JSON 数组
 //   node scripts/pi-tested.mjs check <version>  输出 version、line、listed、versions 四行，供写入 $GITHUB_OUTPUT
 //   node scripts/pi-tested.mjs add <version>    把 version 加进名单（该次版本线已在名单中时报错）
+//   node scripts/pi-tested.mjs latest <file>    输出 file（`npm view <包> versions --json` 的输出）中最新的正式版
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,9 +24,12 @@ export function lineOf(version) {
   return `${Number(match[1])}.${Number(match[2])}`;
 }
 
-function lineKey(line) {
-  const [major, minor] = LINE.exec(line).slice(1).map(Number);
-  return major * 1e6 + minor;
+/** 按数值逐段比较 `x.y` 或 `x.y.z`，段数相同。 */
+function compareNumeric(a, b) {
+  const x = a.split(".").map(BigInt);
+  const y = b.split(".").map(BigInt);
+  for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;
+  return 0;
 }
 
 /** 校验名单内容，返回按次版本线排序的 `[line, version]` 列表。 */
@@ -42,7 +46,7 @@ export function parseTested(text) {
     if (!LINE.exec(line)) throw new Error(`次版本线写法不对：${JSON.stringify(line)}`);
     if (typeof version !== "string" || lineOf(version) !== line) throw new Error(`${line} 的版本不在这条次版本线上：${JSON.stringify(version)}`);
   }
-  return entries.sort((a, b) => lineKey(a[0]) - lineKey(b[0]));
+  return entries.sort((a, b) => compareNumeric(a[0], b[0]));
 }
 
 /** 普通 CI 要测的版本：名单中最旧和最新的确切版本（只有一条线时只有一个）。 */
@@ -54,11 +58,26 @@ export function matrixVersions(entries) {
 export function addVersion(entries, version) {
   const line = lineOf(version);
   if (entries.some(([l]) => l === line)) throw new Error(`次版本线 ${line} 已在名单中`);
-  const tested = Object.fromEntries([...entries, [line, version]].sort((a, b) => lineKey(a[0]) - lineKey(b[0])));
+  const tested = Object.fromEntries([...entries, [line, version]].sort((a, b) => compareNumeric(a[0], b[0])));
   return `${JSON.stringify({ tested }, null, 2)}\n`;
 }
 
+/**
+ * `npm view <包> versions --json` 输出中最新的正式版（`x.y.z`，不含预发布版）。
+ * npm 的 `latest` 标签可能指向预发布版，所以不用它。没有正式版时抛错。
+ */
+export function latestRelease(text) {
+  const data = JSON.parse(text);
+  const versions = (Array.isArray(data) ? data : [data]).filter((v) => typeof v === "string" && VERSION.test(v));
+  if (versions.length === 0) throw new Error("没有正式版");
+  return versions.sort(compareNumeric).at(-1);
+}
+
 function main([command, version]) {
+  if (command === "latest") {
+    console.log(latestRelease(readFileSync(version, "utf8")));
+    return;
+  }
   const entries = parseTested(readFileSync(TESTED_FILE, "utf8"));
   if (command === "matrix") {
     console.log(JSON.stringify(matrixVersions(entries)));
