@@ -1,6 +1,6 @@
 # Harness 耦合清单
 
-本清单覆盖源码、测试、配置、CLI 输出及项目文档。当前运行时仅支持 pi 1.5.x 和 1.6.x。目录边界见 [总体架构的 Harness 适配层](architecture.md#harness-适配层)。
+本清单覆盖源码、测试、配置、CLI 输出及项目文档。当前运行时支持 pi 1.5.0 及以上的正式版，已测过和未测过的版本见 [security.md](security.md#pi-版本与运行时核对)。目录边界见 [总体架构的 Harness 适配层](architecture.md#harness-适配层)。
 
 代价指替换该项所依赖的 Harness 行为所需的改动范围：低表示适配层内的局部替换，中表示需要实现并验证一组能力，高表示涉及领域调用方、持久化、公开协议或扩展生命周期。整体迁移文件的代价与替换其行为的代价不同；本轮只收拢不改变调用方合同的代码，不实现其他 Harness。
 
@@ -8,7 +8,7 @@
 
 | 位置 | pi 依赖 | 更换 Harness 时的工作 | 代价 |
 | --- | --- | --- | --- |
-| `packages/daemon/src/harness/pi/driver.ts`：`RpcSubprocessDriver.start` | `locatePi`、pi 版本检查、hostkit 的 `spawnWriter` 与 pi RPC 启动门闩。 | 替换定位、版本约束和启动门闩；保持写锁先于会话写者、身份记录先于放行的保证。停止依赖 hostkit 的退出可见性，适配器在有效报告后只核对一次身份；alive / unknown 保锁，显式重试不重放底层停止。hostkit 的写者 API 也校验 pi 参数，不能直接当作通用进程启动器。 | 中 |
+| `packages/daemon/src/harness/pi/driver.ts`：`RpcSubprocessDriver.start` | `locatePi`、pi 版本门槛（`harness/pi/versions.ts` 的已测名单与 hostkit 的 `checkPiRules`）、hostkit 的 `spawnWriter` 与 pi RPC 启动门闩。 | 替换定位、版本约束和启动门闩；保持写锁先于会话写者、身份记录先于放行的保证。停止依赖 hostkit 的退出可见性，适配器在有效报告后只核对一次身份；alive / unknown 保锁，显式重试不重放底层停止。hostkit 的写者 API 也校验 pi 参数，不能直接当作通用进程启动器。 | 中 |
 | `packages/daemon/src/harness/pi/launch.ts`：`buildPiArgv` | `--mode rpc`、`--session-dir`、`--session`、`--model`、`--thinking`、`--tools`、资源开关和显式扩展 / skill 参数。 | 在新适配器中生成原生参数并验证资源隔离；当前参数顺序、默认工具及路径传递保持原样。 | 低 |
 | `packages/daemon/src/index.ts`：`DaemonOptions/startDaemon/childEnvironment`；`main.ts` | `piPath`、`extensionPath`、默认 pi 扩展产物位置、`--pi-path` / `--extension-path`，清理环境中的 `PI_PANE_HOME`。 | 在了解目标接口后确定 Harness 选择和配置兼容；保留现有启动参数。 | 中 |
 
@@ -16,7 +16,7 @@
 
 | 位置 | pi 依赖 | 更换 Harness 时的工作 | 代价 |
 | --- | --- | --- | --- |
-| `harness/pi/driver.ts`：`DriverHandle/SessionDriver/RpcDriverHandle` | hostkit 的 `RpcCommand/RpcResponse/RpcEvent`、UI 请求与响应；RPC 命令白名单、`get_state` 心跳、`extension_error`、未授权会话替换检测及工具事件诊断。 | 定义目标 Harness 的命令、就绪、事件、UI、停止和恢复合同；不能将现有 `SessionDriver` 视为中立协议。 | 中 |
+| `harness/pi/driver.ts`：`DriverHandle/SessionDriver/RpcDriverHandle` | hostkit 的 `RpcCommand/RpcResponse/RpcEvent`、UI 请求与响应；RPC 命令白名单、`get_state` 心跳与会话身份比对、`verifyLaunch` 的 `get_commands` 命令来源核对（`runtime-checks.ts`）、`extension_error` 及工具事件诊断；`describe` 报告 pi 版本状态。 | 定义目标 Harness 的命令、就绪、事件、UI、停止和恢复合同；不能将现有 `SessionDriver` 视为中立协议。 | 中 |
 | `packages/daemon/src/tasks.ts`：`data/launch/settle/trackSteer` 及返工、恢复、停止流程 | 直接发 `get_available_models/get_state/prompt/steer/get_last_assistant_text/get_session_stats/clear_queue` 等；解析 `model`、`thinkingLevel`、`sessionFile/sessionId`、`agent_settled`、`queue_update`、`message_end`、`stopReason/errorMessage` 和被清队列内容。 | 将就绪核对、提示与返工、结果读取、队列追踪和 settled 状态整体改为中立能力，覆盖串行控制、去重和中断竞态。 | 高，仅记录 |
 
 ## 会话文件
@@ -34,7 +34,7 @@
 
 | 位置 | pi 依赖 | 更换 Harness 时的工作 | 代价 |
 | --- | --- | --- | --- |
-| `packages/extension/src/types.ts`、`index.ts` | `registerTool/appendEntry/sendMessage`、sessionManager、模型与 thinking 查询；session / turn / tool / settled / shutdown 钩子及取消、阻断返回值；`cache_warming_decision` 事件与 `ctx.isIdle()`，用于停止受管会话的空闲缓存预热。整个包属于 pi 侧适配。 | 实现对应 Harness 的扩展包或其他桥接方式；保持两阶段就绪、工具调用 fail closed、token 与生命周期绑定。 | 高 |
+| `packages/extension/src/types.ts`、`index.ts` | `registerTool/appendEntry/sendMessage`、sessionManager、模型与 thinking 查询；运行时核对用的 `getAllTools` 来源与暴露方式、`ctx.isProjectTrusted`、`tool_result` 调用 ID；session / turn / tool / settled / shutdown 钩子及取消、阻断返回值；`cache_warming_decision` 事件与 `ctx.isIdle()`，用于停止受管会话的空闲缓存预热。整个包属于 pi 侧适配。 | 实现对应 Harness 的扩展包或其他桥接方式；保持两阶段就绪、工具调用 fail closed、token 与生命周期绑定。 | 高 |
 | `packages/extension/src/notifications.ts` | `sendMessage`、`followUp`、`triggerTurn` 与 pi 已持久化条目。 | 替换注入与唤醒机制，保留 outbox 为准、落盘后确认和每代去重规则。 | 高 |
 
 ## usage 与额度错误
@@ -82,13 +82,13 @@
 | `packages/protocol/src/index.ts`：`ThinkingLevel/EXPLORE_TOOLS/ReadyReport/spawnTaskSchema`；`tasks.ts/auth.ts` 的工具与模型策略 | thinking 枚举、`provider/id` 模型名、内置工具名、扩展版本及就绪字段。 | 做能力映射并确定协议兼容，不扩散新 Harness 原始字段到领域层。 | 高，仅记录 |
 | `packages/protocol/src/client.ts`：`agoraHome`；`packages/cli/src/index.ts`；`packages/daemon/src/main.ts` | 默认 `~/.pi/agora`，worktree 默认 `~/.pi/agora-worktrees`。client 自动启动的是 agora daemon，不是 pi。 | 确定目录兼容与旧数据发现，避免更换 Harness 后误开空数据目录。 | 中 |
 | `packages/cli/src/index.ts`：`HELP/runCli`；`server.ts`：`sessionView` | 帮助称“pi 协作引擎”；`ls/show` 原样输出含 `piSessionId` 的 HTTP JSON。 | 品牌文案可局部修改；字段需要版本兼容。当前 CLI 输出保持不变，连接错误仅补底层错误码。 | 文案低；字段高 |
-| 各 `package.json`、`package-lock.json`、`.github/workflows/ci.yml` | pi-agora 品牌和包描述、固定 pi-hostkit 依赖；CI 分别安装真实 pi 1.5.0 和 1.6.0。 | 核对平台包哪些 API 为 pi 专用；为新适配器提供独立运行时安装与矩阵。 | 中 |
+| 各 `package.json`、`package-lock.json`、`.github/workflows/ci.yml` | pi-agora 品牌和包描述、固定 pi-hostkit 依赖；已测名单 `packages/daemon/pi-tested.json` 与 `scripts/pi-tested.mjs`；CI 安装名单中最旧和最新的真实 pi，`pi-latest.yml` 每天测 pi 最新版。 | 核对平台包哪些 API 为 pi 专用；为新适配器提供独立运行时安装与矩阵。 | 中 |
 
 ## 测试与文档
 
 | 位置 | pi 依赖 | 更换 Harness 时的工作 | 代价 |
 | --- | --- | --- | --- |
-| `test/fixtures/driver-helpers.mjs`、`driver-host.mjs`、`driver-fault-worker.mjs`；`test/driver*.test.mjs` | 真实 pi（pi-hostkit 支持范围内的版本）、`PI_PACKAGE`、`HOSTKIT_TEST_PI_VERSION` 与 `PI_*` 环境、用户 settings、写锁和 RPC；D15 内存加载 pi 实现并替换 hostkit，旧 `dist/driver.js` 导入继续可用。 | 为新 Harness 保留相同故障语义和独立真实夹具；不要只替换 mock。 | 中 |
+| `test/fixtures/driver-helpers.mjs`、`driver-host.mjs`、`driver-fault-worker.mjs`；`test/driver*.test.mjs` | 真实 pi（pi-hostkit 支持的版本）、`PI_PACKAGE`、`HOSTKIT_TEST_PI_VERSION` 与 `PI_*` 环境、用户 settings、写锁和 RPC；D15 内存加载 pi 实现并替换 hostkit，旧 `dist/driver.js` 导入继续可用。 | 为新 Harness 保留相同故障语义和独立真实夹具；不要只替换 mock。 | 中 |
 | `test/fixtures/*provider.ts`、`driver-extension.ts`、`notify-extension.ts`；`test/*e2e*.test.mjs`、`daemon*.test.mjs`、`cli.test.mjs`、`notification-clear-1b.test.mjs`、`claim-fork-1b.test.mjs` | pi Provider 注册、`@earendil-works/pi-ai/compat`、扩展工具与命令、`AgentSession/SessionManager`、真实会话格式和通知落盘。CLI 测试也有真实 pi 夹具。 | 替换模型假服务接入和运行夹具，保持不联网、HOME 隔离、正负控制、进程清理和通知证明。 | 高 |
 | `test/extension*.test.mjs`、`permissions-1b.test.mjs`、`notice-fork.test.mjs`、`notify-faults.test.mjs`；`experiments/p0/` | pi 扩展 API mock、生命周期、路径、消息字段和早期 pi 行为实测。 | 更新目标 Harness 的契约测试并独立实测；P0 文件属于历史证据，不能将其结果当作新 Harness 证据。 | 中—高 |
 | `test/task-1b.test.mjs`、`task-d15.test.mjs` | 假驱动构造 pi RPC 响应和事件，领域测试仍知道队列与会话格式。 | 随高成本任务层解耦统一替换，不只更新文件导入。 | 高 |

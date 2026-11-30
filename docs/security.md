@@ -101,6 +101,42 @@ daemon 拉起协作会话时生成一次性 launch ticket，经环境变量 `AGO
 
 生产配置保持 fail closed。工具白名单不会阻止未列入名单的 MCP 服务器启动，因此不能只添加 `mcp__<server>__*` 就声称实现隔离。待 pi CLI 提供独立凭证路径或 MCP 来源覆盖能力后，再考虑私有配置目录、白名单 MCP 配置和已保存信任的受控投影；当前不复制凭证、不投影配置、不改变项目文件。
 
+## pi 版本与运行时核对
+
+协作会话的安全依赖一组 pi 的行为前提，例如 `-ne` 不加载其他扩展、每次工具执行都经过 `tool_call`。pi 没有版本上限，这些前提不靠版本号保证：能在运行时核对的，每次拉起子代理都核对，核对失败就拒绝拉起或停止运行；核对不了的，靠“已测过”名单和 CI 跟踪 pi 新版本来发现。
+
+### 版本门槛
+
+- pi-hostkit 判为不支持的版本（低于 1.5.0、预发布版、版本号无法解析）一律拒绝拉起，错误码 `EAGORA_PI_VERSION`。
+- 已测过的版本记录在 `packages/daemon/pi-tested.json`，键为次版本线，同一次版本线上的补丁版本都算已测过；名单的维护见 [development.md](development.md#pi-版本)。
+- 未测过的版本，拉起子代理（以及按名字解析 skill）之前先调用 pi-hostkit 的 `checkPiRules`，当场比对这个 pi 的路径规则和参数解析与 hostkit 是否一致。结果不是 `ok` 时拒绝拉起，错误码 `EAGORA_PI_RULES`；任务的状态说明写明 pi 版本和原因（不一致或无法核对）。hostkit 按 pi 包路径和版本在进程内缓存结果。
+- `agora status`（`GET /v1/status`）的 `harness` 字段报告 pi 版本、已测过 / 未测过，以及未测过时的核对结果，见 [integration.md](integration.md#运行状态)。
+
+### 运行时核对
+
+以下核对每次拉起都做，与 pi 版本无关。pi 缺少相应的 API，或字段形状认不出来，都按核对失败处理。
+
+| 前提 | 核对 | 位置 | 失败时 |
+| --- | --- | --- | --- |
+| 模型能调用的工具只有策略内的内置工具和 agora 自己的工具 | `pi.getAllTools()` 的每一项：内置工具的来源必须是 `builtin:<名称>` 且在策略的工具名单内；其他工具必须是 agora 的工具，来源路径与 agora 扩展模块的真实路径一致；暴露方式只能是 `direct`，不能带 `reachesTools`（不能调用或加载其他工具）；活动工具都在其中。另一个扩展注册同名工具覆盖内置 `read` 时，活动工具名单不变，只有这一项能发现 | 扩展：就绪前、最终授权、每次 `tool_call` 前后 | 不报告就绪或拒绝工具调用，上报 fatal 并关闭 pi |
+| 项目目录不被信任（`--no-approve` 生效） | `ctx.isProjectTrusted()` 必须为 `false` | 同上 | 同上 |
+| 启动凭证不在进程环境中 | `process.env` 里没有 `AGORA_LAUNCH_TICKET` | 同上 | 同上 |
+| 没有加载其他扩展的命令、提示词模板或名单外的 skill | RPC `get_commands`：扩展命令的来源只能是 agora 扩展路径，skill 命令只能来自本次 `--skill` 传入的目录，不能有提示词模板，不认识的来源一律拒绝 | daemon：RPC 二次核对之后、发送任务书之前 | 拒绝拉起，任务失败，说明为“运行时安全核对未通过” |
+| 每次工具执行都经过 `tool_call` 并遵守 `block` | 扩展记录 `tool_call` 放行的调用 ID；`tool_result` 的调用 ID 不在其中（或同一放行出现第二次执行）就停止运行。pi 只为实际执行过的调用发 `tool_result`，未知工具和参数错误不执行，不会误判 | 扩展 | 上报 fatal 并关闭 pi。只能在执行之后发现，不能阻止这次执行 |
+| 进程内不替换会话 | 心跳的 RPC `get_state`：会话文件必须是拉起时指定的文件，sessionId 必须等于第一次核对到的值 | daemon：每次心跳（默认 10 秒） | 停止运行，原因为“会话发生未授权替换” |
+
+pi 的 RPC 不转发扩展事件 `session_shutdown`，所以会话被替换只能从 `get_state` 发现。扩展取消 `session_before_*` 仍是第一道防线，心跳核对是它失效时的兜底。
+
+### 仍然只靠测试的前提
+
+下面这些前提运行时核对不了，或核对代价过高，靠“未测过”时的版本核对、CI 和定时跟踪 pi 新版本来发现：
+
+- `--no-mcp` 和 `-ne` 确实没有启动 MCP 服务器或其他子进程。只注册工具或命令的扩展能被上面的核对发现；不注册任何东西、只启动子进程的不能。就绪前核对 pi 的子进程见 [#47](https://github.com/PosvdM/pi-agora/issues/47)。
+- `bash` 等工具启动的子进程看不到已删除的启动凭证：取决于 pi 构造子进程环境的方式。运行时只核对 `process.env`，兜底是凭证只能兑换一次。
+- pi 新增的、不经过工具和命令的行为，例如新的自动网络请求、自动加载的上下文、环境变量的传递方式。
+- 发给 provider 的工具声明与 `getAllTools()` 一致：各 provider 的请求格式不同，不做逐请求比对。
+- `--skill` 和 `-ns` 的加载语义；skill 解析依赖 pi 的私有模块 `dist/core/skills.js`，导入失败时拒绝拉起。
+
 ## Skill 白名单
 
 `spawn.skills` 只接受名字，不接受路径。驱动从用户的 `~/.pi/agent/skills` 和用户 `~/.pi/agent/settings.json` 的 `skills` 路径解析 skill；`PI_CODING_AGENT_DIR` 可替换用户 agent 目录。daemon 的 `skillDirectories` 配置为显式目录时，仅在这些目录内查找。项目目录的 `.pi/skills` 和项目 settings 不参与解析。解析失败或名字有歧义时拒绝 spawn，不回退到项目 skill。

@@ -157,11 +157,25 @@ HTTP 签名入口的同步动作（包括 task takeover、limits、提问答复�
 
 `POST /v1/sessions/:id/archive/delete` 只接受 `{ expectedRevision? }`，取值为列表、详情或快照返回的会话 `revision`，省略时使用当前会话 revision。挑战动作是 `agora.archive.delete`，目标为会话 ID，签名参数仅含 `expectedRevision`；即使 `userConfirmation = off` 也强制设备签名。签名前版本冲突返回 `409 conflict`，执行时再次核验。验签先提交 `executing` 与 nonce，再在目标任务控制队列中排空归档并设置删除屏障；执行前复查 ACL、终态、全部 run 的退出 / cleanup、写锁释放和路径证据。无任务关联时返回 `409 archive_offline_required`，要求显式离线维护。删除成功保留元数据并设 `archiveState: "missing"`；规则见 [archive.md](archive.md#保留策略)。
 
+### 运行状态
+
+`GET /v1/status` 的 `harness` 字段报告 daemon 用来拉起子代理的 Harness，目前只有 pi：
+
+```json
+{ "name": "pi", "version": "1.7.0", "status": "untested", "rulesCheck": "ok" }
+```
+
+- `status`：`tested`（在已测名单中）、`untested`（不在名单中，仍可拉起）、`unsupported`（pi-hostkit 判为不支持，拒绝拉起）、`unavailable`（找不到 pi，`detail` 为原因）。
+- `rulesCheck`：只在 `untested` 时出现，是 pi-hostkit `checkPiRules` 的结果：`ok`、`mismatch` 或 `unverifiable`。不是 `ok` 时拒绝拉起子代理，`detail` 为差异说明。
+- 使用自定义驱动、驱动不提供状态时为 `null`。
+
+判断规则见 [security.md](security.md#pi-版本与运行时核对)。
+
 ### 端点
 
 | 分组 | 方法与路径 | 用途 | 主要调用方 |
 | --- | --- | --- | --- |
-| 基础 | `GET /v1/status` | 运行状态、活动名额和任务状态计数；需要主 Agent 级鉴权 | CLI |
+| 基础 | `GET /v1/status` | 运行状态、活动名额、任务状态计数和 Harness 状态；需要主 Agent 级鉴权 | CLI |
 | 基础 | `GET /v1/health` | 版本、协议范围、instanceId；不需要鉴权，不返回其他信息 | 全部 |
 | 鉴权 | `POST /v1/auth/challenge` | 双向握手第一步 | 主会话扩展、CLI、pane 插件 |
 | | `POST /v1/auth/token` | `host.key` 证明换连接 token；`as: "host:cli" \| "host:pane"` 或主会话注册/认领 | 同上 |

@@ -16,8 +16,8 @@
 
 ## 环境与构建
 
-- Node.js 24 及以上、npm、pi 1.5.x 或 1.6.x（pi-hostkit 的支持范围 `>=1.5.0 <1.7.0`）。
-- pi-hostkit 固定为 git 提交 `ebb76757038e622f7d12b4da0cf2091f8a3c89e9`，不引用相邻仓库工作区。安装会运行 prepare 构建；原生模块需要 Python 3 和 C/C++ 工具链，Windows 使用 Visual Studio Build Tools。
+- Node.js 24 及以上、npm、pi 1.5.0 及以上的正式版（pi-hostkit 的 `MIN_PI_VERSION`）。已测过和未测过的版本见下文“pi 版本”。
+- pi-hostkit 固定为 git 提交 `d3bbd73450eceee36bf49a41885e02e824418d2f`，不引用相邻仓库工作区。安装会运行 prepare 构建；原生模块需要 Python 3 和 C/C++ 工具链，Windows 使用 Visual Studio Build Tools。
 - 数据库使用内置 `node:sqlite`、WAL 和 FULL 同步级别。
 
 ```sh
@@ -50,7 +50,7 @@ npm test
 | `packages/pane-plugin/src/` | pane 服务端数据插件，模块与持久化边界见 [pane-plugin.md](pane-plugin.md) |
 | `packages/daemon/src/driver.ts` | 既有导出的兼容入口，转出 pi 驱动实现 |
 | `packages/daemon/src/harness/types.ts` | 中立的启动规格、技能结果、逐请求用量 / 额度事件和最终消息观察 |
-| `packages/daemon/src/harness/pi/` | daemon 独用的 pi RPC、会话写锁、停止、UI、心跳、skill、参数、用量 / 额度及流式事件重建和最终消息适配 |
+| `packages/daemon/src/harness/pi/` | daemon 独用的 pi RPC、版本门槛与运行时核对、会话写锁、停止、UI、心跳、skill、参数、用量 / 额度及流式事件重建和最终消息适配 |
 | `packages/extension/src/index.ts`、`permissions.ts` | 主 / 子会话工具、最终就绪门槛、三档与路径检查 |
 | `packages/extension/src/notifications.ts` | 在途去重、完整磁盘记录核对和确认 |
 | `packages/cli/src/index.ts`、`main.ts`、`archive.ts` | CLI 参数、任务控制、在线与离线存档查询、SSE tail |
@@ -157,7 +157,7 @@ shutdown 默认排空，超时后保留 daemon；force 中断并清理运行。�
 
 ## 测试与 CI
 
-测试使用真实 pi 和本地假 provider，不访问模型服务。HOME、USERPROFILE、APPDATA、LOCALAPPDATA、agent 配置、会话、数据与锁全部隔离。公共夹具在真实 pi 或会话锁操作前核对四个用户目录都位于独立临时现场，缺失重定向或链接越界直接失败；假驱动必须等最终授权，而不是把内部 `markReady` 当作启动完成。真实 pi 的版本必须在 pi-hostkit 的支持范围内，否则测试直接失败。`PI_PACKAGE` 可指定安装；`driver-d15.test.mjs` 优先读取 `D15_PI_PATH`，未设置时也使用 `PI_PACKAGE`。设置 `HOSTKIT_TEST_PI_VERSION` 时，测试要求实际找到的 pi 正是该版本。`KEEP_FIXTURES=1` 可保留现场。
+测试使用真实 pi 和本地假 provider，不访问模型服务。HOME、USERPROFILE、APPDATA、LOCALAPPDATA、agent 配置、会话、数据与锁全部隔离。公共夹具在真实 pi 或会话锁操作前核对四个用户目录都位于独立临时现场，缺失重定向或链接越界直接失败；假驱动必须等最终授权，而不是把内部 `markReady` 当作启动完成。真实 pi 必须是 pi-hostkit 支持的版本，否则测试直接失败；未测过的版本也可以运行测试。`PI_PACKAGE` 可指定安装；`driver-d15.test.mjs` 优先读取 `D15_PI_PATH`，未设置时也使用 `PI_PACKAGE`。设置 `HOSTKIT_TEST_PI_VERSION` 时，测试要求实际找到的 pi 正是该版本。`KEEP_FIXTURES=1` 可保留现场。
 
 | 测试文件 | 验收与边界 |
 | --- | --- |
@@ -185,7 +185,8 @@ shutdown 默认排空，超时后保留 daemon；force 中断并清理运行。�
 | `test/driver.test.mjs`、`driver-faults.test.mjs` | 写锁、忽略 abort、shell 后代、覆盖范围、UI、崩溃恢复、故障保锁和停止重试 |
 | `test/auth.test.mjs`、`store.test.mjs` | 握手、ticket 单次消费、租约、WAL、条件迁移、原子 outbox 和备份回滚 |
 | `test/daemon.test.mjs`、`daemon-restart.test.mjs` | HTTP / 幂等、排空、就绪、批量通知及真实旧 pi 清理 |
-| `test/extension-hooks.test.mjs`、`extension.test.mjs` | switch 的迟到通知屏障、managed 续期故障与恢复、最终授权、路径 fail closed 和磁盘确认 |
+| `test/extension-hooks.test.mjs`、`extension.test.mjs` | switch 的迟到通知屏障、managed 续期故障与恢复、最终授权、路径 fail closed 和磁盘确认；运行时核对中工具来源、暴露方式、项目信任、启动凭证和 `tool_result` 放行核对的模拟反例 |
+| `test/pi-runtime-checks.test.mjs`、`pi-tested.test.mjs` | 版本门槛（过旧、预发布、未测过且 `checkPiRules` 无法核对）；真实 pi 正常拉起的对照组，以及覆盖内置 `read`、额外扩展命令、`--approve`、启动凭证回到环境、会话被替换时拒绝拉起或停止运行；命令来源判断；已测名单的格式与 CI 矩阵 |
 | `test/notification-clear-1b.test.mjs`、`claim-fork-1b.test.mjs` | 真实主 pi 清队列 / abort 后重投、同代只唤醒一次与返工再次唤醒；fork 与原会话并发认领、同 sessionId 并发租约 |
 | `test/extension-client.test.mjs`、`extension-wire.test.mjs` | 双向认证、协议与发现记录故障，Windows 原子发布重试 |
 | `test/cli.test.mjs`、`protocol-cli.test.mjs` | 独立 CLI 进程、单实例复用、参数和协议 |
@@ -218,11 +219,21 @@ AGORA_PANE_DIR=<pi-pane 目录的绝对路径> node --test --test-concurrency=1 
 - 文件约需四分钟，其中在场确认超时用例等待 pi-pane 的 120 秒确认期限。用例会重启 daemon 和 pi-pane，同一台机器上不要并行运行其他 Chrome 端到端测试。
 - 变更流过期用例写入十万条占位变更，再以八天后的时间调用 daemon 的 `pruneChanges`，使浏览器持有的游标落到保留范围之外；其余用例不调整时钟或数据库内容。
 
-CI 在 Windows、macOS、Linux auto / snapshot 四个组合上，分别安装 pi 1.5.0 和 1.6.0 执行 npm test，共八个任务。每个任务先检出并构建固定提交的 pi-pane，用它比对协议副本，再以 `AGORA_PANE_DIR`、`AGORA_TEST_REQUIRE_PANE=1` 和 `PANE_TEST_REQUIRE_CHROME=1` 运行 npm test，使浏览器联调不能被跳过；并通过 `HOSTKIT_TEST_PI_VERSION` 断言测试实际使用的 pi 版本。Linux auto 要求真实 cgroup 可用。Windows 完整测试后额外重复 shell 后代退出核对十次；每次在停止报告返回后立即查询独立 oracle 的已知身份，保留完整 StopReport 和单次观测诊断，不设置额外观察窗口，也不补杀。driver-faults 在 Windows 与 Linux 隔离 worker 中均断言单次核对、失败保锁及显式重试不重放底层停止。
+CI 在 Windows、macOS、Linux auto / snapshot 四个组合上，分别安装已测名单中最旧和最新的 pi 版本执行 npm test（见下文“pi 版本”），每个版本四个任务。测试任务在可复用的 `.github/workflows/test.yml` 中，`ci.yml` 和定时跟踪都调用它。每个任务先检出并构建固定提交的 pi-pane，用它比对协议副本，再以 `AGORA_PANE_DIR`、`AGORA_TEST_REQUIRE_PANE=1` 和 `PANE_TEST_REQUIRE_CHROME=1` 运行 npm test，使浏览器联调不能被跳过；并通过 `HOSTKIT_TEST_PI_VERSION` 断言测试实际使用的 pi 版本。Linux auto 要求真实 cgroup 可用。Windows 完整测试后额外重复 shell 后代退出核对十次；每次在停止报告返回后立即查询独立 oracle 的已知身份，保留完整 StopReport 和单次观测诊断，不设置额外观察窗口，也不补杀。driver-faults 在 Windows 与 Linux 隔离 worker 中均断言单次核对、失败保锁及显式重试不重放底层停止。
 
 macOS 完整测试后额外执行 25 次“忽略 abort 的 provider”真实用例；`CI` 环境下 `AGORA_STOP_PROVIDER_REPEATS` 控制该用例的注册次数（1–100，默认 1）。每次都保留原停止期限、报告校验和独立身份断言，单次失败即使后续成功也使测试失败。
 
 停止失败以完整 JSON 输出 `code`、`message`、`verificationPhase`、`status`、`attempts`、`timeoutMs`、`identity` 和 `stopReport`。driver 的 `stopFailure` 及 `stopTrace` 记录报告校验和身份复查阶段、清队列、底层停止和进程退出的时间点；`verificationPhase` 区分报告拒绝、有效报告后的身份复查与停止/锁错误。设置 `AGORA_DRIVER_DIAGNOSTICS_DIR` 时，测试在清理临时现场前将 driver 诊断写入该目录；CI 始终上传为 `driver-diagnostics-<平台>-pi<版本>-<模式>` artifact。
+
+### pi 版本
+
+`packages/daemon/pi-tested.json` 是已测名单，格式为 `{ "tested": { "1.5": "1.5.0", "1.6": "1.6.0" } }`：键是次版本线，值是三平台 CI 实际通过的确切版本。daemon 运行时（`harness/pi/versions.ts`）和 CI（`scripts/pi-tested.mjs`）读同一个文件，`test/pi-tested.test.mjs` 核对两者一致。
+
+- 普通 CI 的 `pi-versions` 任务运行 `node scripts/pi-tested.mjs matrix`，取名单中最旧和最新的确切版本作为矩阵，workflow 里不写版本号。
+- `.github/workflows/pi-latest.yml` 每天（UTC 2:23）和手动触发时，取 npm 上 `@earendil-works/pi-coding-agent` 的最新正式版（手动触发可指定版本）跑三平台全量测试。通过且它的次版本线不在名单中时，开 PR 把它加进名单，再用 `workflow_dispatch` 在 PR 分支上触发一次 CI（`GITHUB_TOKEN` 开的 PR 不会自动触发 CI）；已有同标题的未关闭 PR 时不重复开。失败时开标题为“pi <版本> 未通过 CI 测试”的 issue，已有同标题的未关闭 issue 时追加评论。
+- 开 PR 需要仓库设置中的“Allow GitHub Actions to create and approve pull requests”（`can_approve_pull_request_reviews`）保持打开；权限按任务分配，测试任务只有 `contents: read`。
+- 定时任务只在默认分支运行；公开仓库 60 天没有提交时 GitHub 会停用定时任务，需要在 Actions 页面重新启用。
+- 手动加入新版本：先在三平台 CI 上用该版本跑通全量测试，再运行 `node scripts/pi-tested.mjs add <版本>` 并提交。不要在 CI 通过之前改名单。
 
 ### Windows 本机实测
 
