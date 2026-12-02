@@ -111,7 +111,10 @@ daemon 拉起协作会话时生成一次性 launch ticket，经环境变量 `AGO
 - pi-hostkit 判为不支持的版本（低于 1.5.0、预发布版、版本号无法解析）一律拒绝拉起，错误码 `EAGORA_PI_VERSION`。
 - 已测过的版本记录在 `packages/daemon/pi-tested.json`，键为次版本线，同一次版本线上的补丁版本都算已测过；名单的维护见 [development.md](development.md#pi-版本)。
 - 未测过的版本，拉起子代理（以及按名字解析 skill）之前先调用 pi-hostkit 的 `checkPiRules`，当场比对这个 pi 的路径规则和参数解析与 hostkit 是否一致。结果不是 `ok` 时拒绝拉起，错误码 `EAGORA_PI_RULES`；任务的状态说明写明 pi 版本和原因（不一致或无法核对）。驱动按 pi 包路径和版本保存核对，拉起和状态查询共用一次核对；核对结束后只保留确定的结果（`ok`、`mismatch`）。`unverifiable` 可能来自 hostkit 的核对子进程临时起不来或异常退出，从结果上分不出能否复现，驱动不保留，下次拉起或状态查询重新调用 hostkit；能复现的 `unverifiable` 由 hostkit 自己缓存，重新调用不会再起子进程。
-- 以上拒绝都发生在取会话写锁、拉起进程之前，缺少受管扩展路径（`EAGORA_EXTENSION`）也一样。驱动抛出的错误带中立的 `refusal: "environment"`（定义在 `packages/daemon/src/harness/types.ts`），daemon 的任务层只看这个字段：带 skill 的 spawn 返回 `409 harness_refused`；已创建的任务失败，run 记为正常结束，不留待清理状态。运行时核对不通过的错误带 `refusal: "runtime_check"`。
+- 以上拒绝和缺少受管扩展路径（`EAGORA_EXTENSION`）都发生在取会话写锁、拉起进程之前，驱动抛出的错误带中立的 `refusal: "environment"`（定义在 `packages/daemon/src/harness/types.ts`），daemon 的任务层只看这个字段；运行时核对不通过的错误带 `refusal: "runtime_check"`。调用方看到的结果取决于拒绝发生在哪一步：
+  - 按名字解析 skill 要用 pi 自己的代码，先经过上面三项（`EAGORA_PI_NOT_FOUND`、`EAGORA_PI_VERSION`、`EAGORA_PI_RULES`）。带 skill 的 `POST /v1/tasks` 遇到这三种拒绝时返回 `409 harness_refused`，不创建任务。
+  - 受管扩展路径只在 `start()` 拉起时检查，解析 skill 用不到它。路径为空时，带 skill 的请求也会创建任务，到拉起时才被拒绝。不带 skill 的任务遇到以上任何一种拒绝，也都是到拉起时才被拒绝。
+  - 拉起时被拒绝的任务转为 `failed`（恢复已有任务时为 `interrupted`），状态说明为“任务启动失败：<原因>”。这时还没有拉起进程，run 记为正常结束，不留待清理状态。
 - `agora status`（`GET /v1/status`）的 `harness` 字段报告 pi 版本、已测过 / 未测过，以及未测过时的核对结果，见 [integration.md](integration.md#运行状态)。
 
 ### 运行时核对
