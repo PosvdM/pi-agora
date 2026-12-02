@@ -148,18 +148,22 @@ jobs:
           fi
           # GITHUB_TOKEN 开的 PR 和推送的提交不会自动运行 CI。分支当前的提交还没有手动触发过 CI 时触发一次；
           # 上次触发失败的，重跑本任务即可补上。按提交判断，分支上旧提交的 CI 不算。
+          # 按分支、事件或提交过滤的运行查询在 GitHub 故障时会滞后，几分钟内查不到刚建的运行；只按 workflow 列出最近 100 次运行，再自己筛选。
           dispatched_run() {
-            gh run list --workflow ci.yml --branch "$branch" --commit "$head" --event workflow_dispatch --limit 1 \
-              --json url --jq '.[0].url // empty'
+            gh run list --workflow ci.yml --limit 100 --json url,event,headBranch,headSha \
+              | jq -r --arg b "$branch" --arg h "$head" \
+                '[.[] | select(.event == "workflow_dispatch" and .headBranch == $b and .headSha == $h)][0].url // empty'
           }
           ci_url=$(dispatched_run)
           if [ -z "$ci_url" ]; then
-            gh workflow run ci.yml --ref "$branch"
-            # 派发之后要过一会儿才查得到这次运行。
+            dispatch=$(gh workflow run ci.yml --ref "$branch")
+            echo "$dispatch"
+            # gh 会输出这次运行的链接；没有输出时再查找，派发之后要过一会儿才查得到。
+            ci_url=$(grep -oE 'https://[^[:space:]]+/actions/runs/[0-9]+' <<< "$dispatch" | head -n 1 || true)
             for i in $(seq 1 12); do
+              [ -n "$ci_url" ] && break
               sleep 5
               ci_url=$(dispatched_run)
-              [ -n "$ci_url" ] && break
             done
             if [ -z "$ci_url" ]; then
               echo "::error::已在 $branch 上派发 CI，但 60 秒内没有查到这次运行；PR 正文不写手动触发的 CI。"
