@@ -84,7 +84,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: |
+      # 显式指定 bash 时，GitHub 用 `bash -eo pipefail` 运行脚本：查找已派发运行的 gh 出错时管道失败，这一步跟着失败，
+      # 不会把 jq 的空输出当成“还没派发过”而再派发一次。（不指定时是 `bash -e`，没有 pipefail。）
+      - shell: bash
+        run: |
           # 分支名由目标分支和次版本线决定：同一条线上先后通过的版本共用一个 PR 分支和一个 PR。按分支而不是按标题判断 PR 是否已开。
           branch="pi-tested/${BASE}/${LINE}"
           title="已测 pi ${LINE}：将 ${VERSION} 加入已测名单"
@@ -136,12 +139,15 @@ jobs:
           # --head 只按分支名匹配，不区分来源仓库；只认来自本仓库的 PR，fork 里同名分支开的 PR 不算。
           pr=$(gh pr list --base "$BASE" --head "$branch" --state open --json number,isCrossRepository \
             --jq '[.[] | select(.isCrossRepository == false)][0].number // empty')
+          changed=""
           if [ -z "$pr" ]; then
             # 还没开过 PR，或之前的 PR 已关闭：开一个新的。
             url=$(gh pr create --base "$BASE" --head "$branch" --title "$title" --body "$body")
             pr=${url##*/}
+            changed=1
           elif [ "$relation" = newer ]; then
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/pulls/${pr}" -f title="$title" -f body="$body" > /dev/null
+            changed=1
             echo "已把 PR #$pr 的标题和正文更新为 ${VERSION}。"
           else
             echo "已有从 $branch 开到 $BASE 的 PR #$pr，不重复开。"
@@ -156,6 +162,7 @@ jobs:
           }
           ci_url=$(dispatched_run)
           if [ -z "$ci_url" ]; then
+            changed=1
             dispatch=$(gh workflow run ci.yml --ref "$branch")
             echo "$dispatch"
             # gh 会输出这次运行的链接；没有输出时再查找，派发之后要过一会儿才查得到。
@@ -173,6 +180,16 @@ jobs:
             echo "分支 $branch 的提交 $head 已手动触发过 CI，不重复触发。"
           fi
           # 派发成功并查到运行之后，PR 正文才写手动触发的 CI 和运行链接。
+          # 这次没有开 PR、没有更新版本、也没有派发 CI，且 PR 正文里已有这次运行的链接时，什么都不缺，不改 PR：
+          # PR 合并前每天都会以同一版本重跑，不能每次都改写正文，覆盖维护者补写的内容。
+          # 正文里没有这个链接（上次派发后这一步失败）时才写正文，补上 CI 说明。
+          if [ -z "$changed" ]; then
+            current_body=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq '.body // ""')
+            if [[ "$current_body" =~ "$ci_url"([^0-9]|$) ]]; then
+              echo "PR #$pr 的正文已写有这次 CI 的链接，不改 PR。"
+              exit 0
+            fi
+          fi
           note="工作流已在本分支上手动触发一次 CI，这次运行不显示在本 PR 的检查列表里，结果见：${ci_url}"
           gh api -X PATCH "repos/${GITHUB_REPOSITORY}/pulls/${pr}" -f body="$(printf '%s\n\n%s' "$body" "$note")" > /dev/null
 
