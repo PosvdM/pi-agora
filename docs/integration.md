@@ -34,7 +34,7 @@ pi-hostkit        ◄── daemon、extension（pi-pane 服务端也依赖它�
 
 - `daemon`、`extension`、`cli`、`archive`、`protocol` 都不依赖 pi-pane。不装 pi-pane 时 pi-agora 完整可用。
 - 只有 `packages/pane-plugin` 把 `@pi-pane/plugin-api` 作为 peer 依赖，负责把 agora 的数据翻译成 pane 协议。pane 协议升级时只需改这个包。
-- 插件固定使用 pi-pane 提交 `8aeca0466d518034af2373c76ef05ced47744c05` 的协议源码。monorepo 子包通过只读 `vendor/plugin-api` 副本参与离线构建；来源记录、哈希、CI 比对和升级步骤见 [pane-plugin.md](pane-plugin.md#协议副本)。禁止手工修改副本。
+- 插件固定使用 pi-pane 提交 `dae5aaf68de453e1c2356bfe6ff647c23ba135c9` 的协议源码。monorepo 子包通过只读 `vendor/plugin-api` 副本参与离线构建；来源记录、哈希、CI 比对和升级步骤见 [pane-plugin.md](pane-plugin.md#协议副本)。禁止手工修改副本。
 - `packages/archive` 提供 `projectUserView` 和 `projectPartials`，在线与离线共用用户聊天分支和中断块投影（见 [archive.md](archive.md#三种投影)）。pi 专有文件解析位于共享的 `packages/harness-pi`，archive 不依赖 daemon。
 
 
@@ -84,10 +84,12 @@ pi-hostkit        ◄── daemon、extension（pi-pane 服务端也依赖它�
   | 401 | `unauthenticated`、`token_expired` |
   | 403 | `forbidden`（权限档位、角色或 ACL 不允许）、`signature_invalid`、`device_unknown` |
   | 404 | `not_found` |
-  | 409 | `lease_held`、`conflict`（条件迁移失败）、`invalid_state`、`already_handled`、`idempotency_mismatch` |
+  | 409 | `lease_held`、`conflict`（条件迁移失败）、`invalid_state`、`already_handled`、`idempotency_mismatch`、`harness_refused`（Harness 拒绝运行，见“任务预算、额度与用量字段”中的 skills） |
   | 410 | `confirmation_expired`、`cursor_expired` |
   | 426 | `protocol_unsupported` |
   | 503 | `draining`（daemon 正在排空，拒绝新任务） |
+
+  `packages/protocol` 的客户端（CLI、主会话和协作会话的扩展经它调用 daemon）抛出的 `AgoraHttpError` 只带 HTTP 状态和 `code`，不带 daemon 的 `message`：协作子代理也经它调用，有些说明含路径或其他会话的信息，访问控制也有意不区分“不存在”和“无权访问”。例外是 `PUBLIC_ERROR_DETAIL_CODES` 名单里的错误码，它们的 `message` 写进 `AgoraHttpError.detail`（截到 2000 字）并接在错误说明后面。名单目前只有 `harness_refused`；加入新错误码之前，先确认它的 `message` 对所有调用方（含子代理）都可以公开。pane 插件读的是完整响应体，不受这份名单限制。
 
 ### 任务通路与边界
 
@@ -128,7 +130,7 @@ HTTP 签名入口的同步动作（包括 task takeover、limits、提问答复�
 
 `POST /v1/tasks/:id/takeover` 是用户级显式接管，可接管召集人仍可达的任务；普通 host 不能直接 recover Agent 资源。原 Agent 的目标 / 子树管理返回 `403 task_taken_over`，相关控制执行中的接管返回 `409 task_busy`；接管保留预算父链和用量归属，展示挂载移到用户任务根。完整边界见 [tasks.md](tasks.md#用户接管)。
 
-`POST /v1/tasks` 接受可选的 `skills: string[]`，省略时按权限档位配置默认值，未配置时为空；显式数组覆盖默认值，下级只能取上级名单的子集。错误为 `400 skill_not_found`（未找到、歧义或不可访问）和 `403 skill_upgrade`（越出上级名单）。名字格式遵守 pi skill 规范：至多 64 字符，小写字母、数字和单个连接号，不以连接号开头或结尾。
+`POST /v1/tasks` 接受可选的 `skills: string[]`，省略时按权限档位配置默认值，未配置时为空；显式数组覆盖默认值，下级只能取上级名单的子集。错误为 `400 skill_not_found`（未找到、歧义或不可访问）、`403 skill_upgrade`（越出上级名单）和 `409 harness_refused`（解析 skill 要用 Harness 的代码，Harness 整体被拒绝时返回，`message` 是驱动给出的原因，含 pi 版本）。不带 skill 的任务在 Harness 被拒绝时照常创建，随后变为 `failed`，状态说明为“任务启动失败：<原因>”。名字格式遵守 pi skill 规范：至多 64 字符，小写字母、数字和单个连接号，不以连接号开头或结尾。
 
 `GET /v1/tasks/:id` 与 `/result` 返回 `usage`（任务累计）和 `treeUsage`（含全部后代），result 还返回 `generationUsage`；各 token 字段和上下文大小语义见 [tasks.md](tasks.md#用量与上下文)。result.usage 保留旧会话统计字段。额度暂停状态为 `quota_paused`，`quotaResumeAt` 是可空的 ISO 8601 UTC 时间。
 
@@ -157,11 +159,26 @@ HTTP 签名入口的同步动作（包括 task takeover、limits、提问答复�
 
 `POST /v1/sessions/:id/archive/delete` 只接受 `{ expectedRevision? }`，取值为列表、详情或快照返回的会话 `revision`，省略时使用当前会话 revision。挑战动作是 `agora.archive.delete`，目标为会话 ID，签名参数仅含 `expectedRevision`；即使 `userConfirmation = off` 也强制设备签名。签名前版本冲突返回 `409 conflict`，执行时再次核验。验签先提交 `executing` 与 nonce，再在目标任务控制队列中排空归档并设置删除屏障；执行前复查 ACL、终态、全部 run 的退出 / cleanup、写锁释放和路径证据。无任务关联时返回 `409 archive_offline_required`，要求显式离线维护。删除成功保留元数据并设 `archiveState: "missing"`；规则见 [archive.md](archive.md#保留策略)。
 
+### 运行状态
+
+`GET /v1/status` 的 `harness` 字段报告 daemon 用来拉起子代理的 Harness，目前只有 pi：
+
+```json
+{ "name": "pi", "version": "1.8.0", "status": "untested", "rulesCheck": "ok" }
+```
+
+- `status`：`tested`（在已测名单中）、`untested`（不在名单中，仍可拉起）、`unsupported`（pi-hostkit 判为不支持，拒绝拉起）、`unavailable`（找不到 pi，`detail` 为原因）。
+- `rulesCheck`：只在 `untested` 时出现，是 pi-hostkit `checkPiRules` 的结果：`ok`、`mismatch` 或 `unverifiable`。`mismatch` 和 `unverifiable` 时拒绝拉起子代理，`detail` 为差异说明。核对还没有结果时为 `pending`，此时拉起会等核对结果再决定。
+- 状态查询最多等约 1 秒，不等核对完成。daemon 启动时就定位 pi，未测过的版本在后台开始核对；之后每次状态查询都重新定位 pi，发现 pi 换了版本时对新版本开始核对。定位 pi 本身超过 1 秒时返回上一次的结果，还没有结果时返回 `unavailable`；定位结果晚到时仍在后台开始核对。几次查询重叠时，后开始的查询的结果优先。
+- 使用自定义驱动、驱动不提供状态时为 `null`。
+
+判断规则见 [security.md](security.md#pi-版本与运行时核对)。
+
 ### 端点
 
 | 分组 | 方法与路径 | 用途 | 主要调用方 |
 | --- | --- | --- | --- |
-| 基础 | `GET /v1/status` | 运行状态、活动名额和任务状态计数；需要主 Agent 级鉴权 | CLI |
+| 基础 | `GET /v1/status` | 运行状态、活动名额、任务状态计数和 Harness 状态；需要主 Agent 级鉴权 | CLI |
 | 基础 | `GET /v1/health` | 版本、协议范围、instanceId；不需要鉴权，不返回其他信息 | 全部 |
 | 鉴权 | `POST /v1/auth/challenge` | 双向握手第一步 | 主会话扩展、CLI、pane 插件 |
 | | `POST /v1/auth/token` | `host.key` 证明换连接 token；`as: "host:cli" \| "host:pane"` 或主会话注册/认领 | 同上 |

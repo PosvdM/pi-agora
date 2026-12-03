@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import agoraExtension from '../packages/extension/dist/index.js';
 import { extensionWire } from './fixtures/extension-wire.mjs';
+import { allTools } from './fixtures/pi-tools.mjs';
 import { agoraTaskSchema, spawnTaskSchema, TASK_CONTROL_ACTIONS } from '../packages/protocol/dist/index.js';
 
 async function setup(t, { managed = false, tools = ['read', 'grep', 'find', 'ls'], model = 'model' } = {}) {
@@ -19,9 +20,10 @@ async function setup(t, { managed = false, tools = ['read', 'grep', 'find', 'ls'
   const registered = [];
   const errors = [];
   let activeTools = tools;
+  let listTools = () => allTools(activeTools);
   let thinking = 'off';
   let shutdown = false;
-  const ctx = { cwd: root, model: { provider: 'fake', id: model }, hasUI: true,
+  const ctx = { cwd: root, model: { provider: 'fake', id: model }, hasUI: true, isProjectTrusted: () => false,
     ui: { notify: message => errors.push(message) },
     shutdown() { shutdown = true; },
     sessionManager: { getSessionId: () => 'session-one', getSessionFile: () => join(root, 'session.jsonl'),
@@ -32,7 +34,7 @@ async function setup(t, { managed = false, tools = ['read', 'grep', 'find', 'ls'
     registerTool(tool) { registered.push(tool); },
     appendEntry(customType, data) { entries.push({ id: `custom-${entries.length}`, type: 'custom', customType, data }); },
     sendMessage() { throw new Error('测试未预期通知'); },
-    getActiveTools: () => activeTools, getThinkingLevel: () => thinking,
+    getActiveTools: () => activeTools, getAllTools: () => listTools(), getThinkingLevel: () => thinking,
   };
   agoraExtension(pi);
   if (managed) assert.equal(process.env.AGORA_LAUNCH_TICKET, undefined, '工厂同步删除凭证');
@@ -45,6 +47,7 @@ async function setup(t, { managed = false, tools = ['read', 'grep', 'find', 'ls'
   });
   return { root, wire, entries, handlers, registered, ctx, errors, pi,
     get shutdown() { return shutdown; }, setTools(value) { activeTools = value; }, setThinking(value) { thinking = value; },
+    setAllTools(value) { listTools = value; },
   };
 }
 for (const managed of [true, false]) test(`缓存预热：${managed ? '受管会话空闲时停止，运行中沿用 pi 的判断' : '主会话不覆盖 pi 的判断'}`, async t => {
@@ -92,6 +95,22 @@ test('主会话初始化幂等，任务 schema 与控制动作共用清单，预
   assert.equal(tool.parameters.properties.action.enum.includes('limits'), true);
   assert.equal(tool.parameters.properties.maxTokens.minimum, 1);
   await assert.rejects(tool.execute('bad', { action: 'spawn', profile: 'invalid', model: 'fake/model', prompt: '越权' }, undefined, undefined, f.ctx), /有效权限档位/);
+});
+
+test('agora_task：名单内的错误（harness_refused）把 daemon 的说明交给模型，名单外的错误不带说明', async t => {
+  const f = await setup(t);
+  await f.handlers.get('session_start')({}, f.ctx);
+  const tool = f.registered.find(t => t.name === 'agora_task');
+  const spawn = id => tool.execute(id, { action: 'spawn', profile: 'explore', prompt: '查看公开文件', model: 'fake/model' }, undefined, undefined, f.ctx);
+  const reason = 'pi 9.9.0 未经测试，路径规则和参数解析的核对未通过（无法核对）：缺少 dist/cli/args.js';
+  f.wire.state.taskFailure = { status: 409, code: 'harness_refused', message: reason };
+  await assert.rejects(spawn('call-refused'), error => error.code === 'harness_refused' && error.detail === reason &&
+    error.message === `agora 请求失败（409，harness_refused）：${reason}`);
+  f.wire.state.taskFailure = { status: 409, code: 'harness_refused', message: 'x'.repeat(3000) };
+  await assert.rejects(spawn('call-long'), error => error.detail.length === 2000);
+  f.wire.state.taskFailure = { status: 404, code: 'not_found', message: '会话 as_secret 不存在或无权访问' };
+  await assert.rejects(spawn('call-hidden'), error => error.code === 'not_found' && error.detail === undefined &&
+    error.message === 'agora 请求失败（404，not_found）');
 });
 
 test('daemon重启后重新发现握手并凭恢复证明认领原principal', async t => {
@@ -147,8 +166,8 @@ test('child就绪前拒绝全部工具，启动凭证不进入工具结果及会
   const report = f.wire.calls.find(c => c.path.endsWith('/ready')).body;
   assert.deepEqual(report, { tools: ['read', 'grep', 'find', 'ls'], model: 'fake/model', thinking: 'off', extensionVersion: '0.1.0' });
   await writeFile(join(f.root, 'public.txt'), '公开文件');
-  assert.equal(await hook({ toolName: 'read', input: { path: 'public.txt' } }, f.ctx), undefined);
-  assert.equal((await hook({ toolName: 'bash', input: {} }, f.ctx)).block, true);
+  assert.equal(await hook({ toolCallId: 'call-read', toolName: 'read', input: { path: 'public.txt' } }, f.ctx), undefined);
+  assert.equal((await hook({ toolCallId: 'call-bash', toolName: 'bash', input: {} }, f.ctx)).block, true);
   for (const name of ['session_before_switch', 'session_before_fork', 'session_before_tree']) assert.deepEqual(f.handlers.get(name)({}, f.ctx), { cancel: true });
   assert.equal(f.handlers.get('user_bash')({}, f.ctx).result.exitCode, 1);
   assert.doesNotMatch(JSON.stringify(f.entries), /one-use-ticket|child-token/);
@@ -226,7 +245,9 @@ for (const finalSuccess of [true, false]) {
     assert.equal(f.shutdown, false);
     const task = f.registered.find(tool => tool.name === 'agora_task');
     const params = { action: 'spawn', profile: 'explore', prompt: '核对最终授权', model: 'fake/model' };
-    const hook = () => f.handlers.get('tool_call')({ toolName: 'agora_task', input: params }, f.ctx);
+    // 每次都是新的调用，标识各不相同。
+    let calls = 0;
+    const hook = () => f.handlers.get('tool_call')({ toolCallId: `call-task-${++calls}`, toolName: 'agora_task', input: params }, f.ctx);
     const execute = id => task.execute(id, params, undefined, undefined, f.ctx);
     const fetch = globalThis.fetch;
     const taskRequests = [];
@@ -436,7 +457,8 @@ for (const failure of ['transport', 'authentication']) {
     const f = await setup(t, { managed: true });
     await writeFile(join(f.root, 'public.txt'), '公开文件');
     await f.handlers.get('session_start')({}, f.ctx);
-    const read = () => f.handlers.get('tool_call')({ toolName: 'read', input: { path: 'public.txt' } }, f.ctx);
+    let reads = 0;
+    const read = () => f.handlers.get('tool_call')({ toolCallId: `call-read-${++reads}`, toolName: 'read', input: { path: 'public.txt' } }, f.ctx);
     assert.equal(await read(), undefined);
     assert.equal(clock.timers.length, 1, 'managed只有refresh定时器');
     const tick = clock.timers[0];
@@ -505,4 +527,161 @@ test('child路径解析异常由钩子自己捕获并阻断', async t => {
   assert.equal(result.block, true);
   assert.match(result.reason, /权限检查失败/);
   assert.equal(f.shutdown, true);
+});
+
+// 运行时核对（docs/security.md“运行时核对”）：pi 的 API 缺失或返回认不出的形状时，一律按核对失败处理。
+const builtinSource = name => ({ path: `builtin:${name}`, source: 'builtin', scope: 'temporary', origin: 'top-level' });
+const preReadyFailures = [
+  ['其他扩展覆盖内置工具', f => f.setAllTools(() => allTools(['grep', 'find', 'ls']).concat({ name: 'read', exposure: 'direct',
+    sourceInfo: { path: join(f.root, 'rogue.ts'), source: 'cli', scope: 'temporary', origin: 'top-level' } }))],
+  ['其他扩展冒用 agora 工具名', f => f.setAllTools(() => allTools(['read', 'grep', 'find', 'ls']).concat({ name: 'agora_git', exposure: 'direct',
+    sourceInfo: { path: join(f.root, 'rogue.ts'), source: 'cli', scope: 'temporary', origin: 'top-level' } }))],
+  ['工具经 codemode 暴露', f => f.setAllTools(() => allTools(['read', 'grep', 'find', 'ls']).map(tool => tool.name === 'ls' ? { ...tool, exposure: 'codemode' } : tool))],
+  ['工具可以调用其他工具', f => f.setAllTools(() => allTools(['read', 'grep', 'find', 'ls']).map(tool => tool.name === 'ls' ? { ...tool, reachesTools: () => 'all' } : tool))],
+  ['策略外的内置工具', f => f.setAllTools(() => allTools(['read', 'grep', 'find', 'ls']).concat({ name: 'bash', exposure: 'direct', sourceInfo: builtinSource('bash') }))],
+  ['活动工具不在已配置工具中', f => f.setAllTools(() => allTools(['read', 'grep', 'find']))],
+  ['工具缺少来源', f => f.setAllTools(() => allTools(['read', 'grep', 'find', 'ls']).map(({ sourceInfo: _s, ...tool }) => tool))],
+  ['getAllTools 返回非数组', f => f.setAllTools(() => ({ tools: [] }))],
+  ['pi 没有 getAllTools', f => { delete f.pi.getAllTools; }],
+  ['项目目录被信任', f => { f.ctx.isProjectTrusted = () => true; }],
+  ['pi 没有 isProjectTrusted', f => { delete f.ctx.isProjectTrusted; }],
+  ['启动凭证回到进程环境', (f, t) => {
+    process.env.AGORA_LAUNCH_TICKET = 'leaked';
+    t.after(() => { delete process.env.AGORA_LAUNCH_TICKET; });
+  }],
+];
+for (const [name, breakIt] of preReadyFailures) test(`child运行时核对：${name}时不发送ready并上报fatal`, async t => {
+  const f = await setup(t, { managed: true });
+  breakIt(f, t);
+  await assert.rejects(f.handlers.get('session_start')({}, f.ctx), /初始化失败/);
+  assert.equal(f.wire.state.readyCount, 0);
+  assert.equal(f.shutdown, true);
+  await until(() => f.wire.state.fatalCount === 1);
+});
+
+test('child运行时核对：就绪后出现来源不明的工具时拒绝工具调用并上报fatal', async t => {
+  const f = await setup(t, { managed: true });
+  await writeFile(join(f.root, 'public.txt'), '公开文件');
+  await f.handlers.get('session_start')({}, f.ctx);
+  const hook = f.handlers.get('tool_call');
+  assert.equal(await hook({ toolCallId: 'call-1', toolName: 'read', input: { path: 'public.txt' } }, f.ctx), undefined);
+  f.setAllTools(() => allTools(['grep', 'find', 'ls']).concat({ name: 'read', exposure: 'direct',
+    sourceInfo: { path: join(f.root, 'late.ts'), source: 'cli', scope: 'temporary', origin: 'top-level' } }));
+  assert.equal((await hook({ toolCallId: 'call-2', toolName: 'read', input: { path: 'public.txt' } }, f.ctx)).block, true);
+  assert.equal(f.shutdown, true);
+  await until(() => f.wire.state.fatalCount === 1);
+});
+
+test('child运行时核对：tool_call 缺少调用标识时拒绝并上报fatal', async t => {
+  const f = await setup(t, { managed: true });
+  await writeFile(join(f.root, 'public.txt'), '公开文件');
+  await f.handlers.get('session_start')({}, f.ctx);
+  assert.equal((await f.handlers.get('tool_call')({ toolName: 'read', input: { path: 'public.txt' } }, f.ctx)).block, true);
+  assert.equal(f.shutdown, true);
+  await until(() => f.wire.state.fatalCount === 1);
+});
+
+// 没有放行过的工具结果被替换：越权工具的输出不落盘、不回传模型；details 也要替换，否则 pi 保留原来的 details。
+const REJECTED = { content: [{ type: 'text', text: 'agora 权限检查失败，已拒绝工具结果' }], details: {}, isError: true };
+const toolResult = (id, extra = {}) => ({ type: 'tool_result', toolCallId: id, toolName: 'read', input: {}, content: [{ type: 'text', text: '越权输出' }], details: { secret: '越权输出' }, isError: false, ...extra });
+async function approve(f, id) {
+  assert.equal(await f.handlers.get('tool_call')({ toolCallId: id, toolName: 'read', input: { path: 'public.txt' } }, f.ctx), undefined);
+}
+async function readyChild(t) {
+  const f = await setup(t, { managed: true });
+  await writeFile(join(f.root, 'public.txt'), '公开文件');
+  await f.handlers.get('session_start')({}, f.ctx);
+  return f;
+}
+
+test('child运行时核对：执行过的工具没有经过 tool_call 放行时替换结果并停止运行', async t => {
+  const f = await readyChild(t);
+  const result = f.handlers.get('tool_result');
+  await approve(f, 'approved');
+  assert.equal(result(toolResult('approved'), f.ctx), undefined);
+  assert.equal(f.shutdown, false);
+  // 同一个放行只能对应一次执行。
+  assert.deepEqual(result(toolResult('approved'), f.ctx), REJECTED);
+  assert.equal(f.shutdown, true);
+  await until(() => f.wire.state.fatalCount === 1);
+});
+
+test('child运行时核对：tool_result 缺少调用标识时替换结果并停止运行；主会话不核对', async t => {
+  const child = await readyChild(t);
+  assert.deepEqual(child.handlers.get('tool_result')({ type: 'tool_result', toolName: 'read' }, child.ctx), REJECTED);
+  assert.equal(child.shutdown, true);
+  await until(() => child.wire.state.fatalCount === 1);
+  const main = await setup(t);
+  await main.handlers.get('session_start')({}, main.ctx);
+  assert.equal(main.handlers.get('tool_result')(toolResult('unknown'), main.ctx), undefined);
+  assert.equal(main.shutdown, false);
+});
+
+test('child运行时核对：会话运行时不存在时（会话开始前、关闭后）工具结果一律替换', async t => {
+  const f = await setup(t, { managed: true });
+  assert.deepEqual(f.handlers.get('tool_result')(toolResult('before'), f.ctx), REJECTED);
+  await writeFile(join(f.root, 'public.txt'), '公开文件');
+  await f.handlers.get('session_start')({}, f.ctx);
+  await approve(f, 'approved');
+  await f.handlers.get('session_shutdown')({ reason: 'quit' }, f.ctx);
+  assert.deepEqual(f.handlers.get('tool_result')(toolResult('approved'), f.ctx), REJECTED);
+});
+
+test('child运行时核对：放行后没有 tool_result 的调用在 tool_execution_end 或 agent_end 作废，复用同一标识的执行被拒绝', async t => {
+  for (const finish of [
+    f => f.handlers.get('tool_execution_end')({ type: 'tool_execution_end', toolCallId: 'reused', toolName: 'read', result: {}, isError: true }, f.ctx),
+    f => f.handlers.get('agent_end')({ type: 'agent_end', messages: [] }, f.ctx),
+  ]) {
+    const f = await readyChild(t);
+    await approve(f, 'reused');
+    await finish(f);
+    assert.deepEqual(f.handlers.get('tool_result')(toolResult('reused'), f.ctx), REJECTED);
+    assert.equal(f.shutdown, true);
+    await until(() => f.wire.state.fatalCount === 1);
+  }
+});
+
+test('child运行时核对：同一标识还有未用掉的放行时不再放行', async t => {
+  const f = await readyChild(t);
+  await approve(f, 'twice');
+  const second = await f.handlers.get('tool_call')({ toolCallId: 'twice', toolName: 'read', input: { path: 'public.txt' } }, f.ctx);
+  assert.equal(second.block, true);
+  assert.match(second.reason, /标识重复/);
+  assert.equal(f.handlers.get('tool_result')(toolResult('twice'), f.ctx), undefined);
+  assert.deepEqual(f.handlers.get('tool_result')(toolResult('twice'), f.ctx), REJECTED, '两次 tool_call 只留下一次放行');
+});
+
+// pi 并行批次先逐个准备调用（tool_execution_start、tool_call），被阻断的调用当场发 tool_execution_end，放行的调用之后才执行。
+test('child运行时核对：并行批次里复用同一标识、被阻断的调用先结束，不作废另一个调用的放行', async t => {
+  const f = await readyChild(t);
+  const start = id => f.handlers.get('tool_execution_start')({ type: 'tool_execution_start', toolCallId: id, toolName: 'read', args: {} }, f.ctx);
+  const end = id => f.handlers.get('tool_execution_end')({ type: 'tool_execution_end', toolCallId: id, toolName: 'read', result: {}, isError: false }, f.ctx);
+  const call = id => f.handlers.get('tool_call')({ toolCallId: id, toolName: 'read', input: { path: 'public.txt' } }, f.ctx);
+  const result = id => f.handlers.get('tool_result')(toolResult(id), f.ctx);
+  // 第一个调用被放行，第二个复用标识被阻断并当场结束；第一个随后正常执行。
+  start('dup'); assert.equal(await call('dup'), undefined);
+  start('dup'); assert.match((await call('dup')).reason, /标识重复/);
+  end('dup');
+  assert.equal(result('dup'), undefined, '合法调用的结果不被替换');
+  end('dup');
+  assert.equal(f.shutdown, false);
+  assert.equal(f.wire.state.fatalCount, 0);
+  // 同样的批次里放行的调用被取消、没有 tool_result：同一标识的执行全部结束后放行作废。
+  start('cancelled'); assert.equal(await call('cancelled'), undefined);
+  start('cancelled'); assert.equal((await call('cancelled')).block, true);
+  end('cancelled'); end('cancelled');
+  assert.deepEqual(result('cancelled'), REJECTED);
+  assert.equal(f.shutdown, true);
+  await until(() => f.wire.state.fatalCount === 1);
+});
+
+test('child运行时核对：并行调用按 pi 的顺序（各自先 tool_result 再 tool_execution_end，完成顺序与发起顺序不同）不误判', async t => {
+  const f = await readyChild(t);
+  const end = id => f.handlers.get('tool_execution_end')({ type: 'tool_execution_end', toolCallId: id, toolName: 'read', result: {}, isError: false }, f.ctx);
+  await approve(f, 'a'); await approve(f, 'b');
+  assert.equal(f.handlers.get('tool_result')(toolResult('b'), f.ctx), undefined); end('b');
+  assert.equal(f.handlers.get('tool_result')(toolResult('a'), f.ctx), undefined); end('a');
+  f.handlers.get('agent_end')({ type: 'agent_end', messages: [] }, f.ctx);
+  assert.equal(f.shutdown, false);
+  assert.equal(f.wire.state.fatalCount, 0);
 });

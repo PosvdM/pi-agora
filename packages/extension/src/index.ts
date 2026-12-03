@@ -1,15 +1,20 @@
 import { readFile } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AgoraConnectionError, AgoraHttpError, agoraHome, connectHost, connectLaunch, hmacProof, agoraTaskSchema, TASK_CONTROL_ACTIONS, gitRead } from '@pi-agora/protocol';
 import { canonicalPath, isWithin } from 'pi-hostkit/paths';
 import type { AgoraClient } from '@pi-agora/protocol';
 import { NoticeDelivery } from './notifications.js';
 import type { Notice } from './notifications.js';
-import { checkToolPath, EXTENSION_VERSION, validatePolicy, verifyRuntime } from './permissions.js';
+import { checkToolPath, EXTENSION_VERSION, validatePolicy, verifyPiRuntime, verifyRuntime } from './permissions.js';
 import type { ChildPolicy, LaunchIdentity, PiExtensionApi, SessionContext } from './types.js';
 
 const taskSchema = agoraTaskSchema;
+/** pi 记录的扩展工具来源路径就是加载本模块的路径，受管子会话用它核对工具来源。 */
+const EXTENSION_FILE = fileURLToPath(import.meta.url);
+/** 没有经过本扩展放行的工具结果被替换成这段文字。 */
+const REJECTED_RESULT = 'agora 权限检查失败，已拒绝工具结果';
 function principalReference(ctx: SessionContext): string | undefined {
   const entries = ctx.sessionManager.getEntries();
   for (let i = entries.length - 1; i >= 0; i--) {
@@ -54,6 +59,10 @@ interface SessionRuntime {
   runId?: string;
   ready: boolean;
   fatal: boolean;
+  /** 本扩展 tool_call 已放行、尚未收到 tool_result 的调用。 */
+  approvedCalls: Set<string>;
+  /** 各调用标识已发出 tool_execution_start、尚未收到 tool_execution_end 的执行数。 */
+  executions: Map<string, number>;
   initializing?: Promise<void>;
   authorizing?: Promise<void>;
   reconnecting?: Promise<void>;
@@ -78,6 +87,10 @@ export default function agoraExtension(pi: PiExtensionApi): void {
   const notify = (r: SessionRuntime, message: string) => {
     try { if (current(r) && r.ctx.hasUI) r.ctx.ui?.notify(message, 'error'); } catch { /* 界面错误不能中断权限检查或清理。 */ }
   };
+  function verifyChild(r: SessionRuntime, ctx: SessionContext): void {
+    verifyRuntime(pi, ctx, r.policy!);
+    verifyPiRuntime(pi, ctx, r.policy!, EXTENSION_FILE);
+  }
   async function release(client: AgoraClient): Promise<void> {
     await client.request('POST', '/v1/lease/release', {}, { timeoutMs: 2000 }).catch(() => {});
     client.close();
@@ -156,7 +169,7 @@ export default function agoraExtension(pi: PiExtensionApi): void {
     while (current(r) && Date.now() < deadline) {
       const result = await r.client!.request<{ ready: boolean }>('GET', `/v1/runs/${encodeURIComponent(r.runId!)}/authorized`, undefined, { signal: r.controller.signal });
       if (result.ready) {
-        verifyRuntime(pi, r.ctx, r.policy!); r.ready = true;
+        verifyChild(r, r.ctx); r.ready = true;
         r.delivery = new NoticeDelivery(pi, r.ctx, r.client!, false);
         await drain(r, 0); void pollLoop(r); return;
       }
@@ -174,14 +187,14 @@ export default function agoraExtension(pi: PiExtensionApi): void {
         r.runId = auth.launch.runId;
         if (typeof r.runId !== 'string' || !r.runId) throw new Error('agora 子会话运行标识无效');
         validatePolicy(r.policy);
-        verifyRuntime(pi, r.ctx, r.policy);
+        verifyChild(r, r.ctx);
         const accepted = await r.client.request<{ ready: boolean }>('POST', `/v1/runs/${encodeURIComponent(r.runId)}/ready`, {
           tools: pi.getActiveTools(), model: `${r.ctx.model!.provider}/${r.ctx.model!.id}`,
           thinking: pi.getThinkingLevel(), extensionVersion: EXTENSION_VERSION,
         });
         if (!current(r)) return;
         if (accepted?.ready !== true) throw new Error('agora 子会话就绪检查未通过');
-        verifyRuntime(pi, r.ctx, r.policy);
+        verifyChild(r, r.ctx);
         // session_start 必须先返回，daemon 才能执行 RPC 二次核对。
         r.authorizing = authorize(r).catch(() => { if (current(r)) recordFatal(r); });
       } else {
@@ -228,15 +241,52 @@ export default function agoraExtension(pi: PiExtensionApi): void {
       if (!r || !current(r) || !r.ready || r.fatal || !r.policy || ctx.sessionManager.getSessionId() !== r.sessionId) {
         return { block: true, reason: 'agora 子会话尚未通过就绪检查' };
       }
-      verifyRuntime(pi, ctx, r.policy);
+      if (typeof event.toolCallId !== 'string' || !event.toolCallId) throw new Error('工具调用缺少标识');
+      // 同一标识还有一次放行没有用掉时不再放行，避免一次放行对应两次执行。
+      if (r.approvedCalls.has(event.toolCallId)) return { block: true, reason: 'agora 工具调用标识重复，已拒绝' };
+      verifyChild(r, ctx);
       const reason = await checkToolPath(event, ctx, r.policy);
       if (!current(r) || !r.ready || r.fatal) return { block: true, reason: 'agora 协作会话已经关闭' };
-      verifyRuntime(pi, ctx, r.policy);
+      verifyChild(r, ctx);
       if (reason) return { block: true, reason };
+      r.approvedCalls.add(event.toolCallId);
     } catch {
       if (r) recordFatal(r);
       return { block: true, reason: 'agora 权限检查失败，已拒绝工具调用' };
     }
+  });
+  // pi 只为实际执行过的工具调用发出 tool_result；没有经过本扩展放行的执行说明 pi 跳过了 tool_call 钩子。
+  // 这时替换掉结果，越权工具的输出不落盘、不回传模型；details 也要替换，否则 pi 保留原来的 details。
+  pi.on('tool_result', event => {
+    if (!managed) return;
+    const r = runtime;
+    const id = (event as { toolCallId?: unknown } | undefined)?.toolCallId;
+    if (r && typeof id === 'string' && r.approvedCalls.delete(id)) return;
+    if (r) recordFatal(r);
+    return { content: [{ type: 'text', text: REJECTED_RESULT }], details: {}, isError: true };
+  });
+  // pi 对每个调用先发 tool_execution_start 再调 tool_call；执行过的调用先调 tool_result 处理器，再发 tool_execution_end（1.5.0、1.7.0 实测，
+  // 并行批次相同）。放行后被取消或被后续钩子阻断的调用没有 tool_result，放行记录在 tool_execution_end 作废，不能留给之后
+  // 复用同一标识的执行。并行批次里有几个调用用同一标识时，被阻断的那个在准备阶段就发 tool_execution_end，此时被放行的调用还没执行；
+  // 事件里只有标识，分不出是哪一个结束了，所以同一标识还有其他执行未结束时保留放行，最后一个结束时再作废。
+  pi.on('tool_execution_start', event => {
+    const id = (event as { toolCallId?: unknown } | undefined)?.toolCallId;
+    const r = runtime;
+    if (managed && r && typeof id === 'string') r.executions.set(id, (r.executions.get(id) ?? 0) + 1);
+  });
+  pi.on('tool_execution_end', event => {
+    const id = (event as { toolCallId?: unknown } | undefined)?.toolCallId;
+    const r = runtime;
+    if (!managed || !r || typeof id !== 'string') return;
+    const running = r.executions.get(id) ?? 0;
+    if (running > 1) { r.executions.set(id, running - 1); return; }
+    r.executions.delete(id);
+    r.approvedCalls.delete(id);
+  });
+  pi.on('agent_end', () => {
+    if (!managed || !runtime) return;
+    runtime.approvedCalls.clear();
+    runtime.executions.clear();
   });
   pi.on('user_bash', () => managed ? { result: { output: '只读协作会话不能执行命令', exitCode: 1, cancelled: false, truncated: false } } : undefined);
   pi.on('session_start', (_event, ctx) => {
@@ -245,7 +295,7 @@ export default function agoraExtension(pi: PiExtensionApi): void {
       if (runtime.sessionId === sessionId) return runtime.initializing;
       throw new Error('agora 不能在释放旧会话之前初始化其他会话');
     }
-    const r: SessionRuntime = { ctx, sessionId, controller: new AbortController(), ready: false, fatal: false, reconnectAfter: 0 };
+    const r: SessionRuntime = { ctx, sessionId, controller: new AbortController(), ready: false, fatal: false, approvedCalls: new Set(), executions: new Map(), reconnectAfter: 0 };
     runtime = r;
     r.initializing = initialize(r);
     return r.initializing;
@@ -265,6 +315,8 @@ export default function agoraExtension(pi: PiExtensionApi): void {
     if (!r) return;
     runtime = undefined;
     r.ready = false;
+    r.approvedCalls.clear();
+    r.executions.clear();
     r.controller.abort();
     clearInterval(r.leaseTimer);
     clearInterval(r.refreshTimer);

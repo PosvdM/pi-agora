@@ -1,0 +1,219 @@
+# 每天用 npm 上 pi 的最新正式版跑一次三平台全量测试。
+# 通过且它的次版本线不在 packages/daemon/pi-tested.json 中：从分支 pi-tested/<目标分支>/<次版本线> 开 PR 把它加进名单，
+# 并在 PR 分支上触发一次 CI。同一条线上之后通过的更高版本追加到同一个分支和 PR，更低的版本跳过。
+# 开 PR 的任务可以重跑：已有的分支、PR 和手动触发的 CI 都不重复建，缺哪一步补哪一步。
+# 失败：开 issue；已有同标题、未关闭的 issue 时追加评论。
+# 开 PR 需要在仓库设置中打开“Allow GitHub Actions to create and approve pull requests”。
+name: 跟踪 pi 最新版
+
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 要测试的 pi 版本（x.y.z）；留空时取 npm 上的最新正式版
+        required: false
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: pi-latest-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: 确定 pi 版本
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      line: ${{ steps.check.outputs.line }}
+      listed: ${{ steps.check.outputs.listed }}
+      versions: ${{ steps.check.outputs.versions }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - id: check
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          version="$INPUT_VERSION"
+          if [ -z "$version" ]; then
+            # latest 标签可能指向预发布版，所以从全部版本中取最新的正式版。
+            npm view @earendil-works/pi-coding-agent versions --json > "$RUNNER_TEMP/pi-versions.json"
+            version=$(node scripts/pi-tested.mjs latest "$RUNNER_TEMP/pi-versions.json")
+          fi
+          # 不是 x.y.z 正式版时报错退出。
+          result=$(node scripts/pi-tested.mjs check "$version")
+          echo "$result"
+          echo "$result" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: resolve
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+    with:
+      pi-versions: ${{ needs.resolve.outputs.versions }}
+
+  propose:
+    name: 开 PR 加入已测名单
+    needs: [resolve, test]
+    if: needs.test.result == 'success' && needs.resolve.outputs.listed == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      LINE: ${{ needs.resolve.outputs.line }}
+      BASE: ${{ github.ref_name }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      # 从测过的那个提交开分支；分支已存在时切到分支上追加提交。
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # 显式指定 bash 时，GitHub 用 `bash -eo pipefail` 运行脚本：查找已派发运行的 gh 出错时管道失败，这一步跟着失败，
+      # 不会把 jq 的空输出当成“还没派发过”而再派发一次。（不指定时是 `bash -e`，没有 pipefail。）
+      - shell: bash
+        run: |
+          # 分支名由目标分支和次版本线决定：同一条线上先后通过的版本共用一个 PR 分支和一个 PR。按分支而不是按标题判断 PR 是否已开。
+          branch="pi-tested/${BASE}/${LINE}"
+          title="已测 pi ${LINE}：将 ${VERSION} 加入已测名单"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # 名单脚本始终用测过的这个提交里的版本；切到 PR 分支后，由 PI_TESTED_FILE 指向工作区里的名单。
+          cp scripts/pi-tested.mjs "$RUNNER_TEMP/pi-tested.mjs"
+          export PI_TESTED_FILE="$PWD/packages/daemon/pi-tested.json"
+          tested() { node "$RUNNER_TEMP/pi-tested.mjs" "$@"; }
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            git fetch --no-tags origin "$branch"
+            git switch -C "$branch" FETCH_HEAD
+            relation=$(tested compare "$VERSION")
+            case "$relation" in
+              newer)
+                # 同一条线上通过了更高的版本：在分支上追加一个普通提交更新名单，不 force push。
+                tested add "$VERSION"
+                git add packages/daemon/pi-tested.json
+                git commit -m "已测名单将 pi ${LINE} 更新为 ${VERSION}"
+                git push origin "$branch"
+                ;;
+              same)
+                echo "分支 $branch 的名单中 ${LINE} 已是 ${VERSION}。"
+                ;;
+              older)
+                echo "分支 $branch 的名单中 ${LINE} 的版本高于 ${VERSION}，跳过。"
+                exit 0
+                ;;
+              *)
+                echo "::error::分支 $branch 已存在，但它的 packages/daemon/pi-tested.json 中没有次版本线 ${LINE}"
+                exit 1
+                ;;
+            esac
+          else
+            relation=absent
+            git switch -c "$branch"
+            tested add "$VERSION"
+            git add packages/daemon/pi-tested.json
+            git commit -m "已测名单加入 pi ${VERSION}"
+            git push origin "$branch"
+          fi
+          head=$(git rev-parse HEAD)
+          body=$(printf '%s\n' \
+            "定时跟踪在三平台上用 pi ${VERSION} 跑通了全量测试：${RUN_URL}" \
+            "" \
+            "这个 PR 把次版本线 ${LINE} 加进 \`packages/daemon/pi-tested.json\`，记录的确切版本是 ${VERSION}；普通 CI 随之改为测试名单中最旧和最新的版本。合并之前这条线上再有更高的版本通过定时跟踪，会在本分支上追加提交更新名单。" \
+            "" \
+            "PR 由 GITHUB_TOKEN 创建，它的 pull_request CI 要维护者在本 PR 上批准后才运行。")
+          # --head 只按分支名匹配，不区分来源仓库；只认来自本仓库的 PR，fork 里同名分支开的 PR 不算。
+          pr=$(gh pr list --base "$BASE" --head "$branch" --state open --json number,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository == false)][0].number // empty')
+          changed=""
+          if [ -z "$pr" ]; then
+            # 还没开过 PR，或之前的 PR 已关闭：开一个新的。
+            url=$(gh pr create --base "$BASE" --head "$branch" --title "$title" --body "$body")
+            pr=${url##*/}
+            changed=1
+          elif [ "$relation" = newer ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/pulls/${pr}" -f title="$title" -f body="$body" > /dev/null
+            changed=1
+            echo "已把 PR #$pr 的标题和正文更新为 ${VERSION}。"
+          else
+            echo "已有从 $branch 开到 $BASE 的 PR #$pr，不重复开。"
+          fi
+          # GITHUB_TOKEN 开的 PR 和推送的提交不会自动运行 CI。分支当前的提交还没有手动触发过 CI 时触发一次；
+          # 上次触发失败的，重跑本任务即可补上。按提交判断，分支上旧提交的 CI 不算。
+          # 按分支、事件或提交过滤的运行查询在 GitHub 故障时会滞后，几分钟内查不到刚建的运行；只按 workflow 列出最近 100 次运行，再自己筛选。
+          dispatched_run() {
+            gh run list --workflow ci.yml --limit 100 --json url,event,headBranch,headSha \
+              | jq -r --arg b "$branch" --arg h "$head" \
+                '[.[] | select(.event == "workflow_dispatch" and .headBranch == $b and .headSha == $h)][0].url // empty'
+          }
+          ci_url=$(dispatched_run)
+          if [ -z "$ci_url" ]; then
+            changed=1
+            dispatch=$(gh workflow run ci.yml --ref "$branch")
+            echo "$dispatch"
+            # gh 会输出这次运行的链接；没有输出时再查找，派发之后要过一会儿才查得到。
+            ci_url=$(grep -oE 'https://[^[:space:]]+/actions/runs/[0-9]+' <<< "$dispatch" | head -n 1 || true)
+            for i in $(seq 1 12); do
+              [ -n "$ci_url" ] && break
+              sleep 5
+              ci_url=$(dispatched_run)
+            done
+            if [ -z "$ci_url" ]; then
+              echo "::error::已在 $branch 上派发 CI，但 60 秒内没有查到这次运行；PR 正文不写手动触发的 CI。"
+              exit 1
+            fi
+          else
+            echo "分支 $branch 的提交 $head 已手动触发过 CI，不重复触发。"
+          fi
+          # 派发成功并查到运行之后，PR 正文才写手动触发的 CI 和运行链接。
+          # 这次没有开 PR、没有更新版本、也没有派发 CI，且 PR 正文里已有这次运行的链接时，什么都不缺，不改 PR：
+          # PR 合并前每天都会以同一版本重跑，不能每次都改写正文，覆盖维护者补写的内容。
+          # 正文里没有这个链接（上次派发后这一步失败）时才写正文，补上 CI 说明。
+          if [ -z "$changed" ]; then
+            current_body=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq '.body // ""')
+            if [[ "$current_body" =~ "$ci_url"([^0-9]|$) ]]; then
+              echo "PR #$pr 的正文已写有这次 CI 的链接，不改 PR。"
+              exit 0
+            fi
+          fi
+          note="工作流已在本分支上手动触发一次 CI，这次运行不显示在本 PR 的检查列表里，结果见：${ci_url}"
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/pulls/${pr}" -f body="$(printf '%s\n\n%s' "$body" "$note")" > /dev/null
+
+  report-failure:
+    name: 开 issue 报告失败
+    needs: [resolve, test]
+    if: always() && needs.resolve.result == 'success' && needs.test.result == 'failure'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      BASE: ${{ github.ref_name }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - run: |
+          title="pi ${VERSION} 未通过 CI 测试"
+          body="定时跟踪在 ${BASE} 分支上用 pi ${VERSION} 跑三平台全量测试失败：${RUN_URL}"
+          existing=$(gh issue list --state open --limit 500 --json number,title \
+            | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

@@ -16,7 +16,7 @@ pi-agora 是 pi 的协作引擎：一个每用户单实例的后台进程（daem
 
 ## 设计约束
 
-- **基座是 pi**（`@earendil-works/pi-coding-agent` 1.5.x 和 1.6.x）。不重写 Agent 循环、Provider、上下文压缩。pi 的定位方式和版本检查见 [pi-hostkit 设计文档的“定位 pi”](https://github.com/PosvdM/pi-hostkit/blob/main/docs/design.md#定位-pi)。文档中对 pi 行为的依据以 pi 1.5.0 的文件为准，路径相对于 pi 包目录。
+- **基座是 pi**（`@earendil-works/pi-coding-agent` 1.5.0 及以上，不设上限）。不重写 Agent 循环、Provider、上下文压缩。pi 的定位方式见 [pi-hostkit 设计文档的“定位 pi”](https://github.com/PosvdM/pi-hostkit/blob/main/docs/design.md#定位-pi)；已测过和未测过的版本怎样处理，见 [security.md](security.md#pi-版本与运行时核对)。文档中对 pi 行为的依据以 pi 1.5.0 的文件为准，路径相对于 pi 包目录。
 - **三个平台同时支持**：Windows、macOS、Linux。与平台相关的部分都放在共享包 pi-hostkit 里。
 - **每个会话一个 `pi --mode rpc` 子进程**。某个会话里的工具卡死或进程崩溃，不影响其他会话和 daemon。
 - **单一驱动**：MVP 只实现 RPC 子进程这一种会话驱动，保留 `SessionDriver` 接口，不同时维护进程内 SDK 驱动。
@@ -65,10 +65,10 @@ pi-agora 是 pi 的协作引擎：一个每用户单实例的后台进程（daem
 
 ## Harness 适配层
 
-当前只提供 pi 实现（1.5.x 和 1.6.x），不预先设计其他 Harness 的完整适配器。目录与边界如下：
+当前只提供 pi 实现，不预先设计其他 Harness 的完整适配器。目录与边界如下：
 
 - `packages/daemon/src/harness/types.ts` 定义与 Harness 无关的启动规格、技能解析结果及逐请求用量、额度事件，不依赖 pi 或 hostkit 类型。
-- `packages/daemon/src/harness/pi/driver.ts` 实现 pi 定位、skill 解析、RPC 驱动、会话写锁、心跳、UI 与进程清理；`launch.ts` 拼装 pi 参数，`events.ts` 将 pi usage 与额度错误转为中立派生事件；`archive-events.ts` 和 `archive-observation.ts` 负责只读条目刷新、流式块重建与最终消息观察。
+- `packages/daemon/src/harness/pi/driver.ts` 实现 pi 定位与版本门槛、skill 解析、RPC 驱动、会话写锁、心跳、UI 与进程清理；`versions.ts` 读取已测名单 `packages/daemon/pi-tested.json`，`runtime-checks.ts` 判断 `get_commands` 的命令来源和 `get_state` 的会话身份；`launch.ts` 拼装 pi 参数，`events.ts` 将 pi usage 与额度错误转为中立派生事件；`archive-events.ts` 和 `archive-observation.ts` 负责只读条目刷新、流式块重建与最终消息观察。
 - `packages/harness-pi` 放 daemon 以外的包也需要使用的 pi 专有实现。只读会话解析器维护 v1/v2/v3 的内存迁移、条目键、叶子和截断诊断；`session-messages.ts` 提取不透明消息的身份与条目关联，其他包不直接解析 pi 的消息条目结构。中立条目图接口位于 protocol，archive reader 接口与用户视图投影由 `packages/archive` 定义，archive 默认装配 pi 实现。
 - `packages/daemon/src/driver.ts` 保留全部既有导出，避免为目录迁移改动任务调度及现有调用方。`SessionDriver` 和 `DriverHandle` 仍暴露 pi RPC 类型，未构成完整的中立 Harness 接口。
 - `packages/extension` 整个包属于 pi 侧适配；它的扩展 API、工具钩子、通知注入与会话落盘确认不另拆。
@@ -118,7 +118,7 @@ MVP 的唯一实现是 `RpcSubprocessDriver`，用 pi-hostkit 的 `spawnManaged`
 
 ### 启动参数
 
-daemon 用 `process.execPath`（Node）直接运行 pi 的 JS 入口（`package.json` 的 `bin.pi`，1.5.x 和 1.6.x 中为 `dist/bundle/cli.js`），不经 shell。
+daemon 用 `process.execPath`（Node）直接运行 pi 的 JS 入口（`package.json` 的 `bin.pi`，1.5.0 至 1.7.0 中为 `dist/bundle/cli.js`），不经 shell。
 
 ```text
 node <pi>/dist/bundle/cli.js --mode rpc
@@ -162,11 +162,12 @@ pi 专有的 skill 解析与启动参数位于 `packages/daemon/src/harness/pi/d
 3. daemon 核对：活动工具集合与档位白名单完全一致；模型和 thinking 与 `LaunchSpec` 一致；扩展版本与 daemon 兼容。HTTP 就绪响应确认这些上报字段，扩展收到响应后结束 `session_start`。daemon 随后通过 RPC `get_available_models` 和 `get_state` 核对模型、thinking 和会话文件；全部通过后 run 才进入 `ready`，daemon 才发送任务书或会议消息。pi 1.5.0 在 `session_start` 结束后才开始读取 RPC 输入，因此 HTTP 就绪处理器不能等待 RPC 核对，否则会互相等待。
    扩展在 HTTP ready 返回后结束 session_start，但本地工具授权保持关闭；后台异步查询 `GET /v1/runs/:runId/authorized`。只有 daemon 完成 RPC 二次核对并返回最终 ready，才能执行 agora_task、agora_request 和其他工具。初始 prompt 与授权查询存在竞争时，tool_call 和工具执行器等待同一个授权 Promise。HTTP ready 的接受响应不能替代最终授权。
 4. 就绪前，扩展的 `tool_call` 钩子拒绝一切工具调用。钩子内部必须显式用 `try/catch` 包住，出异常时自行记录 fatal 诊断并返回 `{ block: true }` 拒绝调用，不依赖 pi 对抛出异常的处理方式（实测裸钩子抛错时 pi 不发 RPC `extension_error`，进程不会自行退出；安全策略必须 fail closed 自行闭环）。
-5. 就绪超时（`readyTimeoutMs`，默认 30000）、核对失败、或运行期间收到来自 agora 扩展的 `extension_error` 事件（依据：`docs/json.md`），daemon 立即停止该 run，记录诊断；任务进入 `failed`（首次启动）或 `interrupted`（恢复时），并通知召集人。
+5. 运行时核对：扩展在报告就绪前、最终授权时和每次 `tool_call` 前后，除了上面的工具集合、模型和 thinking，还核对已配置工具的来源和暴露方式、项目信任状态和启动凭证；daemon 在 RPC 二次核对之后核对 `get_commands` 的命令来源，并记下会话身份供心跳比对。具体条件见 [security.md](security.md#运行时核对)。
+6. 就绪超时（`readyTimeoutMs`，默认 30000）、核对失败、或运行期间收到来自 agora 扩展的 `extension_error` 事件（依据：`docs/json.md`），daemon 立即停止该 run，记录诊断；任务进入 `failed`（首次启动）或 `interrupted`（恢复时），并通知召集人。
 
 ### 禁止会话替换
 
-协作会话的会话文件由 daemon 分配并持有写锁，进程内不能切换到别的会话。daemon 不发 RPC `new_session`、`switch_session`、`fork`、`clone`；agora 扩展注册 `session_before_switch` 和 `session_before_fork`，一律返回 `{ cancel: true }`。pi 只要有一个处理器返回取消就取消替换，不再执行后面的处理器（依据：`dist/core/extensions/runner.js:813–825`），所以 implement 档位按白名单加载的其他扩展调用 `newSession`、`fork`、`switchSession` 也会被取消。万一仍出现 `session_shutdown`（`reason` 为 `new`、`resume`、`fork`），daemon 立即停止该 run 并标为中断。规则与 [pi-hostkit 设计文档的“取得锁的时机”](https://github.com/PosvdM/pi-hostkit/blob/main/docs/design.md#取得锁的时机) 一致。
+协作会话的会话文件由 daemon 分配并持有写锁，进程内不能切换到别的会话。daemon 不发 RPC `new_session`、`switch_session`、`fork`、`clone`；agora 扩展注册 `session_before_switch` 和 `session_before_fork`，一律返回 `{ cancel: true }`。pi 只要有一个处理器返回取消就取消替换，不再执行后面的处理器（依据：`dist/core/extensions/runner.js:813–825`），所以 implement 档位按白名单加载的其他扩展调用 `newSession`、`fork`、`switchSession` 也会被取消。pi 的 RPC 不转发扩展事件 `session_shutdown`，daemon 改用心跳发现替换：每次心跳的 `get_state` 中，会话文件必须是拉起时指定的文件，sessionId 必须等于第一次核对到的值，否则立即停止该 run。规则与 [pi-hostkit 设计文档的“取得锁的时机”](https://github.com/PosvdM/pi-hostkit/blob/main/docs/design.md#取得锁的时机) 一致。
 
 ### 扩展 UI 请求
 

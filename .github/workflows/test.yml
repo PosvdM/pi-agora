@@ -1,0 +1,102 @@
+# 三平台全量测试，由 ci.yml 和 pi-latest.yml 调用。
+name: test
+
+on:
+  workflow_call:
+    inputs:
+      pi-versions:
+        description: 要测试的 pi 版本，JSON 字符串数组，如 ["1.5.0","1.7.0"]
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, pi ${{ matrix.pi }}, ${{ matrix.containment }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        pi: ${{ fromJSON(inputs.pi-versions) }}
+        # Linux 的第二轮覆盖进程快照模式。
+        containment: [auto, snapshot]
+        exclude:
+          - os: macos-latest
+            containment: snapshot
+          - os: windows-latest
+            containment: snapshot
+    runs-on: ${{ matrix.os }}
+    # 浏览器联调约四分钟，其中在场确认超时用例等待 pi-pane 的 120 秒期限。
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      HOSTKIT_TEST_CONTAINMENT: ${{ matrix.containment }}
+      HOSTKIT_TEST_PI_VERSION: ${{ matrix.pi }}
+      AGORA_DRIVER_DIAGNOSTICS_DIR: test-artifacts/driver
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: 安装 pi ${{ matrix.pi }}
+        # 版本取自上面的 HOSTKIT_TEST_PI_VERSION，不把 matrix 值直接拼进命令；Windows 默认是 pwsh，这里统一用 bash 读环境变量。
+        shell: bash
+        run: npm install -g "@earendil-works/pi-coding-agent@$HOSTKIT_TEST_PI_VERSION"
+      - name: 启动 Linux 用户 systemd 实例
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          uid=$(id -u)
+          for i in $(seq 1 50); do
+            [ -S "/run/user/$uid/bus" ] && break
+            sleep 0.2
+          done
+          echo "XDG_RUNTIME_DIR=/run/user/$uid" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" >> "$GITHUB_ENV"
+          if [ "${{ matrix.containment }}" = auto ]; then echo "HOSTKIT_TEST_REQUIRE_CGROUP=1" >> "$GITHUB_ENV"; fi
+      - name: 取得固定版本的 pi-pane
+        uses: actions/checkout@v4
+        with:
+          repository: PosvdM/pi-pane
+          ref: dae5aaf68de453e1c2356bfe6ff647c23ba135c9
+          path: .pi-tmp-pane-api
+          token: ${{ secrets.PANE_SOURCE_TOKEN || github.token }}
+      - name: 构建 pi-pane（浏览器联调使用其服务端、前端和测试设施）
+        working-directory: .pi-tmp-pane-api
+        run: |
+          npm ci
+          npm run build
+      - name: 比对 pane 协议只读副本
+        run: node scripts/vendor-pane-api.mjs compare .pi-tmp-pane-api
+      - name: 完整测试（含 pi-pane 浏览器联调）
+        run: npm test
+        env:
+          AGORA_PANE_DIR: ${{ github.workspace }}/.pi-tmp-pane-api
+          AGORA_TEST_REQUIRE_PANE: '1'
+          PANE_TEST_REQUIRE_CHROME: '1'
+      - name: macOS 忽略 abort 的 provider 真实停止重复二十五次
+        if: runner.os == 'macOS'
+        env:
+          AGORA_STOP_PROVIDER_REPEATS: '25'
+        run: node --test --test-name-pattern "忽略 abort 的 provider" test/driver.test.mjs
+      - name: Windows 进程退出可见性重复十次
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($iteration in 1..10) {
+            Write-Output "退出可见性观测 $iteration/10"
+            node --test --test-name-pattern "shell 与脱离进程组" test/driver.test.mjs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: 保存 driver 停止诊断
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: driver-diagnostics-${{ matrix.os }}-pi${{ matrix.pi }}-${{ matrix.containment }}
+          path: test-artifacts/driver/
+          if-no-files-found: warn

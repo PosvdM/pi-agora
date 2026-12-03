@@ -43,10 +43,21 @@ export class AgoraConnectionError extends Error {
     this.fetchForbidden = fetchForbidden;
   }
 }
+/**
+ * 这些错误码的 daemon 说明（`error.message`）会交给客户端，写进 `AgoraHttpError.detail` 和 `message`；其他错误码的说明一律不传。
+ * jsonRequest 的调用方包括子代理（经 agora_task），有些错误说明里可能有路径、其他会话或确认请求的信息，
+ * 访问控制也有意不区分“不存在”和“无权访问”。要加错误码，先确认这个错误的说明对所有调用方（含子代理）都可以公开。
+ */
+export const PUBLIC_ERROR_DETAIL_CODES: readonly string[] = Object.freeze(['harness_refused']);
+const MAX_ERROR_DETAIL = 2000;
 export class AgoraHttpError extends Error {
-  constructor(public readonly status: number, public readonly code: string) {
-    super(`agora 请求失败（${status}，${code}）`);
+  /** daemon 给出的说明，只在错误码属于 PUBLIC_ERROR_DETAIL_CODES 时有值。 */
+  public readonly detail?: string;
+  constructor(public readonly status: number, public readonly code: string, detail?: unknown) {
+    const shown = PUBLIC_ERROR_DETAIL_CODES.includes(code) && typeof detail === 'string' && detail ? detail.slice(0, MAX_ERROR_DETAIL) : undefined;
+    super(`agora 请求失败（${status}，${code}）${shown ? `：${shown}` : ''}`);
     this.name = 'AgoraHttpError';
+    if (shown) this.detail = shown;
   }
 }
 export function agoraHome(home?: string): string {
@@ -161,7 +172,7 @@ async function jsonRequest<T>(url: string, method: string, path: string, body: u
       const value = record(data) ? data : {};
       const raw = record(value.error) ? value.error.code : value.code ?? value.error;
       const code = typeof raw === 'string' && /^[a-z_]{1,64}$/.test(raw) ? raw : 'request_failed';
-      throw new AgoraHttpError(response.status, code);
+      throw new AgoraHttpError(response.status, code, record(value.error) ? value.error.message : undefined);
     }
     return data as T;
   }
