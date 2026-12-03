@@ -472,7 +472,7 @@ export interface PaneBanner {
 
 /** 发给浏览器的横幅状态 */
 export interface BannerState extends PaneBanner {
-  source: string;                // 设置它的插件 id
+  source: string;                // 设置它的插件 id；pi-pane 自己的横幅为 "pane"
   sourceUnavailable: boolean;    // 来源插件未加载、初始化失败、停用或卸载
 }
 

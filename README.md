@@ -144,7 +144,7 @@ npm run build    # tsc project references 构建工作区
 npm test         # 构建后用 node --test 验证，真实 pi 测试要求 pi-hostkit 支持的版本
 ```
 
-依赖 pi-hostkit 的固定提交 `d3bbd73450eceee36bf49a41885e02e824418d2f`。测试使用本地假 provider，不访问模型服务，并把 HOME、agent 配置、数据和锁目录隔离到临时目录。CI 在 Windows、macOS、Linux（cgroup 和快照两种模式）上分别用已测名单中最旧和最新的 pi 版本测试，并每天用 pi 的最新版跑一次。构建、测试映射和限制见 [docs/development.md](docs/development.md)。
+依赖 pi-hostkit 的固定提交 `2aed137c8d4819d59de060d2ccadb98e23c2d7d3`。测试使用本地假 provider，不访问模型服务，并把 HOME、agent 配置、数据和锁目录隔离到临时目录。CI 在 Windows、macOS、Linux（cgroup 和快照两种模式）上分别用已测名单中最旧和最新的 pi 版本测试，并每天用 pi 的最新版跑一次。构建、测试映射和限制见 [docs/development.md](docs/development.md)。
 
 ## 文档
 

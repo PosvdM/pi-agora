@@ -17,7 +17,7 @@
 ## 环境与构建
 
 - Node.js 24 及以上、npm、pi 1.5.0 及以上的正式版（pi-hostkit 的 `MIN_PI_VERSION`）。已测过和未测过的版本见下文“pi 版本”。
-- pi-hostkit 固定为 git 提交 `d3bbd73450eceee36bf49a41885e02e824418d2f`，不引用相邻仓库工作区。安装会运行 prepare 构建；原生模块需要 Python 3 和 C/C++ 工具链，Windows 使用 Visual Studio Build Tools。
+- pi-hostkit 固定为 git 提交 `2aed137c8d4819d59de060d2ccadb98e23c2d7d3`，不引用相邻仓库工作区。安装会运行 prepare 构建；原生模块需要 Python 3 和 C/C++ 工具链，Windows 使用 Visual Studio Build Tools。
 - 数据库使用内置 `node:sqlite`、WAL 和 FULL 同步级别。
 
 ```sh
