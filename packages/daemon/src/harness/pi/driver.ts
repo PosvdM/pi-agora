@@ -14,6 +14,7 @@ import {
 
 import type { HarnessRefusal, HarnessStatus, LaunchSpec, ResolvedSkill } from "../types.js";
 import { cacheWarmEntryId, normalizePiEvent } from "./events.js";
+import { DEFAULT_EXCLUDED_EXTENSIONS, resolveUserExtensions, selectExtensions, type ExtensionSelection } from "./extensions.js";
 import { buildPiArgv } from "./launch.js";
 import { commandSourceProblem, rpcFailure, sessionIdentity } from "./runtime-checks.js";
 import { isTestedPiVersion } from "./versions.js";
@@ -28,6 +29,8 @@ export interface DriverOptions {
   env?: Record<string, string>;
   /** 指定后仅从这些目录解析技能；相对路径以用户 agentDir 为基准。 */
   skillDirectories?: string[];
+  /** 子代理不加载的用户扩展：包来源（如 `npm:pi-web-ui`）或绝对路径。未指定时用 `DEFAULT_EXCLUDED_EXTENSIONS`。 */
+  excludedExtensions?: readonly string[];
   /** 仅供驱动层隔离测试注入；daemon 的配置和 HTTP 不接受此项。 */
   extraExtensions?: string[];
   /** 仅供测试构造核对失败的启动参数，追加在全部参数之后；daemon 的配置和 HTTP 不接受此项。 */
@@ -66,6 +69,8 @@ export interface DriverDiagnostics {
   stopReport?: StopReport;
   stopFailure?: StopDiagnostic;
   stopTrace: StopTrace[];
+  /** 本次用 `-e` 加载的扩展（第一项是 agora，不含测试注入的）和被排除名单去掉的用户扩展。 */
+  extensions: { loaded: string[]; excluded: string[] };
   warnings: string[];
   error?: string;
 }
@@ -317,6 +322,9 @@ export class RpcSubprocessDriver implements SessionDriver {
     if (this.recovering.has(key)) throw failure("EAGORA_RECOVERY_PENDING", "旧运行尚未确认退出，不能恢复会话");
     const pi = await this.usablePi();
     if (!this.options.extensionPath) throw failure("EAGORA_EXTENSION", "缺少受管扩展路径", "environment");
+    const env = { ...this.options.env, ...spec.env };
+    for (const name of Object.keys(env)) if (name.toUpperCase() === "AGORA_HOME") delete env[name];
+    const extensions = await this.extensionSet(pi, spec.cwd, env);
     const lock = await acquireSessionWriterLock(spec.sessionFile, {
       app: "pi-agora", identity: currentProcessIdentity(spec.instanceId),
     });
@@ -339,9 +347,7 @@ export class RpcSubprocessDriver implements SessionDriver {
       await lock.release();
       throw failure("EAGORA_RECOVERY_PENDING", "旧运行尚未确认退出，不能恢复会话");
     }
-    const argv = buildPiArgv(pi.cliEntry, spec, this.options.extensionPath, this.options.extraExtensions, this.options.extraArgs);
-    const env = { ...this.options.env, ...spec.env };
-    for (const name of Object.keys(env)) if (name.toUpperCase() === "AGORA_HOME") delete env[name];
+    const argv = buildPiArgv(pi.cliEntry, spec, this.options.extensionPath, extensions.paths, this.options.extraExtensions, this.options.extraArgs);
     let proc: ManagedProcess;
     try {
       proc = await lock.spawnWriter({ argv, cwd: spec.cwd, env, runId: spec.runId,
@@ -355,7 +361,24 @@ export class RpcSubprocessDriver implements SessionDriver {
       }
       throw error;
     }
-    return new RpcDriverHandle(proc, lock, spec, this.options);
+    return new RpcDriverHandle(proc, lock, spec, this.options, extensions);
+  }
+  /**
+   * 按用户设置解析本次要加载的扩展，去掉排除名单和 agora 扩展。解析在取写锁、拉起进程之前，失败时按运行环境不满足拒绝，
+   * 不退回到只加载 agora。解析子进程的环境与 pi 相同，但去掉启动凭证和 daemon 地址。
+   */
+  private async extensionSet(pi: PiInstall, cwd: string, env: Record<string, string>): Promise<ExtensionSelection> {
+    const workerEnv = Object.fromEntries(Object.entries(env).filter(([name]) => !["AGORA_LAUNCH_TICKET", "AGORA_URL"].includes(name.toUpperCase())));
+    try {
+      const resolved = await this.resolveExtensions(pi, cwd, workerEnv);
+      return selectExtensions(resolved, { agoraPath: this.options.extensionPath!, excluded: this.options.excludedExtensions ?? DEFAULT_EXCLUDED_EXTENSIONS });
+    } catch (error) {
+      throw Object.assign(failure("EAGORA_EXTENSION_SET", `无法按用户设置解析 pi ${pi.version} 的扩展：${error instanceof Error ? error.message : String(error)}`.slice(0, 1000), "environment"), { cause: error });
+    }
+  }
+  /** 调用 pi 自己的解析器。测试可以在子类中覆盖。 */
+  protected resolveExtensions(pi: PiInstall, cwd: string, env: Record<string, string>) {
+    return resolveUserExtensions(pi.packageDir, cwd, env);
   }
 }
 
@@ -426,7 +449,7 @@ class RpcDriverHandle implements DriverHandle {
   /** 第一次核对到的 pi sessionId；之后每次心跳都要求不变。 */
   private sessionId?: string;
   constructor(private readonly proc: ManagedProcess, private readonly lock: SessionWriterLock,
-    private readonly spec: LaunchSpec, private readonly options: DriverOptions) {
+    private readonly spec: LaunchSpec, private readonly options: DriverOptions, private readonly extensions: ExtensionSelection) {
     this.identity = proc.identity;
     this.exited = new Promise((resolve) => { this.resolveExit = resolve; });
     this.unsubscribe.push(proc.rpc.onEvent((event) => this.receive(event)),
@@ -452,10 +475,11 @@ class RpcDriverHandle implements DriverHandle {
     if (sessionProblem) throw failure("EAGORA_RUNTIME_CHECK", sessionProblem, "runtime_check");
     return { state: record(state.data), sessionId: this.sessionId! };
   }
-  /** R2：命令只能来自 agora 扩展和本次传入的 skill。拉起时和每次心跳都核对，发现运行中才注册的命令。 */
+  /** R2：命令只能来自本次用 `-e` 加载的扩展和本次传入的 skill。拉起时和每次心跳都核对，发现运行中才注册的命令。 */
   private async commandProblem(timeoutMs: number): Promise<string | undefined> {
     const commands = await this.send({ type: "get_commands" }, { timeoutMs });
-    return rpcFailure(commands) ?? commandSourceProblem(commands.data, { extensionPath: this.options.extensionPath!, skillPaths: this.spec.skillPaths ?? [] });
+    const extensionPaths = [this.options.extensionPath!, ...this.extensions.paths, ...this.options.extraExtensions ?? []];
+    return rpcFailure(commands) ?? commandSourceProblem(commands.data, { extensionPaths, skillPaths: this.spec.skillPaths ?? [] });
   }
   /** 会话文件必须是拉起时指定的文件，sessionId 必须等于拉起核对时取得的值。 */
   private sessionProblem(data: unknown): string | undefined {
@@ -562,7 +586,9 @@ class RpcDriverHandle implements DriverHandle {
       events: structuredClone(this.events), activeTools, lastCompletedAction: this.lastCompleted,
       possibleSideEffects: activeTools.filter((tool) => !["read", "grep", "find", "ls"].includes(tool.toolName)),
       stderr: this.proc.stderrTail(), stopReport: this.report, stopFailure: this.stopFailure, stopTrace: structuredClone(this.stopTrace), error: [this.error, this.stopError].filter(Boolean).join("; ") || undefined,
-      warnings: this.report?.coverage === "snapshot_visible" ? ["停止仅覆盖快照见过的进程，空残留列表不能证明整棵进程树均已退出"] : [] };
+      extensions: { loaded: [this.options.extensionPath!, ...this.extensions.paths], excluded: [...this.extensions.excluded] },
+      warnings: [...this.extensions.warnings,
+        ...this.report?.coverage === "snapshot_visible" ? ["停止仅覆盖快照见过的进程，空残留列表不能证明整棵进程树均已退出"] : []] };
   }
   stop(opts?: StopOptions): Promise<StopReport> {
     if (this.stopPromise) return this.stopPromise;

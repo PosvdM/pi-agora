@@ -7,7 +7,7 @@ import { canonicalPath, isWithin } from 'pi-hostkit/paths';
 import type { AgoraClient } from '@pi-agora/protocol';
 import { NoticeDelivery } from './notifications.js';
 import type { Notice } from './notifications.js';
-import { checkToolPath, EXTENSION_VERSION, validatePolicy, verifyPiRuntime, verifyRuntime } from './permissions.js';
+import { checkToolPath, EXTENSION_VERSION, registerExtensionInstance, validatePolicy, verifyPiRuntime, verifyRuntime } from './permissions.js';
 import type { ChildPolicy, LaunchIdentity, PiExtensionApi, SessionContext } from './types.js';
 
 const taskSchema = agoraTaskSchema;
@@ -77,6 +77,7 @@ export default function agoraExtension(pi: PiExtensionApi): void {
   const ticket = process.env.AGORA_LAUNCH_TICKET;
   const childUrl = process.env.AGORA_URL;
   delete process.env.AGORA_LAUNCH_TICKET;
+  registerExtensionInstance(EXTENSION_FILE);
   const home = managed ? undefined : agoraHome();
   const launchPromise = managed
     ? (ticket && childUrl ? connectLaunch<LaunchIdentity>(childUrl, ticket) : Promise.reject(new Error('agora 子会话缺少启动凭证')))
@@ -308,7 +309,9 @@ export default function agoraExtension(pi: PiExtensionApi): void {
     const r = runtime;
     if (!r || !current(r)) return;
     await r.delivery?.settled().catch(() => {});
+    // 先取一次收件箱：忙时排队的通知可能已被 daemon 标为 processed，取到的新内容替换队列里的旧内容；之后一起投递，最多唤醒一次。
     await drain(r, 0).catch(error => recover(r, error));
+    await r.delivery?.deliverQueued().catch(() => {});
   });
   pi.on('session_shutdown', async () => {
     const r = runtime;

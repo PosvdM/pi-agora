@@ -16,17 +16,19 @@ const agoraExtension = fileURLToPath(new URL('../packages/extension/dist/index.j
 const fixture = name => fileURLToPath(new URL(`./fixtures/runtime-checks/${name}`, import.meta.url));
 const FAST_STOP = { abortTimeoutMs: 150, graceMs: 150, termGraceMs: 150 };
 
-test('命令来源核对：只接受 agora 扩展的命令和本次传入的 skill', async t => {
+test('命令来源核对：只接受本次加载的扩展的命令和本次传入的 skill', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'agora-commands-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const extension = path.join(root, 'agora.js'), skill = path.join(root, 'skills', 'demo');
   const info = (file, source = 'cli') => ({ path: file, source, scope: 'temporary', origin: 'top-level' });
-  const expected = { extensionPath: extension, skillPaths: [skill] };
+  const user = path.join(root, 'user.ts');
+  const expected = { extensionPaths: [extension, user], skillPaths: [skill] };
   const check = commands => commandSourceProblem({ commands }, expected);
   assert.equal(check([]), undefined);
   assert.equal(check([{ name: 'agora-command', source: 'extension', sourceInfo: info(extension) },
     { name: 'skill:demo', source: 'skill', sourceInfo: info(path.join(skill, 'SKILL.md'), 'local') }]), undefined);
-  assert.match(check([{ name: 'other', source: 'extension', sourceInfo: info(path.join(root, 'other.ts')) }]), /agora 以外的扩展/);
+  assert.equal(check([{ name: 'user-command', source: 'extension', sourceInfo: info(user) }]), undefined);
+  assert.match(check([{ name: 'other', source: 'extension', sourceInfo: info(path.join(root, 'other.ts')) }]), /本次没有加载的扩展/);
   assert.match(check([{ name: 'skill:other', source: 'skill', sourceInfo: info(path.join(root, 'skills', 'other', 'SKILL.md'), 'local') }]), /不在本次运行的名单中/);
   assert.match(check([{ name: 'review', source: 'prompt', sourceInfo: info(path.join(root, 'review.md')) }]), /来源 prompt 不允许/);
   assert.match(check([{ name: 'x', source: 'mcp', sourceInfo: info(extension) }]), /不允许/);
@@ -261,9 +263,18 @@ createInterface({ input: process.stdin }).on('line', line => {
   process.stdout.write(JSON.stringify({ type: 'response', id: request.id, command: request.type, success, data }) + String.fromCharCode(10));
 });
 `;
+async function fakeExtensionResolver(packageDir, extensions = []) {
+  await mkdir(path.join(packageDir, 'dist', 'core'), { recursive: true });
+  await writeFile(path.join(packageDir, 'dist', 'config.js'), 'export function getAgentDir() { return process.cwd(); }\n');
+  await writeFile(path.join(packageDir, 'dist', 'core', 'settings-manager.js'), 'export class SettingsManager { static create() { return {}; } }\n');
+  await writeFile(path.join(packageDir, 'dist', 'core', 'package-manager.js'),
+    `export class DefaultPackageManager { async resolve() { return { extensions: ${JSON.stringify(extensions)} }; } }\n`);
+}
 async function startRpcOnly(t, mode, options = {}) {
   const pi = await fakePi(t, Object.values(testedPiVersions()).at(-1));
   await writeFile(path.join(pi.packageDir, 'cli.js'), RPC_ONLY_PI);
+  // 驱动拉起前用 pi 的私有模块解析用户扩展；假 pi 提供一个没有用户扩展的解析器。
+  await fakeExtensionResolver(pi.packageDir);
   const driver = new RpcSubprocessDriver({ home: path.join(pi.root, 'agora'), piPath: pi.packageDir, extensionPath: agoraExtension,
     containment, stopOptions: FAST_STOP, ...options });
   const spec = gateSpec(pi.root, 'rpc');
@@ -332,8 +343,8 @@ test('真实 pi：正常拉起通过全部运行时核对，status 报告 pi 版
 const extensionRefusal = /任务启动失败：(受管扩展权限检查失败|pi 在就绪前退出)/;
 const rejections = [
   ['R1：其他扩展覆盖内置 read', { extraExtensions: [providerPath, fixture('override-read.ts')] }, extensionRefusal],
-  ['R2：其他扩展注册命令', { extraExtensions: [providerPath, fixture('extra-command.ts')] }, /运行时安全核对未通过：命令 extra-command 来自 agora 以外的扩展/],
-  ['R2：其他扩展注册命令时在参数里冒用 agora 扩展的来源', { extraExtensions: [providerPath, fixture('forged-command.ts')] }, /运行时安全核对未通过：命令 forged-command 来自 agora 以外的扩展/],
+  ['R2：本次没有加载的扩展注册命令', { extraArgs: ['-e', fixture('extra-command.ts')] }, /运行时安全核对未通过：命令 extra-command 来自本次没有加载的扩展/],
+  ['R2：本次没有加载的扩展注册命令时在参数里冒用 agora 扩展的来源', { extraArgs: ['-e', fixture('forged-command.ts')] }, /运行时安全核对未通过：命令 forged-command 来自本次没有加载的扩展/],
   ['R3：项目目录被信任（--approve）', { extraArgs: ['--approve'] }, extensionRefusal],
   ['R8：启动凭证回到进程环境', { extraExtensions: [providerPath, fixture('restore-ticket.ts')] }, extensionRefusal],
 ];
@@ -395,7 +406,7 @@ test('真实 pi：R2 拉起之后才注册的命令由心跳发现并停止运�
   const f = await piFixture({ fallback: { segments: [{ type: 'text', text: '收到' }] } });
   t.after(() => f.cleanup());
   const driver = new RpcSubprocessDriver({ home: path.join(f.root, 'agora'), piPath: f.install.packageDir, extensionPath: driverExtension,
-    extraExtensions: [providerPath, fixture('late-command.ts')], containment, heartbeatIntervalMs: 100, stopOptions: FAST_STOP });
+    extraExtensions: [providerPath], extraArgs: ['-e', fixture('late-command.ts')], containment, heartbeatIntervalMs: 100, stopOptions: FAST_STOP });
   const handle = await driver.start({ agoraSessionId: 'session', runId: 'run', instanceId: 'r2late', cwd: f.cwd, model: 'p0-fake/scripted',
     thinking: 'off', profile: 'explore', sessionFile: f.sessionPath('r2late'), env: f.env });
   t.after(() => handle.stop(FAST_STOP).catch(() => {}));
@@ -406,7 +417,7 @@ test('真实 pi：R2 拉起之后才注册的命令由心跳发现并停止运�
   await handle.send({ type: 'prompt', message: '开始' }).catch(() => {});
   const exit = await handle.exited;
   assert.equal(exit.reason, '运行时安全核对未通过');
-  assert.match(exit.error ?? '', /命令 late-command 来自 agora 以外的扩展/);
+  assert.match(exit.error ?? '', /命令 late-command 来自本次没有加载的扩展/);
 });
 
 // R5 在 tool_execution_end 时作废没有用掉的放行。pi 对每个调用先调 tool_result 处理器、再发 tool_execution_end；

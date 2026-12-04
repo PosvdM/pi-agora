@@ -354,7 +354,7 @@ async function route(context: ServerContext, method: string, url: URL, conn: Con
         rows = tasks.inboxAllowed(conn) ? store.takeInbox(recipient, undefined, tasks.inboxSilentOnly(conn)) : [];
       }
     }
-    return ok({ items: rows.map(row => ({ noticeId: row.id, dedupeKey: row.dedupe_key, kind: row.kind, payload: JSON.parse(row.payload), createdAt: row.created_at })) });
+    return ok({ items: rows.map(row => ({ noticeId: row.id, dedupeKey: row.dedupe_key, kind: row.kind, payload: JSON.parse(row.payload), createdAt: row.created_at, processed: row.processed_at !== null })) });
   }
   if (pathname === "/v1/inbox/ack" && method === "POST") return ok(auth.ack(conn, body));
   if (pathname === "/v1/status" && method === "GET") {

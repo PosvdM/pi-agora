@@ -180,7 +180,7 @@ export interface RunRow {
 }
 export interface NoticeRow {
   id: string; recipient_id: string; dedupe_key: string; kind: string; payload: string;
-  created_at: string; visible_after: number; acked_at: string | null;
+  created_at: string; visible_after: number; acked_at: string | null; processed_at: string | null;
 }
 
 export interface UsageSummary {

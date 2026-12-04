@@ -9,11 +9,12 @@ import { harnessRefusal, type HarnessStatus } from "./harness/types.js";
 import { Worktrees } from "./worktrees.js";
 import { optionalBoolean } from "./errors.js";
 import { SessionViews } from "./sessions.js";
-import { ArchiveVerifier } from "./archive-verification.js";
+import { ArchiveVerifier, archiveNoticeTarget } from "./archive-verification.js";
 import { observePiMessage } from "./harness/pi/archive-observation.js";
 import { AccessControl, confirmationRequired } from "./acl.js";
 import type { RequestRow } from "./requests.js";
 import { Budgets, budgetConfig, type BudgetOptions, type UserExecutionProof } from "./budgets.js";
+import { stderrExcerpt } from "./stderr.js";
 export type { UserExecutionProof } from "./budgets.js";
 
 const TOOLS = ["read", "grep", "find", "ls", "agora_task", "agora_request"];
@@ -261,7 +262,7 @@ export class TaskManager {
     this.store.run("UPDATE agora_sessions SET archive_error=?,archive_state='suspect',revision=revision+1 WHERE id=?", message.slice(0, 2000), sessionId);
     this.store.change("session", sessionId);
     const session = this.store.session(sessionId);
-    for (const recipient of new Set([session.convener_id, "user"])) if (recipient) this.store.notice(recipient, `archive:${sessionId}:verification-error:${recipient}`, "archive:warning", { agoraSessionId: sessionId, archiveState: "suspect", summary: "存档校验未完成，请查看诊断", diagnostic: message.slice(0, 2000) });
+    for (const recipient of new Set([session.convener_id, "user"])) if (recipient) this.store.notice(recipient, `archive:${sessionId}:verification-error:${recipient}`, "archive:warning", { agoraSessionId: sessionId, ...archiveNoticeTarget(this.store, session.task_id), archiveState: "suspect", summary: "存档校验未完成，请查看诊断", diagnostic: message.slice(0, 2000) });
   }
   private checkArchive(sessionId: string, endedRun?: { runId: string; reason: string }): void {
     const check = (async () => {
@@ -390,7 +391,6 @@ export class TaskManager {
       // Harness 拒绝拉起或运行时核对不通过时，把原因（含版本号）写进任务状态说明。
       const refusal = harnessRefusal(error), detail = String((error as Error)?.message).slice(0, 1200);
       const refusalMessage = refusal === "environment" ? detail : refusal === "runtime_check" ? `${messages.runtime_check_failed}：${detail}` : undefined;
-      const message = runtime.stopped && failureCode !== "permission_check_failed" ? "运行已停止，任务不会自动重放" : `任务启动失败：${refusalMessage ?? messages[failureCode]}`;
       let stopped = false;
       if (runtime.handle) {
         try { await runtime.handle.stop(); stopped = true; }
@@ -405,6 +405,14 @@ export class TaskManager {
           JSON.stringify({ message: "启动失败，写者退出状态待复查", diagnostic: failureDiagnostic(error) }).replaceAll(ticket, "[已隐藏启动凭证]"), runId);
       }
       if (stopped) this.store.run("UPDATE process_runs SET state='exited',exited_at=COALESCE(exited_at,?) WHERE id=?", now(), runId);
+      // 就绪前退出时真正的原因（如模型不存在）只在子进程的标准错误输出里；停止之后输出已经读完，摘录放进说明。
+      let reason = refusalMessage ?? messages[failureCode];
+      if (failureCode === "exited_before_ready" && runtime.handle) {
+        let excerpt = "";
+        try { excerpt = stderrExcerpt(runtime.handle.diagnostics().stderr.replaceAll(ticket, "[已隐藏启动凭证]")); } catch { /* 诊断不可用时只写原因分类。 */ }
+        if (excerpt) reason = `${reason}：${excerpt}`;
+      }
+      const message = runtime.stopped && failureCode !== "permission_check_failed" ? "运行已停止，任务不会自动重放" : `任务启动失败：${reason}`;
       const latest = this.store.task(taskId);
       if (["created", "running", "waiting_decision", "waiting_children"].includes(latest.status)) this.transition(latest, runtime.terminal ?? (task.status === "created" ? "failed" : "interrupted"), message, runId);
       this.releaseSlot(runtime);
@@ -641,6 +649,8 @@ export class TaskManager {
     this.acl.task(conn, task, "status");
     if (conn.type === "agent:child" && task.convener_id !== conn.principalId) return { ...taskSummary(task), budget: this.budgets.view(task), usage: this.store.usage(taskId), treeUsage: this.store.usage(taskId, true) };
     const generation = this.store.get<{ result_text: string | null }>("SELECT result_text FROM task_generations WHERE task_id=? AND generation=?", taskId, task.generation);
+    // 召集人自己查到了终态，对应的终态通知仍然投递，但不再单独唤醒它。
+    if (TERMINAL.includes(task.status) && conn.principalId === task.convener_id) this.markTerminalNoticesProcessed(task.convener_id, taskId, task.generation);
     return { ...taskSummary(task), budget: this.budgets.view(task), thinking: task.thinking, cwd: task.cwd, prompt: task.prompt, usage: this.store.usage(taskId), treeUsage: this.store.usage(taskId, true), resultText: generation?.result_text ?? null, worktree: this.worktrees.get(taskId) };
   }
   result(conn: Connection, taskId: string, generation?: number) {
@@ -651,8 +661,13 @@ export class TaskManager {
     if (!Number.isSafeInteger(gen) || gen < 1) invalid("代数无效");
     const row = this.store.get<{ status: string; result_text: string | null; usage: string | null; agora_session_id: string | null }>("SELECT status,result_text,usage,agora_session_id FROM task_generations WHERE task_id=? AND generation=?", taskId, gen);
     if (!row) throw new AgoraError(404, "not_found", "任务代数不存在");
-    if (["completed", "failed", "interrupted"].includes(row.status)) this.store.run("UPDATE outbox SET processed_at=COALESCE(processed_at,?) WHERE id IN (SELECT id FROM outbox WHERE recipient_id=? AND dedupe_key LIKE ? AND processed_at IS NULL LIMIT 200)", now(), task.convener_id, `task:${taskId}:${gen}:%`);
+    if (["completed", "failed", "interrupted"].includes(row.status)) this.markTerminalNoticesProcessed(task.convener_id, taskId, gen);
     return { taskId, budget: this.budgets.view(task), agoraSessionId: row.agora_session_id ?? task.agora_session_id, generation: gen, status: row.status, resultText: row.result_text, usage: { ...(row.usage ? JSON.parse(row.usage) : {}), ...this.store.usage(taskId) }, generationUsage: this.store.usage(taskId, false, gen), treeUsage: this.store.usage(taskId, true), worktree: this.worktrees.get(taskId) };
+  }
+  /** 把召集人收到的、这个任务这一代的任务通知标为业务已处理（processed_at）。收件箱把它报为 processed，扩展据此不单独唤醒。 */
+  private markTerminalNoticesProcessed(convenerId: string, taskId: string, generation: number): void {
+    // 已取走但还没确认的通知立即重新可见，扩展队列里等待投递的那份换成带 processed 的新内容。
+    this.store.run("UPDATE outbox SET processed_at=COALESCE(processed_at,?),visible_after=CASE WHEN acked_at IS NULL THEN 0 ELSE visible_after END WHERE id IN (SELECT id FROM outbox WHERE recipient_id=? AND dedupe_key LIKE ? AND processed_at IS NULL LIMIT 200)", now(), convenerId, `task:${taskId}:${generation}:%`);
   }
   list(conn: Connection, scope: string, limit: number, cursor: number, statuses: string[] = []) {
     this.auth.requireAgent(conn);
