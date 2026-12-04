@@ -5,7 +5,6 @@ export type { SessionParent } from "@pi-agora/protocol";
 export interface ApiReply<T = any> { status: number; body: T }
 export interface ApiOptions {
   idempotencyKey?: string;
-  actAsUser?: boolean;
   signal?: AbortSignal;
   timeoutMs?: number;
 }

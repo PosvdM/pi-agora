@@ -1,15 +1,12 @@
 import type { FormSpec, FormSubmission, FormSubmitResult, PanePlugin, RequestOrigin, FormRemovedReason } from "@pi-pane/plugin-api";
 import { encoded, message, type ApiReply, type PluginRuntime } from "./contracts.js";
-import { confirmationOf, type Security } from "./security.js";
 import { createFormCache, displayRecord, MAX_FORM_CACHE_BYTES, MAX_FORM_CACHE_ITEMS, type FormRecord } from "./form-cache.js";
 
 function businessId(kind: string, object: any): unknown {
-  return kind === "confirmation" ? object.confirmationId ?? object.id : kind === "device" ? object.deviceId : kind === "decision" ? object.taskId : object.id;
+  return kind === "decision" ? object.taskId : object.id;
 }
 const STATES: Record<string, readonly string[]> = {
   request: ["open", "escalated", "answered", "cancelled", "expired"],
-  confirmation: ["pending", "executing", "confirmed", "failed", "cancelled", "expired"],
-  device: ["pending", "paired", "revoked", "rejected"],
   decision: ["created", "running", "waiting_decision", "waiting_children", "quota_paused", "budget_paused", "completed", "failed", "stopped", "interrupted"],
 };
 function businessState(kind: string, object: any): string {
@@ -26,15 +23,6 @@ function removedReason(kind: string, object: any): FormRemovedReason {
       return "withdrawn";
     }
     return state === "cancelled" ? "cancelled" : state === "expired" ? "expired" : "handled";
-  }
-  if (kind === "confirmation") {
-    if (["pending", "executing"].includes(state)) throw new Error("事项仍在处理，保留待处理表单");
-    return state === "cancelled" ? "cancelled" : state === "expired" ? "expired" : "handled";
-  }
-  if (kind === "device") {
-    if (state === "pending") throw new Error("事项仍待处理，保留待处理表单");
-    if (state === "revoked") return "withdrawn";
-    if (state === "rejected") return "cancelled";
   }
   if (kind === "decision" && state === "interrupted") throw new Error("事项仍待处理，保留待处理表单");
   return "handled";
@@ -70,8 +58,9 @@ function questionTitle(questions: unknown): string {
   if (!text.length) return "提问";
   return `提问：${text.slice(0, QUESTION_TITLE_LENGTH).join("")}${text.length > QUESTION_TITLE_LENGTH ? "…" : ""}`;
 }
+const LEGACY_KINDS: readonly string[] = ["confirmation", "device"];
 function ok(reply: ApiReply): boolean { return reply.status >= 200 && reply.status < 300 && reply.status !== 202; }
-export function createForms(runtime: PluginRuntime, security: Security) {
+export function createForms(runtime: PluginRuntime) {
   const current = new Map<string, FormRecord>();
   let refresh: Promise<FormSpec[]> | undefined;
   let disposed = false;
@@ -124,13 +113,11 @@ export function createForms(runtime: PluginRuntime, security: Security) {
     if (!runtime.online()) return sorted();
     const budget = { items: 0, bytes: 0, pages: 0 };
     const requests = await pages("/v1/requests?state=open&state=escalated", budget);
-    const confirmations = await pages("/v1/confirmations?state=pending&state=executing", budget);
-    const devices = await pages("/v1/devices", budget);
     const decisions = await pages("/v1/tasks?scope=mine&status=interrupted", budget);
-    for (const [kind, items] of [["request", requests], ["confirmation", confirmations], ["device", devices], ["decision", decisions]] as const) {
+    for (const [kind, items] of [["request", requests], ["decision", decisions]] as const) {
       for (const item of items) businessState(kind, item);
     }
-    // 提问及其待确认挂在发起提问的任务当前会话节点上；任务读取失败时省略 nodeId，不影响待处理区。
+    // 提问挂在发起提问的任务当前会话节点上；任务读取失败时省略 nodeId，不影响待处理区。
     const taskNodes = new Map<string, Promise<string | undefined>>();
     const taskNode = (taskId: unknown): Promise<string | undefined> => {
       if (typeof taskId !== "string" || !taskId) return Promise.resolve(undefined);
@@ -144,15 +131,6 @@ export function createForms(runtime: PluginRuntime, security: Security) {
       }
       return value;
     };
-    const requestNode = async (requestId: unknown): Promise<string | undefined> => {
-      if (typeof requestId !== "string" || !requestId) return undefined;
-      let request = requests.find(item => item.id === requestId);
-      if (!request) {
-        const reply = await runtime.api.request("GET", `/v1/requests/${encoded(requestId)}`).catch(() => undefined);
-        if (reply?.status === 200 && reply.body?.id === requestId) request = reply.body;
-      }
-      return taskNode(request?.taskId);
-    };
     const nodeOf = (nodeId: string | undefined) => nodeId ? { nodeId } : {};
     const next = new Map<string, FormRecord>();
     const add = (item: FormRecord) => {
@@ -165,16 +143,6 @@ export function createForms(runtime: PluginRuntime, security: Security) {
       add(record("request", request.id, request, { title: questionTitle(request.questions), description: request.context ?? undefined,
         questions: request.questions, cancel: { label: "不答复，取消提问" }, expiresAt: request.expiresAt ?? undefined, ...nodeOf(nodeId) }));
     }
-    for (const confirmation of confirmations) if (["pending", "executing"].includes(confirmation.state)) {
-      // 答复或取消提问的待确认以提问 ID 为目标。
-      const nodeId = typeof confirmation.action === "string" && confirmation.action.startsWith("agora.request.") ? await requestNode(confirmation.target) : undefined;
-      active();
-      add(record("confirmation", confirmation.confirmationId ?? confirmation.id, confirmation, { title: `待确认：${confirmation.title}`,
-        description: `${confirmation.summary}\n\n发起方：${confirmation.requestedBy ?? "未知"}`, expiresAt: confirmation.expiresAt, cancel: { label: "拒绝" }, ...nodeOf(nodeId) }));
-    }
-    for (const device of devices) if (device.state === "pending") {
-      add(record("device", device.deviceId, device, { title: `待批准设备：${device.label}`, description: `设备：${device.label}\n\n公钥指纹：${device.fingerprint}\n\n请求时间：${device.createdAt}`, cancel: { label: "拒绝" } }));
-    }
     for (const task of decisions) if (task.status === "interrupted") {
       add(record("decision", task.taskId, task, { title: `决策：处理中断任务：${task.title}`, nodeId: `agora:session:${task.agoraSessionId}`,
         fields: [{ id: "mode", label: "处理方式", type: "select", required: true, options: ["resume", "reopen", "replace", "abandon"] },
@@ -183,12 +151,14 @@ export function createForms(runtime: PluginRuntime, security: Security) {
     active();
     const removals: { id: string; reason: FormRemovedReason }[] = [];
     for (const [id, previous] of current) if (!next.has(id)) {
+      // 待确认和待批准设备是旧版本缓存的表单类型，daemon 升级时已结束这些事项。
+      if (LEGACY_KINDS.includes(previous.kind)) { removals.push({ id, reason: "cancelled" }); continue; }
       let reason: FormRemovedReason = "handled";
-      const source = previous.kind === "request" ? requests : previous.kind === "confirmation" ? confirmations : previous.kind === "device" ? devices : decisions;
+      const source = previous.kind === "request" ? requests : decisions;
       let object = source.find(item => businessId(previous.kind, item) === previous.id);
       if (!object) {
         active();
-        const endpoint = previous.kind === "request" ? "requests" : previous.kind === "confirmation" ? "confirmations" : previous.kind === "device" ? "devices" : "tasks";
+        const endpoint = previous.kind === "request" ? "requests" : "tasks";
         const detail = await runtime.api.request("GET", `/v1/${endpoint}/${encoded(previous.id)}`);
         active();
         if (detail.status === 200 && detail.body && typeof detail.body === "object" && businessId(previous.kind, detail.body) === previous.id) object = detail.body;
@@ -211,7 +181,7 @@ export function createForms(runtime: PluginRuntime, security: Security) {
     current.clear(); for (const [id, item] of next) current.set(id, item);
     return sorted();
   }
-  // 进行中的一轮可能在调用方关心的变化（如刚创建的待确认）之前就读过列表：此时排一轮新的，在当前这轮结束后开始，
+  // 进行中的一轮可能在调用方关心的变化（如刚答复的提问）之前就读过列表：此时排一轮新的，在当前这轮结束后开始，
   // 期间的调用方共用这一轮，不直接拿进行中那轮的结果。
   let again: Promise<FormSpec[]> | undefined;
   function pending(): Promise<FormSpec[]> {
@@ -225,7 +195,7 @@ export function createForms(runtime: PluginRuntime, security: Security) {
   }
   async function mapped(response: ApiReply, req: FormSubmission): Promise<FormSubmitResult> {
     active();
-    if (response.status === 202) return { status: "pending", message: "操作等待确认或仍在处理" };
+    if (response.status === 202) return { status: "pending", message: "操作仍在处理" };
     if (ok(response)) return { status: "accepted" };
     const code = response.body?.error?.code;
     if (code === "idempotency_mismatch") return { status: "idempotencyConflict", message: message(response) };
@@ -234,9 +204,7 @@ export function createForms(runtime: PluginRuntime, security: Security) {
       if (refresh) await refresh;
       const latest = (await pending()).find(form => form.id === req.formId);
       if (latest && latest.revision !== req.revision) return { status: "stale", form: latest };
-      // 待确认签名后执行时 409：所确认的事项（如提问转到任务的新会话）已经变化，daemon 把这条待确认结束为 failed。
-      if (!latest) return { status: "alreadyHandled", message: req.formId.startsWith("agora:confirmation:")
-        ? "所确认的事项已经变化，这次确认已作废；如仍需处理，请在待处理区重新打开该事项" : "该事项已在其他标签页处理" };
+      if (!latest) return { status: "alreadyHandled", message: "该事项已在其他标签页处理" };
     }
     return { status: "failed", message: message(response) };
   }
@@ -245,42 +213,22 @@ export function createForms(runtime: PluginRuntime, security: Security) {
     async submit(req: FormSubmission, origin: RequestOrigin): Promise<FormSubmitResult> {
       if (!runtime.online()) return { status: "failed", message: "agora 未运行，待处理事项仍然保留" };
       if (disposed || !Number.isSafeInteger(req.revision) || req.revision < 1 || !["submitted", "cancelled"].includes(req.outcome?.status)) return { status: "failed", message: "表单提交无效" };
-      const match = /^agora:(request|confirmation|device|decision):([^/]+)$/.exec(req.formId);
+      const match = /^agora:(request|decision):([^/]+)$/.exec(req.formId);
       if (!match) return { status: "failed", message: "无法识别的 agora 表单" };
       const kind = match[1]!, id = match[2]!, cancelled = req.outcome.status === "cancelled";
       try {
         let result: ApiReply;
-        const options = { idempotencyKey: req.idempotencyKey, origin, actAsUser: true };
+        const options = { idempotencyKey: req.idempotencyKey };
         if (kind === "request") {
-          result = await security.execute("POST", `/v1/requests/${encoded(id)}/${cancelled ? "cancel" : "answer"}`, {
+          result = await runtime.api.request("POST", `/v1/requests/${encoded(id)}/${cancelled ? "cancel" : "answer"}`, {
             expectedRevision: req.revision, ...(req.outcome.status === "submitted" ? { answers: req.outcome.values.answers } : {}),
           }, options);
-        } else if (kind === "confirmation") {
-          if (cancelled) result = await runtime.api.request("POST", `/v1/confirmations/${encoded(id)}/cancel`, {}, { idempotencyKey: req.idempotencyKey });
-          else {
-            const response = await runtime.api.request("GET", `/v1/confirmations/${encoded(id)}`);
-            active();
-            if (!runtime.online()) return { status: "failed", message: "agora 未运行，待处理事项仍然保留" };
-            if (response.status !== 200) return mapped(response, req);
-            const state = businessState("confirmation", response.body);
-            if (state === "executing") return { status: "pending", message: "操作已经签名，正在执行" };
-            if (state !== "pending") return { status: "alreadyHandled" };
-            if ((response.body.revision ?? 1) !== req.revision) {
-              const latest = (await pending()).find(form => form.id === req.formId);
-              return latest ? { status: "stale", form: latest } : { status: "alreadyHandled" };
-            }
-            const confirmation = confirmationOf({ confirmation: response.body });
-            if (!confirmation) return { status: "failed", message: "待确认内容无效" };
-            result = await security.confirm(confirmation, origin);
-          }
-        } else if (kind === "device") {
-          result = await security.execute("POST", `/v1/devices/${encoded(id)}/${cancelled ? "revoke" : "approve"}`, {}, options);
         } else {
           if (req.outcome.status !== "submitted") return { status: "failed", message: "任务处理表单不能取消业务操作" };
           const fields = req.outcome.values.fields ?? {}, mode = fields.mode;
           if (typeof mode !== "string" || !["resume", "reopen", "replace", "abandon"].includes(mode)) return { status: "failed", message: "请选择任务处理方式" };
           if (mode === "replace" && (typeof fields.model !== "string" || !fields.model || typeof fields.profile !== "string" || !["explore", "review", "implement"].includes(fields.profile))) return { status: "failed", message: "换人需要选择模型和权限档位" };
-          result = await security.execute("POST", `/v1/tasks/${encoded(id)}/recover`, { mode, expectedRevision: req.revision,
+          result = await runtime.api.request("POST", `/v1/tasks/${encoded(id)}/recover`, { mode, expectedRevision: req.revision,
             ...(mode === "replace" ? { model: fields.model, profile: fields.profile } : {}) }, options);
         }
         const resultMapped = await mapped(result, req);

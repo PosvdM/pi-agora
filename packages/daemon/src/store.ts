@@ -6,7 +6,7 @@ import { AgoraError } from "./errors.js";
 import { archiveSchemaV6 } from "./archive-schema.js";
 import type { SessionMetadata, SessionParent } from "@pi-agora/protocol";
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 export const schemaMigrations: readonly string[] = [String.raw`
 CREATE TABLE principals (
   id TEXT PRIMARY KEY, type TEXT NOT NULL, label TEXT NOT NULL DEFAULT '',
@@ -145,6 +145,41 @@ CREATE TABLE security_audit (
 );
 `, archiveSchemaV6, String.raw`
 CREATE INDEX IF NOT EXISTS changes_object ON changes(object_type,object_id,seq);
+`, String.raw`
+-- 用户级操作由 host 直接执行：结束遗留的待确认并写审计，删除设备、待确认和保护开关的数据。
+-- 旧审计记录的确认方式、设备和待确认编号并入 details。
+UPDATE security_audit SET details=json_patch(COALESCE(details,'{}'),json_object('confirmedBy',confirmed_by,'deviceId',device_id,'confirmationId',confirmation_id))
+  WHERE confirmed_by<>'none' OR device_id IS NOT NULL OR confirmation_id IS NOT NULL;
+ALTER TABLE security_audit DROP COLUMN confirmed_by;
+ALTER TABLE security_audit DROP COLUMN device_id;
+ALTER TABLE security_audit DROP COLUMN confirmation_id;
+INSERT INTO security_audit(action,target,requested_by,outcome,reason,via,details,created_at)
+  SELECT action,target,requested_by,CASE state WHEN 'executing' THEN 'failed' ELSE 'cancelled' END,
+    CASE state WHEN 'executing' THEN 'operation_interrupted' ELSE 'confirmation_removed' END,'offline',
+    json_object('confirmationId',id),strftime('%Y-%m-%dT%H:%M:%fZ','now')
+  FROM pending_confirmations WHERE state IN ('pending','executing') ORDER BY rowid;
+UPDATE operations SET state='succeeded',status=200,result=(SELECT COALESCE(c.result,'null') FROM pending_confirmations c
+    WHERE c.id=json_extract(operations.result,'$.confirmation.confirmationId'))
+  WHERE state='awaiting_confirmation' AND EXISTS(SELECT 1 FROM pending_confirmations c
+    WHERE c.id=json_extract(operations.result,'$.confirmation.confirmationId') AND c.state='confirmed');
+UPDATE operations SET state='failed',status=409,
+    result='{"error":{"code":"confirmation_removed","message":"待确认未执行，请重新发起操作"}}'
+  WHERE state='awaiting_confirmation';
+INSERT INTO security_audit(action,target,requested_by,outcome,reason,via,details,created_at)
+  SELECT 'security.state_alert',id,'system','cleared','alert_removed','offline',json_object('kind',kind,'revision',revision),strftime('%Y-%m-%dT%H:%M:%fZ','now')
+  FROM security_alerts WHERE kind IN ('devices-reset','protection-off') AND acknowledged_at IS NULL;
+DELETE FROM security_alerts WHERE kind IN ('devices-reset','protection-off');
+DELETE FROM outbox WHERE kind='confirmation:created';
+DELETE FROM changes WHERE object_type='confirmation';
+DELETE FROM settings WHERE key IN ('userConfirmation','everPaired','reTofuArmed','devicesFingerprint','devicesObservedFingerprint');
+DROP TABLE pending_confirmations;
+DROP TABLE devices;
+-- 预算授予按授予身份记账：user 是 host 以用户身份的授予（含旧的设备签名授予），agent 是主代理和子代理的授予。
+ALTER TABLE budget_grants RENAME COLUMN confirmed_by TO granted_as;
+UPDATE budget_grants SET granted_as=CASE WHEN granted_as='device' OR principal_id IN ('host:cli','host:pane') THEN 'user' ELSE 'agent' END;
+-- 用户答复提问时只记录实际发起的 host principal。
+UPDATE requests SET answer_proof=json_object('requestedBy',json_extract(answer_proof,'$.requestedBy')) WHERE answer_proof IS NOT NULL;
+ALTER TABLE requests RENAME COLUMN answer_proof TO answered_via;
 `];
 
 export interface PrincipalRow {

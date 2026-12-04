@@ -38,7 +38,7 @@ export function createDaemonApi(client: AgoraClient, fetcher: typeof fetch = fet
       const signal = AbortSignal.any([closing.signal, AbortSignal.timeout(options.timeoutMs ?? 35_000), ...(options.signal ? [options.signal] : [])]);
       const verb = method.toUpperCase();
       const requestHeaders = { ...headers(), ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-        ...(options.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : {}), ...(options.actAsUser ? { "Agora-Act-As": "user" } : {}) };
+        ...(options.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : {}) };
       const payload = body === undefined ? undefined : JSON.stringify(body);
       for (let attempt = 0; ; attempt++) {
         let response: Response | undefined;

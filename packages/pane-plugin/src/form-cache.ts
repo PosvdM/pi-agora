@@ -46,7 +46,8 @@ function displayForm(value: any, strict: boolean): FormSpec {
 }
 export function displayRecord(value: any, strict = false): FormRecord {
   const result = object(value, {
-    kind: value => ["request", "confirmation", "device", "decision"].includes(value) ? value : invalid(),
+    // confirmation 和 device 是旧版本缓存的表单类型，只为读取旧缓存保留；刷新时这些表单以 cancelled 移除。
+    kind: value => ["request", "decision", "confirmation", "device"].includes(value) ? value : invalid(),
     id: value => typeof value === "string" && value && !value.includes("/") ? value : invalid(),
     form: value => displayForm(value, strict),
   }, {}, strict) as FormRecord;

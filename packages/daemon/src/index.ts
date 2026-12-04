@@ -165,6 +165,5 @@ export { Store, openStore, consistentBackup, SCHEMA_VERSION } from "./store.js";
 export { AgoraError } from "./errors.js";
 export { deleteArchiveOffline } from "./archive-maintenance.js";
 export { Security } from "./security.js";
-export { offline } from "./offline.js";
 export { RpcSubprocessDriver } from "./driver.js";
 export type { DriverHandle, SessionDriver, LaunchSpec } from "./driver.js";

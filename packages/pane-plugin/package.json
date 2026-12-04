@@ -7,8 +7,8 @@
   "piPane": {
     "entry": "./dist/plugin.js",
     "paneProtocol": [
-      1,
-      1
+      2,
+      2
     ]
   },
   "dependencies": {
@@ -16,7 +16,7 @@
     "@pi-agora/protocol": "0.1.0"
   },
   "peerDependencies": {
-    "@pi-pane/plugin-api": "github:PosvdM/pi-pane#dae5aaf68de453e1c2356bfe6ff647c23ba135c9"
+    "@pi-pane/plugin-api": "github:PosvdM/pi-pane#af860ba905973528926ad51081e6bd7c543283ac"
   },
   "devDependencies": {
     "@pi-pane/plugin-api": "file:vendor/plugin-api"

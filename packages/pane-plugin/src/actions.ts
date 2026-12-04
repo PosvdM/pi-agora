@@ -4,7 +4,7 @@ import { encoded, message, type ApiReply, type PluginRuntime } from "./contracts
 import { ActionStore, ActionStoreCapacityError, ActionStoreError } from "./action-store.js";
 
 export type ExecuteOperation = (method: string, path: string, body: unknown, options: {
-  idempotencyKey: string; origin: RequestOrigin; actAsUser?: boolean;
+  idempotencyKey: string; origin: RequestOrigin;
 }) => Promise<ApiReply>;
 
 type TaskAction = "spawn" | "steer" | "stop" | "cleanup" | "recover" | "takeover";
@@ -17,7 +17,7 @@ interface TargetState { nodeId?: string; task?: TaskState }
 interface FormRecord {
   form: FormSpec; action: TaskAction; target: string; state: TargetState; replace: boolean;
 }
-interface Operation { method: "POST"; path: string; body: JsonRecord; actAsUser?: boolean }
+interface Operation { method: "POST"; path: string; body: JsonRecord }
 interface Identity {
   fingerprint: string; expiresAt: number; operation?: Operation; result?: ActionResult;
 }
@@ -217,8 +217,10 @@ export function createActions(runtime: PluginRuntime, execute: ExecuteOperation)
         integer(entry.expiresAt, "请求过期时间");
         if (entry.operation !== undefined) {
           const op = object(entry.operation, "存储的 HTTP 快照");
+          // actAsUser 是旧版本写入的快照字段，已不再使用，读取时接受并忽略。
           keys(op, ["method", "path", "body", "actAsUser"], "存储的 HTTP 快照");
-          if (op.method !== "POST" || typeof op.path !== "string" || !/^\/tasks(?:\/tk_[A-Za-z0-9_-]+\/(?:steer|stop|cleanup|recover|takeover))?$/.test(op.path) || (op.actAsUser !== undefined && op.actAsUser !== true) || (op.actAsUser === true) !== /\/(?:recover|takeover)$/.test(op.path)) throw new ActionStoreError();
+          if (op.method !== "POST" || typeof op.path !== "string" || !/^\/tasks(?:\/tk_[A-Za-z0-9_-]+\/(?:steer|stop|cleanup|recover|takeover))?$/.test(op.path) || (op.actAsUser !== undefined && op.actAsUser !== true)) throw new ActionStoreError();
+          delete op.actAsUser;
           const body = object(op.body, "存储的 HTTP 参数");
           if (op.path === "/tasks") {
             keys(body, ["model", "profile", "prompt", "thinking", "isolation", "title", "cwd"], "存储的创建参数");
@@ -424,7 +426,7 @@ export function createActions(runtime: PluginRuntime, execute: ExecuteOperation)
       if (mode === "replace") return { status: "needsInput", followUpForm: structuredClone(formFor(next, action, target, state, true).form) };
       body = { mode };
     }
-    return { method: "POST", path: `/tasks/${encoded(state.task!.taskId)}/${action}`, body: { ...body, ...conditions(state) }, ...(["recover", "takeover"].includes(action) ? { actAsUser: true } : {}) };
+    return { method: "POST", path: `/tasks/${encoded(state.task!.taskId)}/${action}`, body: { ...body, ...conditions(state) } };
   }
   return {
     list: () => structuredClone(catalog),
@@ -494,9 +496,7 @@ export function createActions(runtime: PluginRuntime, execute: ExecuteOperation)
       if ("status" in prepared) return prepared;
       try {
         const { operation, action, idempotencyKey } = prepared;
-        return outcome(await execute(operation.method, `/v1${operation.path}`, structuredClone(operation.body), {
-          idempotencyKey, origin, ...(operation.actAsUser ? { actAsUser: true } : {}),
-        }), action);
+        return outcome(await execute(operation.method, `/v1${operation.path}`, structuredClone(operation.body), { idempotencyKey, origin }), action);
       } catch {
         return { status: "pending", message: "网络结果未知，请使用同一请求标识查询，避免重复操作" };
       }
