@@ -1,115 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync } from 'node:crypto';
 import { rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { byId, childModel, confirmPresence, createWorld, delay, deviceId, devices, globalAction, loadPane, node, sessionNode, until } from './fixtures/pane-browser/world.mjs';
+import { connectHost } from '../packages/protocol/dist/client.js';
+import { byId, childModel, createWorld, delay, globalAction, loadPane, node, sessionNode, until } from './fixtures/pane-browser/world.mjs';
 
 // pi-pane M3 插件界面与 agora 的浏览器联调。运行方式见 docs/development.md 的“pane 浏览器联调”。
 const pane = await loadPane();
 const treeRow = (page, id) => page.locator(`[data-testid="tree-node"][data-node-id="${id}"]`);
 const skip = pane ? false : '未设置 AGORA_PANE_DIR，跳过 pi-pane 浏览器联调';
 
-/** 新设备：在页面脚本运行前写入设备名称，便于在“待批准设备”表单中区分。 */
-async function namedDevice(w, label) {
-  await w.launch();
-  const context = await w.browser.newContext({ viewport: { width: 1280, height: 800 } });
-  await context.addInitScript(value => localStorage.setItem('pi-pane.deviceLabel', value), label);
-  w.contexts.push(context);
-  const page = pane.web.observePage(await context.newPage());
-  w.track(page);
-  await page.goto(`${w.server.origin}/#code=${w.server.auth.issuePairCode()}`);
-  await byId(page, 'sidebar').waitFor();
-  await byId(page, 'plugin-roots').filter({ hasText: 'pi-agora' }).waitFor();
-  return { context, page, id: await deviceId(page) };
-}
 async function audit(w, target) { return (await w.get(`/v1/audit?target=${encodeURIComponent(target)}&limit=200`)).items; }
-async function deviceState(w, id) { return (await devices(w)).find(d => d.deviceId === id)?.state; }
-
-test('设备配对：首台设备自签，新设备待批准并由首台批准', { timeout: 120_000, skip }, async t => {
-  const w = await createWorld(t, pane); if (!w) return;
-  await w.startDaemon(); await w.startPane();
-  const a = await namedDevice(w, '设备甲');
-  assert.equal((await w.get('/v1/security/state')).everPaired, false);
-  await globalAction(a.page, '配对当前浏览器');
-  // 首台设备没有可批准的设备，只能由自己的密钥签名配对挑战。
-  await confirmPresence(a.page, `配对设备：${a.id}`);
-  await byId(a.page, 'toast').filter({ hasText: '已配对当前浏览器' }).waitFor();
-  assert.equal(await deviceState(w, a.id), 'paired');
-  assert.ok((await audit(w, a.id)).some(row => row.action === 'agora.device.pair' && row.outcome === 'confirmed' && row.device_id === a.id));
-  let state = await w.get('/v1/security/state');
-  assert.equal(state.everPaired, true); assert.equal(state.reTofuArmed, false);
-
-  // 第二台设备：自签只把它登记为待批准，提示不能写成已配对。
-  const b = await namedDevice(w, '设备乙');
-  await globalAction(b.page, '配对当前浏览器');
-  await confirmPresence(b.page, `配对设备：${b.id}`);
-  await byId(b.page, 'toast').filter({ hasText: '请在已配对的设备上批准' }).waitFor();
-  assert.equal(await deviceState(w, b.id), 'pending');
-  // 待批准设备出现在所有浏览器的待处理区；由首台设备签名批准。
-  for (const page of [a.page, b.page]) await byId(page, 'pending-item').filter({ hasText: '待批准设备：设备乙' }).waitFor();
-  await byId(a.page, 'pending-item').filter({ hasText: '待批准设备：设备乙' }).click();
-  await byId(a.page, 'form-dialog').filter({ hasText: '公钥指纹' }).waitFor();
-  await byId(a.page, 'form-submit').click();
-  await confirmPresence(a.page, `批准设备：${b.id}`);
-  await until(async () => await deviceState(w, b.id) === 'paired');
-  for (const page of [a.page, b.page]) await until(async () => await byId(page, 'pending-item').filter({ hasText: '待批准设备' }).count() === 0);
-  assert.ok((await audit(w, b.id)).some(row => row.action === 'agora.device.approve' && row.outcome === 'confirmed' && row.device_id === a.id), '批准由首台设备签名');
-});
-
-test('两台浏览器同时首次配对：只有一台消费 TOFU，另一台进入待批准', { timeout: 120_000, skip }, async t => {
-  const w = await createWorld(t, pane); if (!w) return;
-  await w.startDaemon(); await w.startPane();
-  const c = await namedDevice(w, '设备丙'), d = await namedDevice(w, '设备丁');
-  // 两个确认框都弹出后再同时签名，签名请求并发到达 daemon。
-  await Promise.all([c, d].map(x => globalAction(x.page, '配对当前浏览器')));
-  await Promise.all([c, d].map(x => byId(x.page, 'presence-dialog').waitFor()));
-  // 待批准提示 5 秒后自动消失，签名之前就开始等，记下出现在哪一页，不要求轮询结束后它仍在屏幕上。
-  const toasted = Promise.any([c, d].map(x => byId(x.page, 'toast').filter({ hasText: '请在已配对的设备上批准' }).waitFor({ timeout: 60_000 }).then(() => x)));
-  await Promise.all([c, d].map(x => confirmPresence(x.page)));
-  await until(async () => { const states = [await deviceState(w, c.id), await deviceState(w, d.id)]; return states.every(Boolean) && states; });
-  const states = [await deviceState(w, c.id), await deviceState(w, d.id)].sort();
-  assert.deepEqual(states, ['paired', 'pending'], '只有一台浏览器直接配对');
-  const loser = await deviceState(w, c.id) === 'pending' ? c : d;
-  assert.equal(await toasted, loser, '待批准提示出现在进入待批准的浏览器');
-  await byId(c.page, 'pending-item').filter({ hasText: `待批准设备：${loser === c ? '设备丙' : '设备丁'}` }).waitFor();
-});
-
-test('离线重置后的单次 TOFU：下一台设备直接配对并消费 reTofuArmed，之后的设备需要批准', { timeout: 180_000, skip }, async t => {
-  const w = await createWorld(t, pane, { allowedErrors: [/status of 50[23]/] }); if (!w) return;
-  await w.startDaemon(); await w.startPane();
-  const a = await namedDevice(w, '设备甲');
-  await globalAction(a.page, '配对当前浏览器'); await confirmPresence(a.page);
-  await until(async () => await deviceState(w, a.id) === 'paired');
-  await w.restartDaemon(async () => assert.deepEqual(await w.offline(['pair-reset']), { reset: true, reTofuArmed: true }));
-  let state = await w.get('/v1/security/state');
-  assert.deepEqual(state.devices, []); assert.equal(state.reTofuArmed, true); assert.equal(state.everPaired, true);
-  // 插件重连后显示设备重置横幅，“配对当前浏览器”重新可用。
-  await byId(a.page, 'banner-title').filter({ hasText: '设备记录已被重置或修改' }).waitFor({ timeout: 40_000 });
-  const e = await namedDevice(w, '设备戊');
-  await globalAction(e.page, '配对当前浏览器');
-  await confirmPresence(e.page, `配对设备：${e.id}`);
-  await byId(e.page, 'toast').filter({ hasText: '已配对当前浏览器' }).waitFor();
-  assert.equal(await deviceState(w, e.id), 'paired');
-  state = await w.get('/v1/security/state');
-  assert.equal(state.reTofuArmed, false, '离线重置后的配对消费 reTofuArmed');
-  const f = await namedDevice(w, '设备己');
-  await globalAction(f.page, '配对当前浏览器');
-  await confirmPresence(f.page, `配对设备：${f.id}`);
-  await byId(f.page, 'toast').filter({ hasText: '请在已配对的设备上批准' }).waitFor();
-  assert.equal(await deviceState(w, f.id), 'pending');
-  // 被重置的旧设备同样只能等待批准。
-  await globalAction(a.page, '配对当前浏览器'); await confirmPresence(a.page);
-  await until(async () => await deviceState(w, a.id) === 'pending');
-  const resets = (await audit(w, 'devices')).filter(row => row.action === 'agora.device.reset');
-  assert.equal(resets.length, 1); assert.equal(resets[0].via, 'offline');
-});
-
-async function pair(w, x) {
-  await globalAction(x.page, '配对当前浏览器'); await confirmPresence(x.page);
-  await until(async () => await deviceState(w, x.id) === 'paired');
-}
+/** 同一提问被另一个标签页先处理时的提示：宿主拦下重复提交或插件得到 alreadyHandled。 */
+const HANDLED_ELSEWHERE = /已在别处处理|已在其他标签页处理/;
 let spawnKey = 0;
 /** 以 host:pane 身份经 HTTP 创建用户任务（与插件“创建任务”动作同一端点），返回任务摘要。 */
 async function spawnTask(w, title, prompt = title) {
@@ -121,9 +24,6 @@ async function spawnTask(w, title, prompt = title) {
 const ask = (id, question, options) => ({ segments: [{ type: 'toolCall', name: 'agora_request',
   arguments: { action: 'ask', waitSeconds: 240, questions: [{ id, question, options: options.map(label => ({ label })), allowCustom: false }] } }] });
 async function openRequests(w) { return (await w.get('/v1/requests?state=open')).items.filter(item => item.targetId === 'user'); }
-async function confirmationsFor(w, target) {
-  return (await w.get('/v1/confirmations?limit=200')).items.filter(item => item.target === target);
-}
 
 /** 打开待处理区中的提问表单并选择一个选项。 */
 async function fillQuestion(page, title, option) {
@@ -133,117 +33,102 @@ async function fillQuestion(page, title, option) {
 }
 
 test('两个标签页同时提交子代理转给用户的同一提问：只有一个生效，另一个显示已在别处处理', { timeout: 150_000, skip }, async t => {
-  const w = await createWorld(t, pane, { childScript: { turns: [ask('plan', '选择方案甲还是乙？', ['甲', '乙'])], fallback: { segments: [{ type: 'text', text: '收到答复，继续执行' }] } } }); if (!w) return;
+  const w = await createWorld(t, pane, { allowedErrors: [/status of 409/],
+    childScript: { turns: [ask('plan', '选择方案甲还是乙？', ['甲', '乙'])], fallback: { segments: [{ type: 'text', text: '收到答复，继续执行' }] } } }); if (!w) return;
   await w.startDaemon(); await w.startPane();
-  const a = await namedDevice(w, '设备甲');
-  await pair(w, a);
+  const a = await w.device();
+  await byId(a.page, 'plugin-roots').filter({ hasText: 'pi-agora' }).waitFor();
   const task = await spawnTask(w, '需要用户决定的任务');
   const [request] = await until(async () => { const items = await openRequests(w); return items.length === 1 && items; }, 30_000);
   assert.equal(request.taskId, task.taskId);
   const other = await w.tab(a.context);
   const title = '提问：选择方案甲还是乙？';
   for (const page of [a.page, other]) await fillQuestion(page, title, '乙');
-  // 同时提交同一 revision：宿主只让一个提交进入插件，另一个立即得到“已在别处处理”。
+  // 同时提交同一 revision：只有一个提交生效，另一个得到“已在别处处理”。
   await Promise.all([a.page, other].map(page => byId(page, 'form-submit').click()));
-  const winner = await until(async () => (await byId(a.page, 'presence-dialog').count()) ? a.page : (await byId(other, 'presence-dialog').count()) ? other : null);
-  const loser = winner === a.page ? other : a.page;
-  await byId(loser, 'toast').filter({ hasText: '已在别处处理' }).waitFor();
-  await confirmPresence(winner, `agora.request.answer：${request.id}`);
+  const loser = await until(async () => {
+    for (const page of [a.page, other]) if (await byId(page, 'toast').filter({ hasText: HANDLED_ELSEWHERE }).count()) return page;
+    return null;
+  });
+  const winner = loser === a.page ? other : a.page;
+  await byId(winner, 'form-dialog').waitFor({ state: 'detached' });
   await until(async () => (await w.get(`/v1/requests/${request.id}`)).state === 'answered', 20_000);
   const answered = await w.get(`/v1/requests/${request.id}`);
   assert.deepEqual(answered.answers, [{ id: 'plan', selected: ['乙'] }]);
-  const signed = await confirmationsFor(w, request.id);
-  assert.deepEqual(signed.map(item => item.state), ['confirmed'], 'daemon 只收到并执行一次答复');
-  assert.equal((await audit(w, request.id)).filter(row => row.action === 'agora.request.answer' && row.outcome === 'confirmed').length, 1);
-  for (const page of [a.page, other]) await until(async () => await byId(page, 'pending-item').filter({ hasText: title }).count() === 0);
+  assert.equal(answered.answeredBy, 'user');
+  assert.deepEqual(answered.answeredVia, { requestedBy: 'host:pane' });
+  const applied = (await audit(w, request.id)).filter(row => row.action === 'agora.request.answer' && row.outcome === 'applied');
+  assert.equal(applied.length, 1, 'daemon 只执行一次答复');
+  assert.equal(applied[0].requested_by, 'host:pane');
+  for (const page of [a.page, other]) {
+    await until(async () => await byId(page, 'pending-item').filter({ hasText: title }).count() === 0);
+    assert.equal(await byId(page, 'presence-dialog').count(), 0, '提交过程中没有任何确认框');
+  }
   // 子代理的提问工具取得答复后继续执行到完成。
   await until(async () => (await w.get(`/v1/tasks/${task.taskId}`)).status === 'completed', 30_000);
 });
 
-test('在场确认被拒绝、超时、没有可接收确认的设备：daemon 均不当作授权', { timeout: 240_000, skip }, async t => {
-  const w = await createWorld(t, pane, { childScript: { turns: [ask('q1', '超时的提问？', ['是', '否']), ask('q2', '拒绝的提问？', ['是', '否']), ask('q3', '断开设备的提问？', ['是', '否'])],
-    fallback: { segments: [{ type: 'text', text: '收到答复' }] } } }); if (!w) return;
+test('转给用户的提问出现在待处理区，用户在浏览器里提交后直接生效，没有确认框', { timeout: 150_000, skip }, async t => {
+  const w = await createWorld(t, pane, { childScript: { turns: [ask('go', '是否继续部署？', ['继续', '暂停'])], fallback: { segments: [{ type: 'text', text: '收到答复，继续部署' }] } } }); if (!w) return;
   await w.startDaemon(); await w.startPane();
-  const a = await namedDevice(w, '设备甲');
-  await pair(w, a);
-  const requests = [];
-  for (const [index, name] of ['超时', '拒绝', '断开设备'].entries()) {
-    const task = await spawnTask(w, `${name}任务`);
-    const items = await until(async () => { const value = await openRequests(w); return value.length === index + 1 && value; }, 30_000);
-    requests.push({ ...items.find(item => item.taskId === task.taskId), task });
-  }
-  const [timedOut, rejected, absent] = requests;
-  const tabs = [a.page, await w.tab(a.context), await w.tab(a.context)];
+  const { page } = await w.device();
+  await byId(page, 'plugin-roots').filter({ hasText: 'pi-agora' }).waitFor();
+  const task = await spawnTask(w, '部署任务');
+  const [request] = await until(async () => { const items = await openRequests(w); return items.length === 1 && items; }, 30_000);
+  assert.equal(request.taskId, task.taskId);
+  const title = '提问：是否继续部署？';
   // 提问表单关联发起任务的会话节点：待处理条目显示任务标题，树节点显示待处理标记。
-  await byId(tabs[0], 'pending-item').filter({ hasText: '提问：超时的提问？' }).filter({ hasText: '超时任务' }).waitFor();
-  await treeRow(tabs[0], sessionNode(timedOut.task.agoraSessionId)).locator('[data-testid="node-pending"]').waitFor();
+  await byId(page, 'pending-item').filter({ hasText: title }).filter({ hasText: '部署任务' }).waitFor();
+  await treeRow(page, sessionNode(task.agoraSessionId)).locator('[data-testid="node-pending"]').waitFor();
+  await fillQuestion(page, title, '继续');
+  await byId(page, 'form-submit').click();
+  await byId(page, 'form-dialog').waitFor({ state: 'detached' });
+  assert.equal(await byId(page, 'presence-dialog').count(), 0, '提交后没有确认框');
+  const answered = await until(async () => { const value = await w.get(`/v1/requests/${request.id}`); return value.state === 'answered' && value; }, 20_000);
+  assert.deepEqual(answered.answers, [{ id: 'go', selected: ['继续'] }]);
+  assert.equal(answered.answeredBy, 'user');
+  assert.equal(answered.answeredVia.requestedBy, 'host:pane');
+  const rows = (await audit(w, request.id)).filter(row => row.action === 'agora.request.answer');
+  assert.deepEqual(rows.map(row => [row.outcome, row.requested_by]), [['applied', 'host:pane']]);
+  await until(async () => await byId(page, 'pending-item').filter({ hasText: title }).count() === 0);
+  await treeRow(page, sessionNode(task.agoraSessionId)).locator('[data-testid="node-pending"]').waitFor({ state: 'detached' });
+  // 子代理收到答复后继续执行到完成。
+  await until(async () => (await w.get(`/v1/tasks/${task.taskId}`)).status === 'completed', 30_000);
+});
 
-  // 超时：确认框留在第一个标签页，直到宿主按插件给出的 120 秒期限结束确认。
-  await fillQuestion(tabs[0], '提问：超时的提问？', '是');
-  await byId(tabs[0], 'form-submit').click();
-  await byId(tabs[0], 'presence-dialog').filter({ hasText: 'agora.request.answer' }).waitFor();
-  const timeoutStarted = Date.now();
-
-  // 拒绝：插件取消待确认，表单保留并显示失败。
-  await fillQuestion(tabs[1], '提问：拒绝的提问？', '否');
-  await byId(tabs[1], 'form-submit').click();
-  await byId(tabs[1], 'presence-dialog').filter({ hasText: 'agora.request.answer' }).waitFor();
-  await byId(tabs[1], 'presence-reject').click();
-  await byId(tabs[1], 'form-error').filter({ hasText: '用户已拒绝此次操作' }).waitFor();
-  await byId(tabs[1], 'form-later').click();
-  await until(async () => (await confirmationsFor(w, rejected.id)).map(item => item.state).join() === 'cancelled');
-
-  // 没有设备：确认只发给发起的标签页，关闭它后宿主以 noDevice 结束确认。
-  await fillQuestion(tabs[2], '提问：断开设备的提问？', '是');
-  await byId(tabs[2], 'form-submit').click();
-  await byId(tabs[2], 'presence-dialog').filter({ hasText: 'agora.request.answer' }).waitFor();
-  await tabs[2].close();
-  const closedAt = Date.now();
-  assert.equal(await byId(tabs[1], 'presence-dialog').count(), 0, '其他标签页没有收到这次确认');
-  // 待确认一经创建就以持久表单列在待处理区，与确认是否结束无关，所以表单出现不能区分 noDevice 和超时。
-  // 插件按 confirmationId 复用进行中的 confirm：宿主以 noDevice 结束后再提交这条待确认会发起新的确认，
-  // 超时那条在 120 秒期满前再提交则复用仍在第一个标签页等待的确认，不弹新的确认框。
-  const [absentConfirmation] = await until(async () => { const value = await confirmationsFor(w, absent.id); return value.length === 1 && value; });
-  const [timedOutConfirmation] = await until(async () => { const value = await confirmationsFor(w, timedOut.id); return value.length === 1 && value; });
-  const formItem = (page, id) => page.locator(`[data-testid="pending-item"][data-form-id="${id}"]`);
-  const absentForm = `agora:confirmation:${absentConfirmation.confirmationId}`, timedOutForm = `agora:confirmation:${timedOutConfirmation.confirmationId}`;
-  for (const id of [absentForm, timedOutForm]) await formItem(tabs[1], id).waitFor();
-  const probe = await w.tab(a.context);
-  await formItem(probe, absentForm).click();
-  await byId(probe, 'form-dialog').waitFor();
-  await byId(probe, 'form-submit').click();
-  await byId(probe, 'presence-dialog').filter({ hasText: 'agora.request.answer' }).waitFor({ timeout: 15_000 });
-  assert.ok(Date.now() - closedAt < 15_000, '关闭标签页后宿主远早于 120 秒期限以 noDevice 结束了确认');
-  // 关闭这个标签页同样以 noDevice 结束，待确认仍留给 daemon 裁定。
-  await probe.close();
-  // 对照：超时那条的确认仍在进行，提交它的待确认只得到处理中，任何其他标签页都不弹新的确认框。
-  await formItem(tabs[1], timedOutForm).click();
-  await byId(tabs[1], 'form-dialog').waitFor();
-  await byId(tabs[1], 'form-submit').click();
-  // 插件等待约 8 秒后返回 pending，宿主关闭弹窗并在待处理条目上显示处理中。
-  await formItem(tabs[1], timedOutForm).filter({ hasText: '操作等待确认或仍在处理' }).waitFor({ timeout: 20_000 });
-  await byId(tabs[1], 'form-dialog').waitFor({ state: 'detached' });
-  assert.equal(await byId(tabs[1], 'presence-dialog').count(), 0, '超时那条复用进行中的确认');
-  assert.equal(await byId(tabs[0], 'presence-dialog').count(), 1, '超时那条的确认框仍未结束');
-
-  const beforeDeadline = 115_000 - (Date.now() - timeoutStarted);
-  if (beforeDeadline > 0) await delay(beforeDeadline);
-  assert.equal(await byId(tabs[0], 'presence-dialog').count(), 1, '确认框在 120 秒期限前仍然保留');
-  const remaining = 125_000 - (Date.now() - timeoutStarted);
-  if (remaining > 0) await delay(remaining);
-  await byId(tabs[0], 'presence-dialog').waitFor({ state: 'detached', timeout: 15_000 });
-  for (const request of requests) {
-    const value = await w.get(`/v1/requests/${request.id}`);
-    assert.equal(value.state, 'open', `${request.id} 没有被答复`);
-    assert.notEqual((await w.get(`/v1/tasks/${request.task.taskId}`)).status, 'completed');
-    assert.equal((await audit(w, request.id)).filter(row => row.outcome === 'confirmed').length, 0, '审计中没有任何经确认执行的答复');
-  }
-  assert.deepEqual((await confirmationsFor(w, timedOut.id)).map(item => item.state), ['pending'], '超时不取消也不授权');
-  assert.deepEqual((await confirmationsFor(w, absent.id)).map(item => item.state), ['pending'], '没有设备不取消也不授权');
-  assert.deepEqual((await confirmationsFor(w, rejected.id)).map(item => item.state), ['cancelled']);
-  // 三个提问的表单都保留；超时和没有设备的两条待确认也在待处理区。
-  for (const title of ['提问：超时的提问？', '提问：拒绝的提问？', '提问：断开设备的提问？']) await byId(tabs[0], 'pending-item').filter({ hasText: title }).waitFor();
-  await until(async () => await byId(tabs[0], 'pending-item').filter({ hasText: '待确认：agora.request.answer' }).count() === 2);
+test('超过单树封顶的增额由 agora CLI 直接生效，浏览器待处理区不出现任何表单', { timeout: 150_000, skip }, async t => {
+  const w = await createWorld(t, pane, { childScript: { fallback: { segments: [{ type: 'text', text: '长时间运行' }, { type: 'hang' }] } } }); if (!w) return;
+  await w.startDaemon(); await w.startPane();
+  const { page } = await w.device();
+  await byId(page, 'plugin-roots').filter({ hasText: 'pi-agora' }).waitFor();
+  // 把默认预算调小，单树封顶随之变为 1,000 × 2 = 2,000。
+  const lowered = await w.api.request('POST', '/v1/settings/taskLimitDefaults', { value: { maxTokens: 1_000 } });
+  assert.equal(lowered.status, 200, JSON.stringify(lowered.body));
+  const { agentLimitCap, taskLimitDefaults } = await w.get('/v1/settings');
+  const cap = taskLimitDefaults.maxTokens * agentLimitCap.perTaskFactor;
+  assert.equal(cap, 2_000);
+  const task = await spawnTask(w, '召集人为用户的任务');
+  await until(async () => (await w.get(`/v1/tasks/${task.taskId}`)).status === 'running', 30_000);
+  assert.equal(w.daemon.store.task(task.taskId).convener_id, 'user');
+  assert.equal(w.daemon.store.task(task.taskId).max_tokens, 1_000);
+  // pane 界面没有增额入口，增额由 CLI 发起。
+  assert.equal(w.server.plugins.runtime.get('agora').actions.list().some(action => /limits/.test(action.id)), false);
+  const cli = await connectHost({ home: w.home, as: 'host:cli', autoStart: false });
+  t.after(() => cli.close());
+  const response = await fetch(`${w.daemon.url}/v1/tasks/${task.taskId}/limits`, { method: 'POST',
+    headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${cli.token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ maxTokens: 5_000 }), signal: AbortSignal.timeout(10_000) });
+  assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
+  assert.ok(5_000 > cap, '增额超过单树封顶');
+  assert.equal(w.daemon.store.task(task.taskId).max_tokens, 5_000, '任务预算已更新');
+  assert.deepEqual(w.daemon.store.all("SELECT tokens,granted_as FROM budget_grants WHERE resource_id=? ORDER BY created_at", task.taskId).map(row => ({ ...row })).at(-1),
+    { tokens: 4_000, granted_as: 'user' }, '按用户授予记账');
+  const rows = (await audit(w, task.taskId)).filter(row => row.action === 'agora.task.limits');
+  assert.deepEqual(rows.map(row => [row.outcome, row.requested_by]), [['applied', 'host:cli']]);
+  // 浏览器待处理区始终没有表单：等插件处理完这次变更后再检查。
+  await delay(2_000);
+  assert.equal(await byId(page, 'pending-item').count(), 0, '待处理区没有任何表单');
+  assert.equal(await byId(page, 'presence-dialog').count(), 0);
 });
 
 /** 经“＋”菜单的“创建任务”表单创建用户任务；插件返回 openNodeId 后界面打开该任务会话。 */
@@ -299,7 +184,7 @@ test('子会话流式输出时浏览器断网再恢复：只显示一份与 daem
   assert.deepEqual(shown.map(text => text.trim()), assistantTexts(final.entries), '界面与 daemon 记录逐字一致，不重不漏');
 });
 
-const BANNERS = { protection: '用户确认已关闭，无法区分你和 Agent 的操作', devices: '设备记录已被重置或修改', budget: '安全状态需要核实' };
+const BUDGET_BANNER = '预算配置已在磁盘上放宽';
 const bannerOf = (page, title) => byId(page, 'global-banner').filter({ hasText: title });
 async function bannerTitles(page) { return (await byId(page, 'banner-title').allTextContents()).sort(); }
 async function expectBanners(pages, titles, unavailable = false) {
@@ -318,118 +203,86 @@ async function expand(page, title) {
   if (!await banner.locator('.g-banner-body').count()) await banner.locator('.g-banner-line').click();
   return banner;
 }
-/** pi-pane 重启后浏览器凭证失效，用新的配对码重新登录（设备密钥在同一源下保留）。 */
-async function relogin(w, pages) {
+/** pi-pane 重启后重新载入页面。 */
+async function reload(pages) {
   for (const page of pages) {
-    await page.goto(`${w.server.origin}/#code=${w.server.auth.issuePairCode()}`);
     await page.reload();
     await byId(page, 'sidebar').waitFor();
   }
 }
 const agoraOffline = w => until(() => { try { return w.server.plugins.runtime.get('agora').actions.list().length === 0; } catch { return false; } }, 40_000);
 const agoraOnline = w => until(() => { try { return w.server.plugins.runtime.get('agora').actions.list().length > 0; } catch { return false; } }, 40_000);
+const budgetConfig = (w, maxTokens) => writeFile(path.join(w.home, 'config.json'), JSON.stringify({ taskLimitDefaults: { maxTokens } }));
 
-test('三类安全横幅：所有标签页可见、不能关闭，跨 pi-pane 重启、daemon 重启、插件停用和加载失败保留；按规则消失，旧 revision 的知悉被拒', { timeout: 300_000, skip }, async t => {
-  // pi-pane 停止期间页面的请求连接被拒，重启后旧凭证的请求返回 401，页面随后重新配对。
-  const w = await createWorld(t, pane, { allowedErrors: [/status of 50[234]/, /status of 409/, /status of 401/, /net::ERR_CONNECTION_REFUSED/] }); if (!w) return;
+test('预算配置警告横幅：所有标签页可见、不能关闭，跨 pi-pane 重启、daemon 重启、插件停用和加载失败保留；知悉后消失，旧 revision 的知悉被拒', { timeout: 300_000, skip }, async t => {
+  // pi-pane 停止期间页面的请求连接被拒；旧 revision 的知悉返回 409。
+  const w = await createWorld(t, pane, { allowedErrors: [/status of 50[234]/, /status of 409/, /net::ERR_CONNECTION_REFUSED/] }); if (!w) return;
   await w.startDaemon(); await w.startPane();
-  const a = await namedDevice(w, '设备甲');
-  await pair(w, a);
-  const tabs = [a.page, await w.tab(a.context)];
-  // 离线重置设备、离线关闭保护、启动配置放宽预算后启动 daemon。
-  await w.restartDaemon(async () => {
-    await w.offline(['pair-reset']);
-    await w.offline(['set', 'userConfirmation', 'off']);
-    await writeFile(path.join(w.home, 'config.json'), JSON.stringify({ taskLimitDefaults: { maxTokens: 60_000_000 } }));
-  });
-  const all = Object.values(BANNERS);
-  await expectBanners(tabs, all);
+  const { page, context } = await w.device();
+  await byId(page, 'plugin-roots').filter({ hasText: 'pi-agora' }).waitFor();
+  const tabs = [page, await w.tab(context)];
+  // 停止 daemon，在 config.json 中放宽预算后启动。
+  await w.restartDaemon(() => budgetConfig(w, 60_000_000));
+  await expectBanners(tabs, [BUDGET_BANNER]);
   const alerts = await w.get('/v1/security/alerts');
-  assert.deepEqual(alerts.items.map(item => item.kind).sort(), ['budget-config-changed', 'devices-reset', 'protection-off']);
+  assert.deepEqual(alerts.items.map(item => item.kind), ['budget-config-changed']);
+  const first = alerts.items[0];
   const recorded = (await w.get('/v1/audit?limit=200')).items.filter(row => row.action === 'security.state_alert' && row.outcome === 'alert');
-  for (const kind of ['budget-config-changed', 'devices-reset', 'protection-off']) assert.ok(recorded.some(row => JSON.parse(row.details).kind === kind), `审计记录 ${kind}`);
-  // 只有设备与预算横幅提供“我已知悉”。
-  assert.equal(await (await expand(tabs[0], BANNERS.protection)).locator('[data-testid="banner-action"]').count(), 0);
-  assert.deepEqual(await (await expand(tabs[0], BANNERS.devices)).locator('[data-testid="banner-action"]').allTextContents(), ['我已知悉']);
-  for (const title of all) await bannerOf(tabs[0], title).locator('.g-banner-line').click();
+  assert.ok(recorded.some(row => JSON.parse(row.details).kind === 'budget-config-changed'), '审计记录预算警告');
+  assert.deepEqual(await (await expand(tabs[0], BUDGET_BANNER)).locator('[data-testid="banner-action"]').allTextContents(), ['我已知悉']);
+  await bannerOf(tabs[0], BUDGET_BANNER).locator('.g-banner-line').click();
 
   // daemon 停止期间重启 pi-pane：横幅来自 pi-pane 的持久记录，插件无法从 daemon 重新读取。
   await w.stopDaemon(); await agoraOffline(w);
   await w.stopPane(); await w.startPane();
-  await relogin(w, tabs);
+  await reload(tabs);
   await agoraOffline(w);
-  await expectBanners(tabs, all);
+  await expectBanners(tabs, [BUDGET_BANNER]);
   await w.startDaemon(); await agoraOnline(w);
-  await expectBanners(tabs, all);
+  await expectBanners(tabs, [BUDGET_BANNER]);
 
   // 插件停用：横幅保留并标明来源插件不可用，动作不可用。
   await w.server.plugins.runtime.stop('agora');
-  await expectBanners(tabs, all, true);
-  assert.equal(await (await expand(tabs[0], BANNERS.devices)).locator('[data-testid="banner-action"]').isDisabled(), true);
-  await bannerOf(tabs[0], BANNERS.devices).locator('.g-banner-line').click();
+  await expectBanners(tabs, [BUDGET_BANNER], true);
+  assert.equal(await (await expand(tabs[0], BUDGET_BANNER)).locator('[data-testid="banner-action"]').isDisabled(), true);
+  await bannerOf(tabs[0], BUDGET_BANNER).locator('.g-banner-line').click();
   // 插件加载失败：插件数据目录中的幂等记录损坏时启用失败，横幅同样保留并标明不可用。
   const identities = path.join(w.f.root, 'pane', 'plugins', 'agora', 'operation-identities.json');
   await w.stopPane();
   await writeFile(identities, '{');
   await w.startPane();
   assert.equal(w.plugin().state, 'failed');
-  await relogin(w, tabs);
-  await expectBanners(tabs, all, true);
+  await reload(tabs);
+  await expectBanners(tabs, [BUDGET_BANNER], true);
   await rm(identities);
   await w.stopPane(); await w.startPane();
-  await relogin(w, tabs);
+  await reload(tabs);
   assert.equal(w.plugin().state, 'active');
-  await expectBanners(tabs, all);
+  await expectBanners(tabs, [BUDGET_BANNER]);
 
-  // 设备横幅：离线重置后重新配对（消费 reTofuArmed），再签名确认知悉。
-  await pair(w, a);
-  const devicesAlert = () => w.get('/v1/security/alerts').then(value => value.items.find(item => item.kind === 'devices-reset'));
-  const first = await devicesAlert();
-  let banner = await expand(tabs[0], BANNERS.devices);
-  await banner.locator('.g-banner-body').filter({ hasText: `警告版本：${first.revision}` }).waitFor();
-  await banner.locator('[data-testid="banner-action"]').click();
-  await byId(tabs[0], 'form-dialog').filter({ hasText: `警告版本：${first.revision}` }).waitFor();
-  await byId(tabs[0], 'form-submit').click();
-  await byId(tabs[0], 'presence-dialog').filter({ hasText: `revision ${first.revision}` }).waitFor();
-  // 确认框打开期间设备记录被绕过 agora 修改：签名时 daemon 检测到变化并提升 revision，旧知悉被拒。
-  const db = new DatabaseSync(path.join(w.home, 'agora.db'));
-  try {
-    const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
-    const spki = publicKey.export({ type: 'spki', format: 'der' });
-    db.prepare("INSERT INTO devices(id,public_key,label,state,created_at) VALUES(?,?,?,?,?)")
-      .run(createHash('sha256').update(spki).digest('base64url'), spki.toString('base64url'), '手工插入', 'pending', new Date().toISOString());
-  } finally { db.close(); }
-  await byId(tabs[0], 'presence-confirm').click();
-  await byId(tabs[0], 'toast').filter({ hasText: '警告已变化' }).waitFor();
-  const second = await until(async () => { const value = await devicesAlert(); return value?.revision > first.revision && value; });
+  // 再次在磁盘上放宽预算：警告 revision 提升，按旧 revision 的知悉被拒，横幅保留并显示新版本。
+  await w.restartDaemon(() => budgetConfig(w, 70_000_000)); await agoraOnline(w);
+  const second = await until(async () => { const value = (await w.get('/v1/security/alerts')).items.find(item => item.kind === 'budget-config-changed'); return value?.revision > first.revision && value; });
   assert.equal(second.alertId, first.alertId);
-  // 签名有效、执行时 revision 已变：旧知悉的待确认结束为 failed，审计记下冲突，不留下无法完成的待确认。
-  assert.ok((await audit(w, first.alertId)).some(row => row.action === 'agora.security.acknowledge' && row.outcome === 'failed' && row.reason === 'conflict'), '旧 revision 的知悉执行失败并写审计');
-  assert.deepEqual((await confirmationsFor(w, first.alertId)).filter(item => item.state === 'pending'), [], '旧知悉的待确认不再待处理');
-  for (const page of tabs) {
-    banner = await expand(page, BANNERS.devices);
-    await banner.locator('.g-banner-body').filter({ hasText: `警告版本：${second.revision}` }).waitFor();
-  }
-  await expectBanners(tabs, all);
-  // 按新内容重新确认知悉后，设备横幅在所有标签页消失。
-  await (await expand(tabs[1], BANNERS.devices)).locator('[data-testid="banner-action"]').click();
+  const stale = await w.api.request('POST', `/v1/security/alerts/${first.alertId}/acknowledge`, { revision: first.revision }, { idempotencyKey: 'stale-ack' });
+  assert.equal(stale.status, 409, JSON.stringify(stale.body));
+  assert.equal(stale.body.error.code, 'conflict');
+  assert.ok((await audit(w, first.alertId)).some(row => row.action === 'agora.security.acknowledge' && row.outcome === 'rejected' && row.reason === 'conflict'), '旧 revision 的知悉被拒并写审计');
+  for (const tab of tabs) await (await expand(tab, BUDGET_BANNER)).locator('.g-banner-body').filter({ hasText: `警告版本：${second.revision}` }).waitFor();
+  await expectBanners(tabs, [BUDGET_BANNER]);
+
+  // 在浏览器里点“我已知悉”直接确认，没有确认框；横幅在所有标签页消失。
+  await (await expand(tabs[1], BUDGET_BANNER)).locator('[data-testid="banner-action"]').click();
   await byId(tabs[1], 'form-dialog').filter({ hasText: `警告版本：${second.revision}` }).waitFor();
   await byId(tabs[1], 'form-submit').click();
-  await confirmPresence(tabs[1], `revision ${second.revision}`);
-  await expectBanners(tabs, [BANNERS.protection, BANNERS.budget]);
-  assert.ok((await audit(w, first.alertId)).some(row => row.action === 'agora.security.acknowledge' && row.outcome === 'confirmed' && row.device_id === a.id));
-
-  // 预算横幅同样签名知悉后消失。
-  await (await expand(tabs[0], BANNERS.budget)).locator('[data-testid="banner-action"]').click();
-  await byId(tabs[0], 'form-dialog').filter({ hasText: 'budget-config-changed' }).waitFor();
-  await byId(tabs[0], 'form-submit').click();
-  await confirmPresence(tabs[0]);
-  await expectBanners(tabs, [BANNERS.protection]);
-  // 保护横幅不能确认知悉，跨 daemon 重启仍在，只在重新开启保护后消失。
+  await byId(tabs[1], 'form-dialog').waitFor({ state: 'detached' });
+  assert.equal(await byId(tabs[1], 'presence-dialog').count(), 0, '确认知悉没有确认框');
+  await expectBanners(tabs, []);
+  const applied = (await audit(w, first.alertId)).filter(row => row.action === 'agora.security.acknowledge' && row.outcome === 'applied');
+  assert.deepEqual(applied.map(row => row.requested_by), ['host:pane']);
+  // 配置没有再变化时，daemon 重启不会让横幅重新出现。
   await w.restartDaemon(); await agoraOnline(w);
-  await expectBanners(tabs, [BANNERS.protection]);
-  const enabled = await w.api.request('POST', '/v1/settings/userConfirmation', { value: 'device' });
-  assert.equal(enabled.status, 200, JSON.stringify(enabled.body));
+  await delay(2_000);
   await expectBanners(tabs, []);
 });
 
@@ -502,9 +355,6 @@ test('主会话派出的子任务：树、工具卡片链接、通知卡片、�
     childScript: { turns: [say('快速完成'), { segments: [{ type: 'text', text: '长时间处理中' }, { type: 'hang' }] }], fallback: say('返工完成') } }); if (!w) return;
   await w.startDaemon(); await w.startPane();
   const { page } = await w.device();
-  const self = await deviceId(page);
-  await globalAction(page, '配对当前浏览器'); await confirmPresence(page);
-  await until(async () => await deviceState(w, self) === 'paired');
   await byId(page, 'plugin-roots').filter({ hasText: 'pi-agora' }).waitFor();
 
   // 主会话经 agora_task 派出子任务，完成通知以 agora:notice 卡片注入主会话。
@@ -557,20 +407,20 @@ test('主会话派出的子任务：树、工具卡片链接、通知卡片、�
   assert.match(menu, /接管任务/); assert.doesNotMatch(menu, /停止任务/);
   await page.keyboard.press('Escape'); await page.mouse.click(900, 400);
 
-  // 接管：确认、表单、设备签名；已打开的会话随后开放输入框和返工动作，停止入口仍只有一个。
+  // 接管：确认框和表单提交后直接生效；已打开的会话随后开放输入框和返工动作，停止入口仍只有一个。
   await byId(page, 'node-head-action').filter({ hasText: '接管任务' }).click();
   // 动作的 confirm 由 pi-pane 的应用内确认框承载。
   await byId(page, 'choice-dialog').filter({ hasText: '确定接管此任务' }).locator('[data-choice="ok"]').click();
   await byId(page, 'form-dialog').filter({ hasText: '原 Agent 将不能再管理' }).waitFor();
   await byId(page, 'form-submit').click();
-  await confirmPresence(page);
   await byId(page, 'plugin-readonly').waitFor({ state: 'detached' });
+  assert.equal(await byId(page, 'presence-dialog').count(), 0, '接管没有在场确认框');
   await byId(page, 'plugin-composer').filter({ hasText: '作为“发送返工指令”提交给 pi-agora' }).waitFor();
   assert.equal(await byId(page, 'plugin-stop').count(), 1);
   assert.deepEqual((await byId(page, 'node-head-action').allTextContents()).sort(), ['发送返工指令']);
   const taken = await w.get(`/v1/sessions/${long.agoraSessionId}`);
   assert.equal(taken.parent.kind, 'user');
-  assert.ok((await audit(w, long.taskId)).some(row => row.action === 'agora.task.takeover' && row.outcome === 'confirmed' && row.device_id === self));
+  assert.ok((await audit(w, long.taskId)).some(row => row.action === 'agora.task.takeover' && row.outcome === 'applied' && row.requested_by === 'host:pane'));
 
   // 返工动作表单：运行中提交的返工排队；停止清空队列，被清出的返工原文交还浏览器。
   await byId(page, 'node-head-action').filter({ hasText: '发送返工指令' }).click();

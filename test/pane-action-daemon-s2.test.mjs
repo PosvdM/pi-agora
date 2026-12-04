@@ -10,10 +10,9 @@ import { connectDaemonApi } from "../packages/pane-plugin/dist/transport.js";
 
 function host(dataDir) {
   const banners = new Map();
-  return { paneProtocol: 1, dataDir, log: { info() {}, warn() {}, error() {} }, notify() {}, panelChanged() {}, formAdded() {}, formRemoved() {},
+  return { paneProtocol: 2, dataDir, log: { info() {}, warn() {}, error() {} }, notify() {}, panelChanged() {}, formAdded() {}, formRemoved() {},
     setBanner: value => banners.set(value.id, value), clearBanner: id => banners.delete(id), listBanners: () => [...banners.values()],
-    mainSessions: { list: () => [], get: () => undefined, onChange: () => () => {}, hold: () => () => {} },
-    userPresence: { devices: () => [], onDevicesChange: () => () => {}, async confirm() { throw Object.assign(new Error("没有设备"), { code: "noDevice" }); } } };
+    mainSessions: { list: () => [], get: () => undefined, onChange: () => () => {}, hold: () => () => {} } };
 }
 
 test("插件任务动作使用真实 daemon API 路径，创建与重复查询只执行一次", { timeout: 20_000 }, async () => {

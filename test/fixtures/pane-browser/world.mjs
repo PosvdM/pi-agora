@@ -6,7 +6,7 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { startDaemon, RpcSubprocessDriver, offline } from '../../../packages/daemon/dist/index.js';
+import { startDaemon, RpcSubprocessDriver } from '../../../packages/daemon/dist/index.js';
 import { connectDaemonApi } from '../../../packages/pane-plugin/dist/transport.js';
 import { containment, piFixture, providerPath as childProvider, until } from '../driver-helpers.mjs';
 
@@ -77,7 +77,6 @@ export async function createWorld(t, pane, options = {}) {
       assert.equal(reply.status, 200, `GET ${route} 返回 ${reply.status}：${JSON.stringify(reply.body)}`);
       return reply.body;
     },
-    async offline(words) { assert.equal(world.daemon, undefined, '离线命令要求 daemon 已停止'); return offline(home, words); },
     async startPane(extra = {}) {
       assert.equal(world.server, undefined, 'pi-pane 已在运行');
       const env = options.mainAgora ? { ...f.env, AGORA_HOME: home } : f.env;
@@ -92,14 +91,14 @@ export async function createWorld(t, pane, options = {}) {
       t.diagnostic('Chrome 实际执行：' + world.browser.version());
       return world.browser;
     },
-    /** 新的浏览器上下文等于一台新设备（独立的 IndexedDB 设备密钥）。 */
+    /** 新的浏览器上下文（独立的本地存储），打开即进入 pi-pane 主界面。 */
     async device(opts = {}) {
       await world.launch();
-      const { context, page } = await pane.browser.openPaired(world.browser, world.server, opts);
+      const { context, page } = await pane.browser.open(world.browser, world.server, opts);
       world.contexts.push(context); world.track(page);
       return { context, page };
     },
-    /** 同一上下文的新标签页，经 BroadcastChannel 共享 pi-pane 凭证。 */
+    /** 同一浏览器上下文的新标签页。 */
     async tab(context) {
       const page = pane.web.observePage(await context.newPage());
       world.track(page);
@@ -143,26 +142,3 @@ export async function globalAction(page, title) {
   await byId(page, 'add-menu-btn').click();
   await byId(page, 'global-action').filter({ hasText: title }).click();
 }
-
-/** 等待当前标签页弹出在场确认框并签名。 */
-export async function confirmPresence(page, title) {
-  const dialog = byId(page, 'presence-dialog');
-  await (title ? dialog.filter({ hasText: title }) : dialog).waitFor();
-  await byId(page, 'presence-confirm').click();
-  await dialog.waitFor({ state: 'detached' });
-}
-
-/** 当前浏览器的设备 ID（pi-pane 前端的 IndexedDB 设备密钥）。 */
-export async function deviceId(page) {
-  return until(() => page.evaluate(async () => {
-    const request = indexedDB.open('pi-pane-device', 1);
-    request.onupgradeneeded = () => request.result.createObjectStore('keys');
-    const db = await new Promise((resolve, reject) => { request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
-    try {
-      const read = db.transaction('keys', 'readonly').objectStore('keys').get('device');
-      return await new Promise(resolve => { read.onsuccess = () => resolve(read.result?.deviceId ?? null); read.onerror = () => resolve(null); });
-    } finally { db.close(); }
-  }), 10_000);
-}
-
-export async function devices(world) { return (await world.get('/v1/devices')).items; }

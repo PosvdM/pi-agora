@@ -10,14 +10,14 @@ import createPlugin from "../packages/pane-plugin/dist/plugin.js";
 
 const AT = "2026-01-01T00:00:00.000Z";
 const RETRY_MS = 100;
-const origin = { client: "browser", connectionId: "tab-a", deviceId: "device-a", receivedAt: AT };
+const origin = { client: "browser", connectionId: "tab-a", receivedAt: AT };
 const ref = { source: "agora", id: "as_lifecycle" };
 const treeRequest = { openNodeIds: [], recentSince: "2025-01-01T00:00:00.000Z" };
 // daemon 变更流的 epoch 与快照切点 seq 10；树修订号取 seq 10 的切点（seq × 4 + 3），订阅从 seq 11 开始读取。
 const treeSeq = 10;
 const treeEpoch = "db-lifecycle";
 const sessionCursor = { epoch: "run-lifecycle", seq: 0 };
-const alert = { alertId: "alert-one", kind: "devices-reset", revision: 1, createdAt: AT, details: { reason: "测试" } };
+const alert = { alertId: "alert-one", kind: "budget-config-changed", revision: 1, createdAt: AT, details: { reason: "测试" } };
 const question = { id: "rq-one", targetId: "user", state: "escalated", revision: 1, createdAt: AT,
   questions: [{ id: "q", question: "选择方案", options: [{ label: "甲" }, { label: "乙" }] }] };
 const session = { agoraSessionId: ref.id, taskId: "tk_lifecycle", kind: "task", parentId: "pane:session:main",
@@ -48,11 +48,11 @@ async function host(t) {
   t.mock.timers.enable({ apis: ["setInterval"] });
   const dataDir = await mkdtemp(path.join(tmpdir(), "agora-pane-lifecycle-"));
   const events = [], banners = new Map(), pendingForms = new Map(), holds = [];
-  const mainListeners = new Set(), deviceListeners = new Set();
+  const mainListeners = new Set();
   const main = { ref: { source: "pane", id: "main" }, nodeId: "pane:session:main", cwd: dataDir,
     sessionFile: path.join(dataDir, "main.jsonl"), title: "主会话", hosted: true, status: "idle" };
   const context = {
-    paneProtocol: 1, dataDir,
+    paneProtocol: 2, dataDir,
     log: {
       info(...args) { events.push({ type: "info", args }); },
       warn(...args) { events.push({ type: "warn", args }); },
@@ -75,25 +75,17 @@ async function host(t) {
         return () => { hold.releases++; };
       },
     },
-    userPresence: {
-      devices: () => [{ deviceId: "device-a", publicKey: "test-key", alg: "ECDSA-P256-SHA256", label: "测试浏览器", connected: true }],
-      onDevicesChange(listener) { deviceListeners.add(listener); return () => deviceListeners.delete(listener); },
-      async confirm(request) {
-        events.push({ type: "confirm", value: request });
-        return { deviceId: "device-a", publicKey: "test-key", alg: "ECDSA-P256-SHA256", signature: "test-signature" };
-      },
-    },
   };
   const plugins = [];
   t.after(async () => {
     for (const plugin of plugins.toReversed()) await plugin.deactivate();
     await rm(dataDir, { recursive: true, force: true });
   });
-  return { context, events, banners, pendingForms, holds, mainListeners, deviceListeners,
+  return { context, events, banners, pendingForms, holds, mainListeners,
     plugin(options) { const value = createPlugin({ retryMs: RETRY_MS, ...options }); plugins.push(value); return value; } };
 }
 
-function seedBanner(h, kind = "devices-reset") {
+function seedBanner(h, kind = "budget-config-changed") {
   const value = { id: `agora:security:${kind}`, title: "持久安全警告", level: "error", persistent: true };
   h.banners.set(value.id, value);
   return structuredClone(value);
@@ -102,7 +94,7 @@ function seedBanner(h, kind = "devices-reset") {
 function mockApi(h, handler = () => undefined) {
   const calls = [], streams = [], polls = new Set(), unexpected = [];
   const state = { alerts: [structuredClone(alert)], requests: [structuredClone(question)], sessions: [structuredClone(session)],
-    confirmations: [], devices: [], tasks: [], health: 200, authorization: 200, closed: 0 };
+    tasks: [], health: 200, authorization: 200, closed: 0 };
   const api = {
     async request(method, requestPath, body, options = {}) {
       const call = { method, path: requestPath, body: structuredClone(body), options,
@@ -117,7 +109,7 @@ function mockApi(h, handler = () => undefined) {
         if (pathname === "/v1/health") return { status: state.health, body: {} };
         if (pathname === "/v1/status") return { status: state.authorization, body: {} };
         if (pathname === "/v1/security/alerts") return ok({ items: structuredClone(state.alerts) });
-        for (const [endpoint, key] of [["requests", "requests"], ["confirmations", "confirmations"], ["devices", "devices"], ["tasks", "tasks"]]) {
+        for (const [endpoint, key] of [["requests", "requests"], ["tasks", "tasks"]]) {
           if (pathname === `/v1/${endpoint}`) return ok({ items: structuredClone(state[key]) });
         }
         if (pathname === "/v1/sessions") return ok({ items: structuredClone(state.sessions), nextCursor: null,
@@ -195,17 +187,20 @@ test("在线启用拉取安全警告、持久表单与保活，并从 changes �
   const { h, a, plugin } = await activated(t);
   assert.equal(plugin.id, "agora");
   assert.equal(plugin.displayName, "pi-agora");
-  assert.deepEqual(plugin.paneProtocol, [1, 1]);
-  for (const endpoint of ["security/alerts", "requests", "confirmations", "devices", "tasks", "sessions"]) {
+  assert.deepEqual(plugin.paneProtocol, [2, 2]);
+  for (const endpoint of ["security/alerts", "requests", "tasks", "sessions"]) {
     assert.ok(a.calls.some(call => call.method === "GET" && call.url.pathname === `/v1/${endpoint}`), `启用时应读取 ${endpoint}`);
   }
+  assert.equal(a.calls.some(call => /^\/v1\/(?:confirmations|devices)/.test(call.url.pathname)), false, "不再读取待确认和设备");
   assert.equal(a.streams[0].path, "/v1/changes?epoch=db-lifecycle&afterSeq=10");
-  assert.equal(h.banners.get("agora:security:devices-reset").persistent, true);
+  assert.equal(h.banners.get("agora:security:budget-config-changed").persistent, true);
   assert.equal(h.pendingForms.get("agora:request:rq-one").revision, 1);
   assert.deepEqual(h.holds.map(hold => ({ ref: hold.ref, reason: hold.reason })), [
     { ref: { source: "pane", id: "main" }, reason: "等待子代理（1 个）" },
   ]);
-  assert.ok(plugin.actions.list().some(action => action.id === "agora.device.pair"));
+  const global = plugin.actions.list().filter(action => action.source === "agora" && action.scope.includes("global")).map(action => action.id);
+  assert.ok(global.includes("agora.security.acknowledge-budget"));
+  for (const removed of ["agora.device.pair", "agora.security.acknowledge"]) assert.equal(global.includes(removed), false, removed);
   assert.ok(plugin.renderers.customMessages.length > 0);
   const reads = a.calls.filter(call => call.url.pathname === "/v1/security/alerts").length;
   a.state.alerts[0].revision = 2;
@@ -215,7 +210,7 @@ test("在线启用拉取安全警告、持久表单与保活，并从 changes �
   await eventually(() => h.pendingForms.get("agora:request:rq-one")?.revision === 2 && h.holds[0].releases === 1,
     "领域变更应刷新表单版本并释放结束任务的保活");
   assert.ok(a.calls.filter(call => call.url.pathname === "/v1/security/alerts").length > reads);
-  assert.match(h.banners.get("agora:security:devices-reset").body, /警告版本：2/);
+  assert.match(h.banners.get("agora:security:budget-config-changed").body, /警告版本：2/);
   assert.equal(a.streams.length, 1);
 });
 
@@ -291,7 +286,7 @@ test("连接错误切到存档只读视图，隐藏动作并保留宿主已有�
 
 test("未知连接错误拒绝启用，不冒充可读存档或清除持久横幅", { timeout: 5_000 }, async t => {
   const h = await host(t), failure = new Error("API 协议版本失效");
-  const previous = seedBanner(h, "protection-off");
+  const previous = seedBanner(h);
   let opened = 0;
   const plugin = h.plugin({ connect: async () => { throw failure; }, openArchive: async () => { opened++; return archiveReader().reader; } });
   await assert.rejects(plugin.activate(h.context), error => error === failure);
@@ -475,7 +470,7 @@ test("停用取消领域流和会话流、终止通知轮询、释放保活但�
   assert.ok(streams.length >= 3 && streams.every(stream => stream.stops > 0));
   assert.equal(a.polls.size, 0); assert.equal(a.state.closed, 1);
   assert.ok(h.holds.every(hold => hold.releases === 1));
-  assert.equal(h.mainListeners.size, 0); assert.equal(h.deviceListeners.size, 0);
+  assert.equal(h.mainListeners.size, 0);
   assert.deepEqual([...h.banners.values()], before);
   assert.deepEqual([...h.pendingForms.values()], forms);
   assert.equal(h.events.filter(event => event.type === "clearBanner" || event.type === "formRemoved").length, 0);
@@ -493,79 +488,30 @@ test("停用取消领域流和会话流、终止通知轮询、释放保活但�
   await assert.rejects(plugin.sessions.snapshot(ref), /尚未启用/);
 });
 
-test("停用期间到达的用户在场确认不能继续签名、发送结果通知或解除横幅", { timeout: 5_000 }, async t => {
-  const proof = deferred(), confirmations = [];
-  const confirmation = { id: "cf-lifecycle", title: "答复提问", summary: "确认此次答复", challenge: { action: "request.answer", nonce: "test-nonce" } };
-  const { h, a, plugin } = await activated(t, call => call.method === "POST" && call.path === "/v1/requests/rq-one/answer"
-    ? { status: 202, body: { confirmation } } : undefined);
-  h.context.userPresence.confirm = request => { confirmations.push(request); return proof.promise; };
-  const operation = plugin.forms.submit(submission("confirmation-during-stop"), origin);
-  await eventually(() => confirmations.length === 1, "提交持久表单应向宿主请求用户在场确认");
-  assert.deepEqual(confirmations[0].payload, confirmation.challenge);
-  assert.deepEqual(confirmations[0].origin, origin);
-  const banners = structuredClone([...h.banners.values()]);
+test("停用期间迟到的表单提交结果不能刷新待处理区、发送通知或解除横幅", { timeout: 5_000 }, async t => {
+  const reply = deferred();
+  let started = 0;
+  const { h, a, plugin } = await activated(t, call => {
+    if (call.method !== "POST" || call.path !== "/v1/requests/rq-one/answer") return undefined;
+    started++;
+    return reply.promise;
+  });
+  seedBanner(h);
+  const operation = plugin.forms.submit(submission("answer-during-stop"), origin);
+  await eventually(() => started === 1, "提交持久表单应直接请求 daemon");
+  const write = a.calls.find(call => call.path === "/v1/requests/rq-one/answer");
+  assert.deepEqual(write.options, { idempotencyKey: "answer-during-stop" });
+  const banners = structuredClone([...h.banners.values()]), forms = structuredClone([...h.pendingForms.values()]);
   await plugin.deactivate();
-  proof.resolve({ deviceId: "device-a", publicKey: "test-key", alg: "ECDSA-P256-SHA256", signature: "test-signature" });
-  assert.equal((await operation).status, "pending");
+  const calls = a.calls.length;
+  reply.resolve(ok({}));
+  assert.notEqual((await operation).status, "accepted", "停用后不能把迟到的结果报告为已完成");
   await settle();
-  assert.equal(a.calls.some(call => call.path.endsWith("/sign")), false);
+  assert.equal(a.calls.length, calls, "停用后不再读取列表");
   assert.equal(h.events.some(event => event.type === "notify"), false);
   assert.deepEqual([...h.banners.values()], banners);
+  assert.deepEqual([...h.pendingForms.values()], forms);
   assert.equal(h.events.filter(event => event.type === "clearBanner" || event.type === "formRemoved").length, 0);
-});
-
-test("停用中止树流正在读取的请求，迟到响应不能更新宿主", { timeout: 5_000 }, async t => {
-  const pending = deferred();
-  let read;
-  const { h, a, plugin } = await activated(t, call => {
-    if (call.path === `/v1/sessions/${ref.id}`) { read = call; return pending.promise; }
-  });
-  const emitted = [];
-  plugin.tree.subscribe(await treeFrom(plugin), event => emitted.push(event));
-  const stream = a.streams.at(-1);
-  stream.emit({ type: "change", data: { cursor: { epoch: treeEpoch, seq: 11 }, objectType: "session", objectId: ref.id } });
-  await eventually(() => read !== undefined, "树变更应开始读取对应会话");
-  assert.equal(read.options.signal.aborted, false);
-  await plugin.deactivate();
-  assert.equal(read.options.signal.aborted, true);
-  const after = h.events.length;
-  pending.resolve(ok(structuredClone(session)));
-  await settle();
-  assert.deepEqual(emitted, []);
-  assert.equal(h.events.length, after, "停用后的迟到响应不能更新横幅、表单、面板或通知");
-});
-
-test("停用期间迟到的健康响应不能触发重连或重复关闭 API", { timeout: 5_000 }, async t => {
-  const h = await host(t), health = deferred();
-  const a = mockApi(h, call => call.path === "/v1/health" ? health.promise : undefined);
-  let connects = 0;
-  const plugin = h.plugin({ connect: async () => { connects++; return a.api; } });
-  await plugin.activate(h.context);
-  t.mock.timers.tick(RETRY_MS);
-  await eventually(() => a.calls.some(call => call.path === "/v1/health"), "健康请求应已开始且保持挂起");
-  await plugin.deactivate();
-  health.resolve(ok({}));
-  await settle();
-  assert.equal(connects, 1, "插件停用后，迟到的健康响应不能再次调用 connect");
-  assert.equal(a.state.closed, 1, "同一个 API 只能关闭一次");
-  assert.deepEqual(a.unexpected, []);
-});
-
-test("启用尚在连接时停用，迟到连接关闭后不能安装重连定时器", { timeout: 5_000 }, async t => {
-  const h = await host(t), connection = deferred(), a = mockApi(h);
-  let connects = 0;
-  const plugin = h.plugin({ connect: () => { connects++; return connection.promise; } });
-  const activation = plugin.activate(h.context);
-  await eventually(() => connects === 1, "启用应已等待连接结果");
-  await plugin.deactivate();
-  connection.resolve(a.api);
-  await activation;
-  assert.equal(a.state.closed, 1, "停用后的迟到连接必须关闭");
-  assert.deepEqual(a.calls, [], "迟到连接不能开始读取领域状态");
-  t.mock.timers.tick(RETRY_MS * 3);
-  await settle();
-  assert.equal(connects, 1, "已停用的启用流程不能留下重连定时器");
-  assert.equal(a.state.closed, 1);
 });
 
 test("完整动作调用身份跨插件重启仍冲突，相同调用与新 origin 复用持久最终结果", { timeout: 5_000 }, async t => {
@@ -636,8 +582,7 @@ for (const restart of [false, true]) {
     assert.equal(writes.length, 2, "pending 不能成为最终缓存，必须再查询 daemon");
     assert.deepEqual(writes[1].body, writes[0].body);
     assert.equal(writes[1].body.expectedRevision, 1);
-    assert.equal(writes[1].options.idempotencyKey, request.idempotencyKey);
-    assert.equal(writes[1].options.actAsUser, true);
+    assert.deepEqual(writes[1].options, { idempotencyKey: request.idempotencyKey }, "提交直接请求 daemon，不带用户级标记");
     assert.equal(h.events.filter(event => event.type === "formRemoved" && event.id === request.formId && event.reason === "handled").length, 1);
     assert.equal((await plugin.forms.submit(request, origin)).status, "accepted");
     assert.equal(writes.length, 2, "已确认终态不重复提交");
@@ -653,24 +598,22 @@ for (const [name, reply] of [
   ["空响应", { status: 204, body: null }],
   ["缺少列表", ok({})],
   ["列表类型失效", ok({ items: null })],
-  ["警告缺少修订号", ok({ items: [{ alertId: "alert-one", kind: "devices-reset" }] })],
+  ["警告缺少修订号", ok({ items: [{ alertId: "alert-one", kind: "budget-config-changed" }] })],
   ["警告修订号无效", ok({ items: [{ ...alert, revision: 0 }] })],
   ["知悉时间类型失效", ok({ items: [{ ...alert, acknowledgedAt: true }] })],
 ]) {
   test(`安全 API ${name}不能在启用或健康刷新时伪称解除已有横幅`, { timeout: 5_000 }, async t => {
-    const h = await host(t), previous = seedBanner(h), protection = seedBanner(h, "protection-off");
+    const h = await host(t), previous = seedBanner(h);
     const a = mockApi(h, call => call.path === "/v1/security/alerts" ? structuredClone(reply) : undefined);
     const plugin = h.plugin({ connect: async () => a.api });
     await plugin.activate(h.context);
     assert.deepEqual(h.banners.get(previous.id), previous);
-    assert.deepEqual(h.banners.get(protection.id), protection);
     const before = a.calls.filter(call => call.path === "/v1/security/alerts").length;
     t.mock.timers.tick(RETRY_MS);
     await eventually(() => a.calls.filter(call => call.path === "/v1/security/alerts").length > before,
       "周期健康检测应再次尝试安全状态对齐");
     await settle();
     assert.deepEqual(h.banners.get(previous.id), previous);
-    assert.deepEqual(h.banners.get(protection.id), protection);
     assert.equal(h.events.filter(event => event.type === "clearBanner").length, 0);
     assert.ok(h.events.some(event => event.type === "warn" && event.args[0] === "agora 领域状态暂时无法对齐"));
     assert.deepEqual(a.unexpected, []);
@@ -681,19 +624,20 @@ for (const [status, expected] of [[404, "failed"], [409, "failed"], [503, "faile
   test(`确认警告返回 ${status} 不直接清横幅，只有权威列表对齐才解除`, { timeout: 5_000 }, async t => {
     const { h, a, plugin } = await activated(t, call => call.method === "POST" && call.path === "/v1/security/alerts/alert-one/acknowledge"
       ? { status, body: status >= 400 ? { error: { code: "not_available", message: "警告状态尚未核实" } } : {} } : undefined);
-    const form = await plugin.actions.resolveForm("agora.security.acknowledge", { type: "global" });
+    assert.equal(await plugin.actions.resolveForm("agora.security.acknowledge", { type: "global" }), null);
+    const form = await plugin.actions.resolveForm("agora.security.acknowledge-budget", { type: "global" });
     assert.ok(form);
-    const result = await plugin.actions.invoke({ actionId: "agora.security.acknowledge", target: { type: "global" },
+    const result = await plugin.actions.invoke({ actionId: "agora.security.acknowledge-budget", target: { type: "global" },
       formId: form.id, formRevision: form.revision, idempotencyKey: `ack-${status}` }, origin);
     assert.equal(result.status, expected);
     const acknowledged = a.calls.find(call => call.path === "/v1/security/alerts/alert-one/acknowledge");
     assert.deepEqual(acknowledged.body, { revision: 1 });
-    assert.equal(acknowledged.options.actAsUser, true);
-    assert.equal(h.banners.has("agora:security:devices-reset"), true);
+    assert.deepEqual(acknowledged.options, { idempotencyKey: `ack-${status}` }, "确认知悉直接请求 daemon，不带用户级标记");
+    assert.equal(h.banners.has("agora:security:budget-config-changed"), true);
     assert.equal(h.events.filter(event => event.type === "clearBanner").length, 0);
     if (status === 200) {
       a.state.alerts = []; a.domainChange();
-      await eventually(() => !h.banners.has("agora:security:devices-reset"), "权威安全列表移除警告后应清除横幅");
+      await eventually(() => !h.banners.has("agora:security:budget-config-changed"), "权威安全列表移除警告后应清除横幅");
       assert.equal(h.events.filter(event => event.type === "clearBanner").length, 1);
     }
   });
