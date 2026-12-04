@@ -42,11 +42,10 @@ test('真实 archive 默认接线读取父关系、接管标记、聊天及未�
   reader.close();
   const plugin = createPlugin({ home, retryMs: 60000 });
   t.after(async () => { await plugin.deactivate(); await rm(home, { recursive: true, force: true }); });
-  await plugin.activate({ paneProtocol: 1, dataDir,
+  await plugin.activate({ paneProtocol: 2, dataDir,
     log: { info() {}, warn() {}, error() {} }, notify() {}, panelChanged() {}, formAdded() {}, formRemoved() {},
     setBanner() {}, clearBanner() {}, listBanners: () => [],
     mainSessions: { list: () => [], get: () => undefined, onChange: () => () => {}, hold: () => () => {} },
-    userPresence: { devices: () => [], onDevicesChange: () => () => {}, confirm: async () => { throw new Error('离线不得请求签名'); } },
   });
   const tree = await plugin.tree.snapshot({ openNodeIds: [], recentSince: '2000-01-01T00:00:00Z' });
   const node = tree.nodes.find(value => value.id === 'agora:session:as_real');

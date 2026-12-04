@@ -351,14 +351,13 @@ test("返工、停止、清理映射 taskId 并保留状态条件", async () => 
   }
 });
 
-test("recover 的 resume、reopen、abandon 均使用用户级执行器", async () => {
+test("recover 的 resume、reopen、abandon 直接交给执行器，只带幂等键和 origin", async () => {
   for (const mode of ["resume", "reopen", "abandon"]) {
     const s = setup("interrupted");
     const inv = await invocation(s, "recover", { mode });
     assert.equal((await s.actions.invoke(inv, origin)).status, "ok");
     assert.deepEqual(s.calls[0].body, { mode, expectedGeneration: 2, expectedRevision: 7 });
-    assert.equal(s.calls[0].options.actAsUser, true);
-    assert.equal(s.calls[0].options.origin, origin);
+    assert.deepEqual(s.calls[0].options, { idempotencyKey: inv.idempotencyKey, origin });
   }
 });
 
@@ -379,7 +378,7 @@ test("recover replace 分步表单包含 model/profile，同 key 改输入冲突
   follow.idempotencyKey = "execute-replace";
   assert.equal((await s.actions.invoke(follow, origin)).status, "ok");
   assert.deepEqual(s.calls[0].body, { mode: "replace", model: "other/new", profile: "review", expectedGeneration: 2, expectedRevision: 7 });
-  assert.equal(s.calls[0].options.actAsUser, true);
+  assert.deepEqual(s.calls[0].options, { idempotencyKey: "execute-replace", origin });
 });
 
 test("resolveForm 按当前状态取允许项，ID 和 createdAt 稳定，修订号递增", async () => {
@@ -425,7 +424,7 @@ test("quota 暂停只允许 resume，replace 旧分步表单不能越过新状�
 test("pending 重试再次到执行器，body 与条件字段不随当前状态变化", async () => {
   const s = setup();
   const inv = await invocation(s, "steer", { message: "返工", interrupt: "false" });
-  s.replies.push({ status: 202, body: { status: "awaiting_confirmation" } }, { status: 200, body: {} });
+  s.replies.push({ status: 202, body: { operation: { id: "op_steer", state: "running" } } }, { status: 200, body: {} });
   assert.equal((await s.actions.invoke(inv, origin)).status, "pending");
   const reads = s.reads.length;
   s.state.revision = 100;
@@ -678,8 +677,7 @@ test("五个动作跨重启使用落盘的 HTTP 快照，不查表单和当前�
     assert.deepEqual(recovered.calls[0].body, s.calls[0].body);
     assert.equal(recovered.calls[0].method, s.calls[0].method);
     assert.equal(recovered.calls[0].path, s.calls[0].path);
-    assert.equal(recovered.calls[0].options.actAsUser, s.calls[0].options.actAsUser);
-    assert.equal(recovered.calls[0].options.origin, retryOrigin);
+    assert.deepEqual(recovered.calls[0].options, { idempotencyKey: inv.idempotencyKey, origin: retryOrigin });
     assert.equal(recovered.reads.length, 0);
     recovered.replies.push({ status: 403, body: { error: { message: "再次查询的 daemon 结果" } } });
     assert.equal((await recovered.actions.invoke(inv, origin)).status, "failed");
@@ -688,6 +686,27 @@ test("五个动作跨重启使用落盘的 HTTP 快照，不查表单和当前�
     assert.ok(!disk.includes("此凭据不可写入快照"));
     assert.ok(!disk.includes("connectionId"));
     assert.ok(!disk.includes("再次查询的 daemon 结果"));
+  }
+});
+
+test("旧版本写入的快照带 actAsUser: true 仍能加载，按同一幂等键查询且不再带该字段", async () => {
+  for (const [action, status, fields] of [["recover", "interrupted", { mode: "resume" }], ["stop", "running", undefined]]) {
+    const s = setup(status);
+    const inv = action === "stop" ? stop("legacy-act-as") : await invocation(s, action, fields, "legacy-act-as");
+    s.replies.push({ status: 202, body: { operation: { id: "op_legacy", state: "running" } } });
+    assert.equal((await s.actions.invoke(inv, origin)).status, "pending");
+    const file = join(s.dataDir, "actions.json");
+    const saved = JSON.parse(await readFile(file, "utf8"));
+    const entry = saved.data.identities.find(([key]) => key === inv.idempotencyKey)[1];
+    assert.equal("actAsUser" in entry.operation, false, "新快照不写 actAsUser");
+    entry.operation.actAsUser = true;
+    await writeFile(file, JSON.stringify(saved));
+    const recovered = setup("stopped", s.dataDir);
+    recovered.setReadFailure(new Error("重试不能预检"));
+    assert.equal((await recovered.actions.invoke(inv, origin)).status, "ok", action);
+    assert.equal(recovered.calls.length, 1);
+    assert.deepEqual(recovered.calls[0], { ...s.calls[0], options: { idempotencyKey: inv.idempotencyKey, origin } });
+    assert.equal(recovered.reads.length, 0);
   }
 });
 

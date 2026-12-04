@@ -26,11 +26,10 @@ function seed(store, id) {
   });
 }
 function host(dataDir) {
-  const banners = new Map([["agora:security:devices-reset", { id: "agora:security:devices-reset", title: "必须保留的安全警告", persistent: true, level: "error" }]]);
-  return { paneProtocol: 1, dataDir, log: { info() {}, warn() {}, error() {} }, notify() {}, panelChanged() {}, formAdded() {}, formRemoved() {},
+  const banners = new Map();
+  return { paneProtocol: 2, dataDir, log: { info() {}, warn() {}, error() {} }, notify() {}, panelChanged() {}, formAdded() {}, formRemoved() {},
     setBanner: value => banners.set(value.id, value), clearBanner: id => banners.delete(id), listBanners: () => [...banners.values()],
-    mainSessions: { list: () => [], get: () => undefined, onChange: () => () => {}, hold: () => () => {} },
-    userPresence: { devices: () => [], onDevicesChange: () => () => {}, async confirm() { throw Object.assign(new Error("没有设备"), { code: "noDevice" }); } } };
+    mainSessions: { list: () => [], get: () => undefined, onChange: () => () => {}, hold: () => () => {} } };
 }
 
 test("真实 daemon 变更流驱动插件树，daemon 重启后 reset 并重新收敛", { timeout: 30_000 }, async () => {
