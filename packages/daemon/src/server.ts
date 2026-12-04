@@ -152,7 +152,7 @@ export function createHttpServer(context: ServerContext) {
             context.security.record(action, target, conn.principalId ?? conn.type, "rejected", "user_required");
             throw new AgoraError(403, "user_required", error.message);
           }
-          return { status: 200, body: await executeUser(context, conn, action, target, params) };
+          return { status: action === "agora.task.spawn" ? 201 : 200, body: await executeUser(context, conn, action, target, params) };
         }
       };
       const key = request.headers["idempotency-key"];
