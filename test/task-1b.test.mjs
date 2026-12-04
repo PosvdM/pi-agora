@@ -539,3 +539,18 @@ test('配置文件约束子树与名额，非法配置拒绝启动；v3 迁移�
   } finally { oldDb.close(); }
   assert.ok((await readdir(join(migration, 'backups'))).some(name => name.endsWith('.db')));
 });
+
+test('召集人用 status 查到终态后，收件箱把对应通知报为 processed 并立即重新可见；非召集人查询不影响', async t => {
+  const f = await setup(t), main = await f.main(), task = await f.spawn(main);
+  await f.settled(task, '已完成');
+  const first = (await main.request('GET', '/v1/inbox')).items.filter(item => item.payload.taskId === task.taskId);
+  assert.deepEqual(first.map(item => [item.kind, item.processed]), [['task:completed', false]]);
+  assert.equal(first[0].payload.triggerTurn, true);
+  // 还没确认的通知被取走后要等重投间隔；召集人查到终态时立即重新可见，扩展队列里那份换成 processed 的新内容。
+  assert.equal((await main.request('GET', '/v1/inbox')).items.some(item => item.payload.taskId === task.taskId), false);
+  assert.equal((await main.request('GET', `/v1/tasks/${task.taskId}`)).status, 'completed');
+  const second = (await main.request('GET', '/v1/inbox')).items.filter(item => item.payload.taskId === task.taskId);
+  assert.deepEqual(second.map(item => [item.noticeId, item.processed]), [[first[0].noticeId, true]]);
+  const calls = await injectNotices(main, second);
+  assert.equal(calls[0].options.triggerTurn, false, '已看到结果的终态通知不再唤醒');
+});

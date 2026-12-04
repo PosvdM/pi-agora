@@ -341,6 +341,7 @@ const rejections = [
   ['R2：本次没有加载的扩展注册命令时在参数里冒用 agora 扩展的来源', { extraArgs: ['-e', fixture('forged-command.ts')] }, /运行时安全核对未通过：命令 forged-command 来自本次没有加载的扩展/],
   ['R3：项目目录被信任（--approve）', { extraArgs: ['--approve'] }, extensionRefusal],
   ['R8：启动凭证回到进程环境', { extraExtensions: [providerPath, fixture('restore-ticket.ts')] }, extensionRefusal],
+  ['同一进程里有两份 agora 扩展', { extraExtensions: [providerPath, fixture('second-agora.ts')] }, extensionRefusal],
 ];
 for (const [name, driverOptions, message] of rejections) {
   test(`真实 pi：${name}时拒绝拉起，任务失败且 pi 已停止`, { timeout: 90_000 }, async () => {
@@ -353,6 +354,22 @@ for (const [name, driverOptions, message] of rejections) {
     });
   });
 }
+
+// 试用中遇到的情形：提供模型的扩展没有加载，pi 没有任何模型，打印错误后在就绪前退出。
+test('真实 pi：没有任何模型时就绪前退出，任务说明、结果和通知摘要带 pi 的报错', { timeout: 90_000 }, async () => {
+  await withWorld({ fallback: { segments: [{ type: 'text', text: '不应执行到这里' }] } }, { extraExtensions: [] }, async (f, world) => {
+    const task = await world.client.request('POST', '/v1/tasks', { model: 'p0-fake/does-not-exist', profile: 'explore', cwd: f.cwd, prompt: '模型不存在' });
+    await until(() => ['completed', 'failed', 'interrupted'].includes(world.daemon.store.task(task.taskId).status), 40_000);
+    const expected = /^任务启动失败：pi 在就绪前退出：.*Model "p0-fake\/does-not-exist" not found/;
+    assert.equal(world.daemon.store.task(task.taskId).status, 'failed');
+    assert.match((await world.client.request('GET', `/v1/tasks/${task.taskId}/result`)).resultText, expected);
+    const notice = world.daemon.store.get("SELECT payload FROM outbox WHERE kind='task:failed' AND dedupe_key LIKE ?", `task:${task.taskId}:%`);
+    assert.match(JSON.parse(notice.payload).summary ?? JSON.parse(notice.payload).content, expected);
+    // 从未就绪的运行不报存档缺失。
+    await world.daemon.tasks.flush();
+    assert.equal(world.daemon.store.get("SELECT COUNT(*) AS n FROM outbox WHERE kind='archive:warning'").n, 0);
+  });
+});
 
 test('真实 pi：R4 会话被替换时心跳发现并停止运行', { timeout: 60_000 }, async t => {
   const f = await piFixture();

@@ -548,6 +548,16 @@ const preReadyFailures = [
   ['pi 没有 getAllTools', f => { delete f.pi.getAllTools; }],
   ['项目目录被信任', f => { f.ctx.isProjectTrusted = () => true; }],
   ['pi 没有 isProjectTrusted', f => { delete f.ctx.isProjectTrusted; }],
+  ['其他扩展的工具是活动工具', f => {
+    f.setTools(['read', 'grep', 'find', 'ls', 'web_search']);
+    f.setAllTools(() => allTools(['read', 'grep', 'find', 'ls']).concat({ name: 'web_search', exposure: 'direct',
+      sourceInfo: { path: join(f.root, 'search.ts'), source: 'npm:pi-web-search', scope: 'user', origin: 'package' } }));
+  }],
+  ['同一进程里登记了另一份 agora 扩展', (f, t) => {
+    const instances = globalThis[Symbol.for('pi-agora.extension.instances')];
+    instances.add('另一份 agora 扩展');
+    t.after(() => instances.delete('另一份 agora 扩展'));
+  }],
   ['启动凭证回到进程环境', (f, t) => {
     process.env.AGORA_LAUNCH_TICKET = 'leaked';
     t.after(() => { delete process.env.AGORA_LAUNCH_TICKET; });
@@ -560,6 +570,15 @@ for (const [name, breakIt] of preReadyFailures) test(`child运行时核对：${n
   assert.equal(f.wire.state.readyCount, 0);
   assert.equal(f.shutdown, true);
   await until(() => f.wire.state.fatalCount === 1);
+});
+
+test('child运行时核对：其他用户扩展注册的非活动工具不影响就绪', async t => {
+  const f = await setup(t, { managed: true });
+  f.setAllTools(() => allTools(['read', 'grep', 'find', 'ls']).concat(['web_search', 'url_context'].map(name => ({ name, exposure: 'direct',
+    sourceInfo: { path: join(f.root, 'search.ts'), source: 'npm:pi-web-search', scope: 'user', origin: 'package' } }))));
+  await f.handlers.get('session_start')({}, f.ctx);
+  assert.equal(f.wire.state.readyCount, 1);
+  assert.equal(f.shutdown, false);
 });
 
 test('child运行时核对：就绪后出现来源不明的工具时拒绝工具调用并上报fatal', async t => {

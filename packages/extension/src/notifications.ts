@@ -65,14 +65,17 @@ export async function persistedNotices(file: string, wanted: SessionEntry[]): Pr
 
 /**
  * 通知是否需要唤醒收件人的 agent：
- * - `triggerTurn: true` 总是唤醒（daemon 给等待下级的父任务设置）。
- * - 警告类通知（kind 以 `:warning` 结尾）和收件人已经看到结果的通知不单独唤醒，随下一次投递或下一轮进入上下文。
+ * - 收件人已经用 status 或 result 看到结果的通知（`processed`）不唤醒。等待下级的父任务只等未结束的下级，
+ *   它们的通知不会已处理。
+ * - `triggerTurn: true` 唤醒（daemon 给 `notify: wake` 的终态通知和等待下级的父任务设置）。
+ * - 警告类通知（kind 以 `:warning` 结尾）不单独唤醒，随下一次投递或下一轮进入上下文。
  * - 其余按任务的 `notify`：`silent` 不唤醒，`wake` 唤醒。
  */
 export function noticeWakes(notice: Notice): boolean {
   const p = notice.payload;
+  if (notice.processed === true) return false;
   if (p.triggerTurn === true) return true;
-  if (notice.processed === true || notice.kind.endsWith(':warning')) return false;
+  if (notice.kind.endsWith(':warning')) return false;
   return p.notify !== 'silent' && p.silent !== true;
 }
 function noticeContent(notice: Notice): string {
