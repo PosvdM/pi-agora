@@ -7,9 +7,9 @@
 
 提问由 `agora_request` 创建、答复、逐级转交或取消；CLI 提供 pending 和 answer。父任务有未完成下级时进入 `waiting_children`，有未答复提问时进入 `waiting_decision`。两者 settled 后都释放推理名额，可空闲回收。需要推理的通知重新排队取得名额，必要时拉起原会话，再由扩展注入持久通知；静默投递与等待下级时的强制唤醒规则见 [tasks.md](tasks.md#工具一览)。
 
-安全层提供任务与提问的资源 ACL、任务树软预算、用户接管、设备配对与签名确认、离线安全命令、持久警告和审计。保护默认为 `device`，CLI 用户级操作生成待确认；1c 用独立 P-256 测试签名器验收真实 HTTP 通路，pane 插件接入浏览器配对与确认的数据通路，浏览器界面由 pane M3 联调验收。仅使用终端时，须停止 daemon 后执行 `agora offline set userConfirmation off`；关闭后无法区分用户与 Agent，未签名预算封顶和强制签名的安全动作仍生效。
+安全层提供任务与提问的资源 ACL、任务树软预算、用户接管、用户级操作、持久警告和审计。CLI 和 pane 插件以用户身份直接执行用户级操作并写审计，主代理和子代理调用时被拒绝；Agent 的预算授予受单树和每日封顶限制。规则见 [security.md](security.md)。
 
-存档查询包括快照、历史分页、SSE、流片段、运行诊断和完整性校验；daemon 离线时通过只读 adapter 查询。在线删除接入设备签名异步确认，保护关闭也须签名；只有显式 `--offline` 才使用独立维护入口。无任务关联的存档在线删除返回 `archive_offline_required`。
+存档查询包括快照、历史分页、SSE、流片段、运行诊断和完整性校验；daemon 离线时通过只读 adapter 查询。在线删除是用户级操作；只有显式 `--offline` 才使用独立维护入口。无任务关联的存档在线删除返回 `archive_offline_required`。
 
 尚未提供：board 和会议；pane 插件不包含浏览器前端。可选扩展 / MCP 白名单及 `implement.projectTrust: "saved"` 推迟至 [#10](https://github.com/PosvdM/pi-agora/issues/10)；生产子会话固定 `-ne --no-mcp --no-approve`，只显式加载 agora，不引入 SDK 或额外 pi 依赖。测试 driver 可以独立注入假 provider，不开放生产 HTTP 注入。
 
@@ -38,13 +38,13 @@ npm test
 | `packages/protocol/src/client.ts` | 发现、双向握手、连接、请求总期限与有界重试 |
 | `packages/protocol/src/git.ts` | 共用 Git 安全调用层、配置与环境清理、字面路径和只读查询白名单 |
 | `packages/daemon/src/index.ts`、`main.ts` | 配置、单实例、启动恢复、排空与入口 |
-| `packages/daemon/src/server.ts`、`auth.ts` | HTTP、幂等记录、principal、租约、launch ticket |
-| `packages/daemon/src/store.ts`、`archive-schema.ts` | schema v7、一致性备份、迁移、条件更新、outbox、逐请求用量和归档证据 |
-| `packages/daemon/src/acl.ts` | 任务、提问和会话的统一资源授权、可见会话分页、直接召集关系与接管边界 |
-| `packages/daemon/src/budgets.ts` | 有效预算配置、计数口径、祖先预算、共享日授予账本 |
-| `packages/daemon/src/security.ts` | JCS、设备签名、同步 / 异步确认、设置、离线锁、警告与审计 |
+| `packages/daemon/src/server.ts`、`auth.ts` | HTTP、幂等记录、以用户身份执行用户级操作、principal、租约、launch ticket |
+| `packages/daemon/src/store.ts`、`archive-schema.ts` | schema v8、一致性备份、迁移、条件更新、outbox、逐请求用量和归档证据 |
+| `packages/daemon/src/acl.ts` | 任务、提问和会话的统一资源授权、可见会话分页、直接召集关系与接管边界；用户级操作的 `user_required` 信号 |
+| `packages/daemon/src/budgets.ts` | 有效预算配置、计数口径、祖先预算、Agent 授予的单树和每日封顶、授予账本 |
+| `packages/daemon/src/security.ts` | JCS、设置、磁盘预算配置导入、警告与确认知悉、审计 |
 | `packages/daemon/src/tasks.ts` | 控制队列、树限制、调度、返工、恢复、软预算暂停、接管、回收和看门狗 |
-| `packages/daemon/src/sessions.ts`、`archive-verification.ts`、`archive-maintenance.ts` | 会话内存模型与 SSE、流片段与诊断、可信校验基线、磁盘统计及在线签名 / 显式离线删除 |
+| `packages/daemon/src/sessions.ts`、`archive-verification.ts`、`archive-maintenance.ts` | 会话内存模型与 SSE、流片段与诊断、可信校验基线、磁盘统计及在线 / 显式离线删除 |
 | `packages/daemon/src/requests.ts`、`worktrees.ts` | 提问及逐级转交、按仓库串行的 worktree 操作 |
 | `packages/daemon/src/changes.ts`、`session-list.ts` | 持久变更游标、保留与 reset、背压、原子会话树列表及父关系投影 |
 | `packages/pane-plugin/src/` | pane 服务端数据插件，模块与持久化边界见 [pane-plugin.md](pane-plugin.md) |
@@ -79,13 +79,13 @@ daemon 启动时读取 `<AGORA_HOME>/config.json`。未配置时使用默认值�
 | `skillDirectories` | 用户 skill 目录及用户 settings 的 skills 路径 | 指定绝对路径数组后替换默认查找范围，详见 [security.md](security.md#skill-白名单) |
 | `defaultSkills` | {} | 按 explore / review / implement 配置默认 skill 名单；未配置档位为空，spawn 的显式名单覆盖默认值，下级只能取上级名单的子集 |
 | `taskLimitDefaults.maxTokens` | 50000000 | 根任务默认 token 软预算；正的安全整数 |
-| `agentLimitCap.perTaskFactor` | 2 | 主 Agent 的未签名单树上限相对根默认预算的倍数 |
-| `agentLimitCap.dailyTokens` | 2500000000 | 所有 principal 共用的本地日历日未签名授权额封顶 |
+| `agentLimitCap.perTaskFactor` | 2 | Agent 授予的单树封顶相对根默认预算的倍数 |
+| `agentLimitCap.dailyTokens` | 2500000000 | 所有 Agent 共用的本地日历日授权额封顶；用户（host）的授予不计入 |
 | `quotaRecovery` | `"notify"` | 额度重置后通知直接上级；`"auto"` 仅续跑到期任务，不递归恢复下级 |
 
 spawn 的 `maxDepth` 表示以新任务为第一层的子树层数，`maxChildren` 表示该任务及其下级继承的同时下级数限制。指定值不能超过配置或父任务剩余限制；下级可以继续收紧。模型没有额外层级限制。
 
-安全与预算的有效设置保存在数据库 `settings`。上表三个预算字段允许在启动配置中覆盖，文件值按字段变化导入，不在每次重启时覆盖在线设置；文件未变时保留在线值，删除曾覆盖的字段恢复出厂默认，任意放宽产生常驻警告和离线审计。见 [磁盘预算配置](security.md#磁盘预算配置)。`GET /v1/settings` 返回扁平有效配置，CLI 使用 `config get|set`。任务相关键为 `taskLimitDefaults`（`maxTokens`）、`agentLimitCap`（`perTaskFactor`、`dailyTokens`，可选 `perMeetingFactor`）及 `tokenAccounting`（`all` / `uncached`）；出厂默认是 50,000,000 / 2 / 2,500,000,000，计数为 `all`（含 cacheRead）。调高默认值或封顶、改变计数口径需要签名，完整字段内的调低可直接设置。严格字段、会议预留设置和强制签名规则见 [security.md](security.md#任务预算与设置)。
+安全与预算的有效设置保存在数据库 `settings`。上表三个预算字段允许在启动配置中覆盖，文件值按字段变化导入，不在每次重启时覆盖在线设置；文件未变时保留在线值，删除曾覆盖的字段恢复出厂默认，任意放宽产生常驻警告和离线审计。见 [磁盘预算配置](security.md#磁盘预算配置)。`GET /v1/settings` 返回扁平有效配置，CLI 使用 `config get|set`。任务相关键为 `taskLimitDefaults`（`maxTokens`）、`agentLimitCap`（`perTaskFactor`、`dailyTokens`，可选 `perMeetingFactor`）及 `tokenAccounting`（`all` / `uncached`）；出厂默认是 50,000,000 / 2 / 2,500,000,000，计数为 `all`（含 cacheRead）。修改是用户级操作，只接受 host，调高调低都直接生效。严格字段和会议预留设置见 [security.md](security.md#任务预算与设置)。
 
 ```sh
 node packages/cli/dist/main.js daemon start --home <目录>
@@ -95,7 +95,7 @@ node packages/cli/dist/main.js log <任务或会话 ID> --limit 100 --home <目�
 node packages/cli/dist/main.js tail <任务或会话 ID> --home <目录>
 node packages/cli/dist/main.js verify-archive --home <目录>
 node packages/cli/dist/main.js verify-archive <会话 ID> --offline --home <目录>
-node packages/cli/dist/main.js archive delete <会话 ID> --wait --home <目录>
+node packages/cli/dist/main.js archive delete <会话 ID> --home <目录>
 node packages/cli/dist/main.js archive delete <会话 ID> --offline --home <目录>
 node packages/cli/dist/main.js show <任务或会话 ID> --home <目录>
 node packages/cli/dist/main.js pending --home <目录>
@@ -105,17 +105,15 @@ node packages/cli/dist/main.js task cleanup <任务 ID> --discard --home <目录
 node packages/cli/dist/main.js task recover <任务 ID> --mode resume --home <目录>
 node packages/cli/dist/main.js task limits <任务 ID> --max-tokens <数量> --home <目录>
 node packages/cli/dist/main.js task takeover <任务 ID> --home <目录>
-node packages/cli/dist/main.js confirmations <确认 ID> --wait --home <目录>
-node packages/cli/dist/main.js devices --home <目录>
 node packages/cli/dist/main.js config get --home <目录>
+node packages/cli/dist/main.js config set taskLimitDefaults '{"maxTokens":60000000}' --home <目录>
+node packages/cli/dist/main.js alert ack <警告 ID> --revision <版本> --home <目录>
 node packages/cli/dist/main.js shutdown --timeout 600 --home <目录>
 ```
 
-`agora confirmations` 默认保留全状态的分页列表，不隐式隐藏终态。HTTP `GET /v1/confirmations` 可重复指定 `state`，允许 `pending`、`executing`、`confirmed`、`failed`、`cancelled`、`expired`；非法或空状态返回 400。pane 仅请求前两种活动状态，避免历史记录挤满待处理读取上限。
-
 只有 daemon start 自动启动 daemon。存档查询仅在没有发现记录或健康连接传输不可达时降级，不因身份、权限、协议或业务错误读取本地库。`tail` 在 `resync` 后重新取快照，凭证到期前按最后 cursor 续期重订阅；确认退出且流排空后退出，不明 cleanup 保持 `stopping`。离线只显示快照。CLI 输出 JSON，命令错误返回非零；校验结论以结果 `state` 为准，离线校验不写数据库。无 ID 的 `verify-archive` 自动跟随分页；在线端点接受 `limit` / `cursor`，默认及上限为 200，返回 `nextCursor`。
 
-用户级命令默认生成待确认，`--wait` 超时后应查询原确认，不应重新发起。`archive delete` 默认只连接已运行的 daemon 请求确认，`--wait` 默认等待 600 秒，可用 `--timeout` 调整；即使关闭保护仍需设备签名。显式 `--offline` 才进入维护，在线连接、鉴权或业务错误不会自动离线删除。host 可读取全部待确认，主 Agent 只能读取自己的；host 可取消其他 host / 主 Agent 发起的待确认，主 Agent 只能取消自己的。原生 PowerShell 中 JSON 参数按当前 shell 的引号规则传入；机器可直接使用 HTTP API，避免 shell 转义。
+用户级命令（`answer`、`task recover|limits|takeover`、`takeover`、`config set`、`alert ack`、`archive delete`）以用户身份直接执行，输出原操作的结果。`archive delete` 默认只连接已运行的 daemon；显式 `--offline` 才进入维护，在线连接、鉴权或业务错误不会自动离线删除。原生 PowerShell 中 JSON 参数按当前 shell 的引号规则传入；机器可直接使用 HTTP API，避免 shell 转义。
 
 
 shutdown 默认排空，超时后保留 daemon；force 中断并清理运行。停止固定先 clear_queue，再 abort 和 hostkit 清理；无法确认时保锁和诊断，不自动 assumeNoWriter。成功的重复 stop 不改已有终态结果、业务 revision 和更新时间。
@@ -127,13 +125,13 @@ shutdown 默认排空，超时后保留 daemon；force 中断并清理运行。�
 - **可靠通知**：状态、结果和通知同事务；每批最多 200，扩展取到空批。完整磁盘行的 entryId、noticeId、dedupeKey 全部相符才 ack。继承的历史通知不能代替当前 inbox 的授权。被 clear_queue 清掉的在途通知在 settled 后可重投；每代完成有独立 key。
 - **请求重试**：安全 GET、可幂等续期及带原 Idempotency-Key 的业务写入最多三次，共用一个总期限、原 token、参数与 key；间隔 50 / 100ms。取消、关闭、HTTP 拒绝、协议不兼容、无效 JSON 和一次性认证兑换不重试。子会话短暂续期传输错误不立即 fatal。`AgoraConnectionError.cause` 保留捕获的底层异常，message 附可获得的底层错误码；诊断提取不参与重试分类，不能将错误信息增强视为偶发 loopback 失败根因已解决。
 - **退出确认**：hostkit 在停止返回前确认已知身份退出可见；driver 在有效 StopReport 后单次独立核对写者身份，不设 Windows 专属轮询，也不补杀；alive / unknown 立即保锁。driver 的失败 stop 可显式重试，只复查原报告、身份和 release，不重放清队列或底层停止；已有失败报告不能变成新成功报告。TaskManager 重试仍核对版本与租约。
-- **任务软预算**：根任务授予受单树和共享日封顶限制，`none` 不免除封顶，子树不重复占日授予；用量按请求去重并计入祖先。达到任一祖先上限先持久化对应子树的 `budget_paused`，再 clear_queue、abort、停止进程；合法尾量可超过上限。调度、返工、唤醒、额度自动恢复和 recover 都不能绕过；增额不自动恢复任何任务，显式恢复父任务也不恢复下级。计数与授予规则见 [tasks.md](tasks.md#任务树软预算)。
-- **用户接管**：显式接管允许目标召集人仍可达；普通 host 不能直接 recover Agent 资源。持久化 `taken_over_from` 与 outbox，保留 parent_task_id 和用量归属；展示挂载则移到用户任务根，并在事务内用持久 tree/all marker 使原父、用户根及子树重建。pane 的显式接管表单说明后果并请求设备签名，未接管的 Agent 任务不开放输入和恢复。原 Agent 的目标 / 子树管理返回 task_taken_over；祖先停止和调低预算在副作用前检查边界，相关控制执行中返回 task_busy，排队请求重新授权。内部任务运行时保留管理自身下级的权限。
-- **签名事务**：同步的 takeover、limits、提问及安全动作与 sign 共用业务 / nonce / 确认 / 审计事务；spawn、recover、archive delete 使用 signAsync，先提交 executing 和 nonce，再执行异步操作。重启将遗留 executing 标为 failed，不重放。实际审计表为 security_audit，字段见 [security.md](security.md#审计)。
-- **迁移**：schema v3 为任务树、限制、返工、提问和 worktree 增加字段与表；v4 保存 skill、额度及逐请求用量；v5 保存设备、待确认、安全警告、审计与预算授予；v6 增加可信哈希、字节数、校验时间和消息观察账本。v7 仅新增 changes 对象类型、对象 ID 与 seq 的查询索引。旧库依次升级到 v7，已有 v2 任务按第一层、默认两层回填。迁移前从同一 SQLite 连接做一致性 backup、只读 integrity_check，DDL 同事务，提交前 foreign_key_check；失败回滚原库。
+- **任务软预算**：Agent 对根任务的授予受单树和共享日封顶限制，host 以用户身份授予不受限制，子树不重复占日授予；用量按请求去重并计入祖先。达到任一祖先上限先持久化对应子树的 `budget_paused`，再 clear_queue、abort、停止进程；合法尾量可超过上限。调度、返工、唤醒、额度自动恢复和 recover 都不能绕过；增额不自动恢复任何任务，显式恢复父任务也不恢复下级。计数与授予规则见 [tasks.md](tasks.md#任务树软预算)。
+- **用户接管**：显式接管允许目标召集人仍可达；普通 host 不能直接 recover Agent 资源。持久化 `taken_over_from` 与 outbox，保留 parent_task_id 和用量归属；展示挂载则移到用户任务根，并在事务内用持久 tree/all marker 使原父、用户根及子树重建。pane 的显式接管表单说明后果，未接管的 Agent 任务不开放输入和恢复。原 Agent 的目标 / 子树管理返回 task_taken_over；祖先停止和调低预算在副作用前检查边界，相关控制执行中返回 task_busy，排队请求重新授权。内部任务运行时保留管理自身下级的权限。
+- **用户级操作**：业务层以 `user_required` 信号标出用户级操作，server 对 host 连接以 `user` 身份重新执行，对 Agent 连接返回 403 并写 rejected 审计。同步的 takeover、limits、提问及租约接管与审计共用事务；spawn、recover、archive delete 执行结束后写审计。实际审计表为 security_audit，字段见 [security.md](security.md#审计)。
+- **迁移**：schema v3 为任务树、限制、返工、提问和 worktree 增加字段与表；v4 保存 skill、额度及逐请求用量；v5 保存设备、待确认、安全警告、审计与预算授予；v6 增加可信哈希、字节数、校验时间和消息观察账本。v7 仅新增 changes 对象类型、对象 ID 与 seq 的查询索引。v8 删除设备与待确认表，结束遗留的待确认且不执行，见 [architecture.md](architecture.md#数据库迁移)。旧库依次升级到 v8，已有 v2 任务按第一层、默认两层回填。迁移前从同一 SQLite 连接做一致性 backup、只读 integrity_check，DDL 同事务，提交前 foreign_key_check；失败回滚原库。
 - **只读归档**：不用 `SessionManager.open()`，原会话文件哈希不变；v1 在内存迁移，ID 不持久化，raw 游标绑定 reader + generation，追加、新 reader 以及观察到的 A→B→A 变化使旧游标失效；中间与尾部截断不直接判为可疑。会话文件、附属文件和目录的真实路径必须位于 AGORA_HOME 内。读取和投影分批让出事件循环，adapter 页面默认 50、上限 200。
 - **会话元数据与 ACL**：在线和离线共用 `SessionMetadata` 形状；任务有接管来源列时返回 `takenOver`，普通任务为 `false`，缺列旧库及非任务省略。`convenerId = user` 优先展示用户父节点，保留预算的 `parent_task_id`。host 全读，主 Agent 只读自己的会话与任务树且不跨接管边界，child 没有 full-view 权限；列表、详情、快照、历史、诊断、SSE、verify 使用同一 ACL。
-- **显式删除**：在线仅接受 `expectedRevision`，强制设备签名，经任务控制队列排空归档并设置视图删除屏障。在线与离线都核验终态、全部 run 已退出且 cleanup 无误、写锁释放与真实路径；部分文件删除失败记录 suspect / archive_delete_failed。离线还持有实例锁，不停止未知写者，不自动清理。
+- **显式删除**：在线仅接受 `expectedRevision`，是用户级操作，经任务控制队列排空归档并设置视图删除屏障。在线与离线都核验终态、全部 run 已退出且 cleanup 无误、写锁释放与真实路径；部分文件删除失败记录 suspect / archive_delete_failed。离线还持有实例锁，不停止未知写者，不自动清理。
 - **流与校验**：`message_end` 只记录匹配证据，取得 RPC entryId 且磁盘完整换行和内容相等才关闭片段。停止未确认时继续归档迟到流；I/O 失败保留旧 run 的 pending，切换 run 和服务 close 前重试持久化，失败不能宣称 flush 成功。可疑或缺失结果不覆盖可信前缀基线，在线与离线校验复用相同证据。
 - **SSE 生命周期**：实时队列上限 1 MiB，等待 drain 解除背压，历史逐帧惰性序列化；普通 ended / resync 排空后结束，显式服务 close 可取消回放。历史 EOF 要求终态、无控制操作且全部 run 确认退出；created 等待启动时保持订阅，证据不明时保持 stopping。
 - **旁车提交**：片段与诊断分别保留重试职责。片段批次先复制已提交文件到同目录独占临时文件，在固定句柄中追加完整批次并 sync，最后 rename；部分写入失败不能污染可见 JSONL，重试不能重复增量。复制每批旧文件有累计 I/O 成本，reader 忽略崩溃遗留 `.tmp`，不自动回收。
@@ -153,7 +151,7 @@ shutdown 默认排空，超时后保留 daemon；force 中断并清理运行。�
 | 预算耗尽 | task + generation + 耗尽预算节点 + 暂停 revision | 状态和通知提交后唤醒，忽略 silent；回滚后随机 notice ID 不存在，不停止运行或唤醒 |
 | 用户接管及提问转交 | 资源 + generation / revision | 提交后核验本次通知身份再调度；回滚重试不能借用旧回调 |
 
-重复 usage、停止尾量和重启不会制造新暂停；显式恢复后再次暂停才是新事件。设备签名、状态、nonce 和审计的事务边界不因通知唤醒而改变。
+重复 usage、停止尾量和重启不会制造新暂停；显式恢复后再次暂停才是新事件。用户级操作的业务写入和审计的事务边界不因通知唤醒而改变。
 
 ## 测试与 CI
 
@@ -165,12 +163,13 @@ shutdown 默认排空，超时后保留 daemon；force 中断并清理运行。�
 | `test/archive-adapter-1d.test.mjs`、`archive-projection-1d.test.mjs`、`archive-relations-1d.test.mjs` | 只读 v4/v5/v6、路径与链接边界、分页、父关系与当前会话、同 reader 的 v1 水位、最终消息去重、权威块投影和按会话用量 |
 | `test/session-views-1d.test.mjs`、`archive-daemon-1d.test.mjs` | 快照切点、历史、RPC 追加游标、完整 SSE envelope / 重同步、迟到流、闭片段双证据、I/O 错误、认证和相关 HTTP 端点 |
 | `test/archive-verification-1d.test.mjs`、`archive-e2e-1d.test.mjs` | 可信前缀不被重复校验洗白、观察消息数与末消息、在线离线同证据、真实强杀三类块和规范诊断、正常最终内容去重、真实已释放写锁离线删除 |
-| `test/cli-archive-1d.test.mjs`、`test-home-1d.test.mjs` | 在线 / 离线 CLI、tail / resync / 正常 EOF 与续期、在线删除确认及显式离线维护、删除锁与路径拒绝、四用户目录隔离正负控 |
+| `test/cli-archive-1d.test.mjs`、`test-home-1d.test.mjs` | 在线 / 离线 CLI、tail / resync / 正常 EOF 与续期、在线删除及显式离线维护、删除锁与路径拒绝、四用户目录隔离正负控 |
 | `test/session-persistence-1d.test.mjs` | 真实单槽队列 tail 等待与启动重同步、ENOSPC/EIO 部分写入重试、新 reader 精确一次、提交中子进程退出与临时文件隔离 |
-| `test/archive-security-1d.test.mjs` | 在线强制签名删除、版本与执行前复核、异步确认、任务控制和归档屏障、会话 ACL 与批量 verify 分页 |
-| `test/security-core.test.mjs` | JCS 与 P-256 验签、挑战绑定、重放拒绝、同步事务与回滚、异步 nonce 消费及重启 failed、TOFU / reTOFU、设备撤销与重置、离线锁、持久警告、严格设置与审计脱敏、v4→v5 WAL 一致性备份和 DDL 回滚 |
-| `test/security-http-1c.test.mjs` | 真实 daemon / HTTP / CLI 的设备签名答复、host.key 与伪造身份不能冒充用户、幂等结果随确认更新、参数和 revision 变化拒绝、租约接管、在线签名关闭与终端离线关闭 / 重启 / 直接答复 / 重新开启的闭环；不依赖浏览器界面 |
-| `test/task-security-1c.test.mjs` | main / child / host 资源矩阵、提问 ACL 与证明、可达召集人显式接管及 none 通路、接管边界 / 排队复核 / task_busy / outbox 回滚与重投、祖先替换保留接管；共享日授予与增额差额、settings 优先级和计数口径、整子树预算暂停与尾量去重、同代逐次暂停事件及分别确认、回滚立即重试、单名额与回收后的上级唤醒、quota 自动恢复门禁、逐项显式恢复及重启账本 |
+| `test/archive-security-1d.test.mjs` | host 在线删除及审计、主 Agent 被拒（`user_required`）、版本与执行前复核、任务控制和归档屏障、会话 ACL 与批量 verify 分页 |
+| `test/security-core.test.mjs` | JCS、严格设置、磁盘预算配置导入与警告、确认知悉的 revision、审计、迁移的一致性备份和 DDL 回滚 |
+| `test/security-http-1c.test.mjs` | 真实 daemon / HTTP / CLI：host 以用户身份答复、取消、接管和修改设置并写审计，主 Agent 与子代理的 token 和伪造身份字段不能做用户级操作，已删除的端点返回 404，幂等与 revision 冲突 |
+| `test/legacy-db-upgrade.test.mjs` | 用 `ccdc301` 的 daemon 生成的 v7 数据库（`test/fixtures/legacy-db/`，生成脚本同目录）升级到 v8：启动正常，遗留待确认结束并写审计、不执行，等待确认的幂等操作重放得 409，再次启动不重复迁移 |
+| `test/task-security-1c.test.mjs` | main / child / host 资源矩阵、提问 ACL 与答复来源、可达召集人显式接管、host 超封顶授予与 Agent 封顶拒绝、接管边界 / 排队复核 / task_busy / outbox 回滚与重投、祖先替换保留接管；共享日授予与增额差额、settings 优先级和计数口径、整子树预算暂停与尾量去重、同代逐次暂停事件及分别确认、回滚立即重试、单名额与回收后的上级唤醒、quota 自动恢复门禁、逐项显式恢复及重启账本 |
 | `test/task-1b.test.mjs` | generation、幂等 steer / answer、送达追踪、中断旧代结果与用量、D14 七项规则、失败与额度通知唤醒、静默投递、直接停止孙任务、恢复后的提问路由及迁移提问的 revision 递增、父提交 worktree、回收、看门狗、配置及 v2 旧库至当前版本迁移 |
 | `test/task-d15.test.mjs`、`driver-d15.test.mjs`、`d15-e2e.test.mjs` | 子代理标记、skill 白名单与只读授权、同项目双主会话的提问路由、任务 / 代 / 树用量及 stop / interrupt 收尾记账、静默终态唤醒与未知重置时间提示的持久化恢复、相同重置时间下同代多次暂停通知、额度暂停与通知 / 自动恢复、v3 旧库备份和迁移回滚；真实 pi 的本地 429 与 skill 加载 |
 | `test/cache-warming-e2e.test.mjs` | 真实 pi 使用 `cacheWarming: "idle"`（pi 1.5.1 起的默认值），假 Provider 声明 11 秒缓存寿命：agent 运行期间的预热请求按 `cache-warm:<条目 ID>` 记入逐请求用量和预算、不更新 `contextTokens`；受管会话空闲后不再发预热请求。`extension-hooks.test.mjs`、`harness-pi.test.mjs`、`driver-d15.test.mjs`、`task-d15.test.mjs` 分别覆盖空闲判断、预热用量转换、驱动去重和任务层入账 |
@@ -191,7 +190,7 @@ shutdown 默认排空，超时后保留 daemon；force 中断并清理运行。�
 | `test/extension-client.test.mjs`、`extension-wire.test.mjs` | 双向认证、协议与发现记录故障，Windows 原子发布重试 |
 | `test/cli.test.mjs`、`protocol-cli.test.mjs` | 独立 CLI 进程、单实例复用、参数和协议 |
 | `test/changes-s2.test.mjs`、`pane-daemon-s2.test.mjs` | daemon 重启与变更流 reset、原子热快照、按父分页、持续鉴权和背压；真实 HTTP 插件树重新收敛 |
-| `test/pane-*-s2.test.mjs`、`pane-api-vendor.test.mjs` | 插件在线/离线映射、动态动作、持久表单、确认与横幅、重启幂等和生命周期；详细映射见 [pane-plugin.md](pane-plugin.md#测试) |
+| `test/pane-*-s2.test.mjs`、`pane-api-vendor.test.mjs` | 插件在线/离线映射、动态动作、持久表单、安全横幅、重启幂等和生命周期；详细映射见 [pane-plugin.md](pane-plugin.md#测试) |
 | `test/pane-browser-m3.test.mjs` | 真实 Chrome 中的 pi-pane 插件界面与真实 daemon 联调，见下文“pane 浏览器联调” |
 
 ### pane 浏览器联调
@@ -216,7 +215,7 @@ AGORA_PANE_DIR=<pi-pane 目录的绝对路径> node --test --test-concurrency=1 
 
 - 未设置 `AGORA_PANE_DIR` 时跳过整个文件；设置 `AGORA_TEST_REQUIRE_PANE=1` 时，未设置或缺少构建产物（服务端、前端 dist、playwright-core）直接失败。
 - Chrome 的定位沿用 pi-pane 的规则：`CHROME_PATH`、`CHROME_BIN` 或三平台的常见安装路径；`PANE_TEST_REQUIRE_CHROME=1` 时找不到 Chrome 即失败。`PANE_SCREENSHOTS=<目录>` 保存失败用例的截图。
-- 文件约需四分钟，其中在场确认超时用例等待 pi-pane 的 120 秒确认期限。用例会重启 daemon 和 pi-pane，同一台机器上不要并行运行其他 Chrome 端到端测试。
+- 用例会重启 daemon 和 pi-pane，同一台机器上不要并行运行其他 Chrome 端到端测试。
 - 变更流过期用例写入十万条占位变更，再以八天后的时间调用 daemon 的 `pruneChanges`，使浏览器持有的游标落到保留范围之外；其余用例不调整时钟或数据库内容。
 
 CI 在 Windows、macOS、Linux auto / snapshot 四个组合上，分别安装已测名单中最旧和最新的 pi 版本执行 npm test（见下文“pi 版本”），每个版本四个任务。测试任务在可复用的 `.github/workflows/test.yml` 中，`ci.yml` 和定时跟踪都调用它。每个任务先检出并构建固定提交的 pi-pane，用它比对协议副本，再以 `AGORA_PANE_DIR`、`AGORA_TEST_REQUIRE_PANE=1` 和 `PANE_TEST_REQUIRE_CHROME=1` 运行 npm test，使浏览器联调不能被跳过；并通过 `HOSTKIT_TEST_PI_VERSION` 断言测试实际使用的 pi 版本。Linux auto 要求真实 cgroup 可用。Windows 完整测试后额外重复 shell 后代退出核对十次；每次在停止报告返回后立即查询独立 oracle 的已知身份，保留完整 StopReport 和单次观测诊断，不设置额外观察窗口，也不补杀。driver-faults 在 Windows 与 Linux 隔离 worker 中均断言单次核对、失败保锁及显式重试不重放底层停止。
@@ -245,7 +244,7 @@ macOS 完整测试后额外执行 25 次“忽略 abort 的 provider”真实用
 - 存档附属 JSONL 单行和单个诊断文件读取上限为 8 MiB；超出明确报错，原始文件保留。显式删除的安全扫描最多 20000 个目录项目，包含链接、未知写者或缺失释放证据时拒绝。
 - 可选 MCP / 扩展白名单和 saved 项目信任推迟至 #10。生产保持 `-ne --no-mcp --no-approve`，不引入 SDK，隔离前提见 [security.md](security.md#可选扩展与-mcp-的隔离边界)。
 - 异步 worktree 创建成功后，若并发预算增额使最终授予复核失败，可能遗留未登记资源；资源补偿机制跟踪于 [#15](https://github.com/PosvdM/pi-agora/issues/15)。最终预算复核仍失败关闭，不放松账本检查。
-- 浏览器配对与确认界面在切片 2；1c 的签名器测试不等同于浏览器验收。仅使用终端时可离线关闭保护，并接受无法区分用户与 Agent 的风险；在线存档删除仍强制设备签名，无可用签名设备时须停 daemon 后显式离线维护。
+- agora 不区分用户本人和能运行 `agora` 命令或读到 `host.key` 的进程，见 [security.md](security.md#剩余风险)。
 - 任务预算是请求结束后检查的软上限；停止尾量如实记账，不能保证精确限制 token。本文测试表仅列验收入口，不代表本轮全量测试或三平台验收已通过。
 - Git 最低设计版本为 2.34；1b 本机实际测试版本为 2.53.0.windows.2，旧版 2.34 的 P0 证据不等同于本轮重测。lazy-fetch 回归另行移除 `GIT_NO_LAZY_FETCH`，验证兼容旧版的协议防线。真实 TTY pager 由 Linux/macOS 的 Python PTY 执行；Windows 无 POSIX PTY 时说明原因跳过，固定 `--no-pager` argv 仍有独立回归。
 - 未做真实断电、PID 复用、机器重启、网络文件系统或 macOS 大小写敏感卷的破坏性实测。
