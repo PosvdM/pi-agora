@@ -217,9 +217,9 @@ export function createActions(runtime: PluginRuntime, execute: ExecuteOperation)
         integer(entry.expiresAt, "请求过期时间");
         if (entry.operation !== undefined) {
           const op = object(entry.operation, "存储的 HTTP 快照");
-          // actAsUser 是旧版本写入的快照字段，已不再使用，读取时接受并忽略。
+          // actAsUser 是旧版本写入的快照字段，只出现在 recover、takeover 快照里；读取时核对后忽略。
           keys(op, ["method", "path", "body", "actAsUser"], "存储的 HTTP 快照");
-          if (op.method !== "POST" || typeof op.path !== "string" || !/^\/tasks(?:\/tk_[A-Za-z0-9_-]+\/(?:steer|stop|cleanup|recover|takeover))?$/.test(op.path) || (op.actAsUser !== undefined && op.actAsUser !== true)) throw new ActionStoreError();
+          if (op.method !== "POST" || typeof op.path !== "string" || !/^\/tasks(?:\/tk_[A-Za-z0-9_-]+\/(?:steer|stop|cleanup|recover|takeover))?$/.test(op.path) || (op.actAsUser !== undefined && (op.actAsUser !== true || !/\/(?:recover|takeover)$/.test(op.path)))) throw new ActionStoreError();
           delete op.actAsUser;
           const body = object(op.body, "存储的 HTTP 参数");
           if (op.path === "/tasks") {
@@ -344,7 +344,7 @@ export function createActions(runtime: PluginRuntime, execute: ExecuteOperation)
     const form: FormSpec = {
       id, source: "agora", revision: (old?.record.form.revision ?? 0) + 1,
       title: replace ? "替换任务执行者" : catalog.find(item => item.id === `agora.task.${action}`)!.title,
-      ...(action === "takeover" ? { description: "接管后原 Agent 将不能再管理该任务及子树；任务管理权限转交给用户，相关待答复请求可能转交给用户。提交后仍须完成用户确认或设备签名。" } : {}),
+      ...(action === "takeover" ? { description: "接管后原 Agent 将不能再管理该任务及子树；任务管理权限转交给用户，相关待答复请求可能转交给用户。提交后直接生效。" } : {}),
       createdAt: old?.record.form.createdAt ?? new Date().toISOString(),
       fields, submitLabel: "提交", ...(state.nodeId ? { nodeId: state.nodeId } : {}),
     };
