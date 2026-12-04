@@ -1,1 +1,2 @@
 packages/pane-plugin/vendor/plugin-api/** -text
+*.db binary
