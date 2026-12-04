@@ -51,9 +51,12 @@ function excludedBy(extension: UserExtension, entries: readonly string[]): strin
   return undefined;
 }
 
-/** 扩展文件所在包的 package.json 名称：从文件所在目录向上找最近的 package.json。 */
+/**
+ * 扩展文件所在包的 package.json 名称：从文件真实路径所在的目录向上找最近的 package.json。
+ * 用户设置可以经符号链接引用另一处检出的文件，按链接所在目录查找会找不到真正的包。
+ */
 function packageName(file: string): string | undefined {
-  let directory = path.dirname(file);
+  let directory = path.dirname(realPathOrPending(path.resolve(file)));
   for (;;) {
     try { return (JSON.parse(readFileSync(path.join(directory, "package.json"), "utf8")) as { name?: unknown }).name as string | undefined; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined; }
@@ -88,25 +91,31 @@ export function selectExtensions(extensions: readonly UserExtension[], options: 
   return result;
 }
 
-function parseWorkerOutput(stdout: string): UserExtension[] {
-  const value = JSON.parse(stdout.trim()) as { extensions?: unknown };
-  if (!Array.isArray(value.extensions)) throw new Error("解析结果格式无法识别");
-  return value.extensions.map((item) => {
+/** worker 的解析结果：要考虑的扩展，以及用户设置里未安装（或版本不符）的包来源。 */
+export interface ResolvedUserExtensions { extensions: UserExtension[]; missing: string[] }
+
+function parseWorkerOutput(stdout: string): ResolvedUserExtensions {
+  const value = JSON.parse(stdout.trim()) as { extensions?: unknown; missing?: unknown };
+  if (!Array.isArray(value.extensions) || !Array.isArray(value.missing) || !value.missing.every((item) => typeof item === "string")) {
+    throw new Error("解析结果格式无法识别");
+  }
+  return { missing: value.missing as string[], extensions: value.extensions.map((item) => {
     const extension = item as Record<string, unknown>;
     if (typeof extension.path !== "string" || !extension.path || typeof extension.source !== "string" ||
         !(extension.path.startsWith("builtin:") || path.isAbsolute(extension.path))) throw new Error("解析结果中的扩展路径或来源无法识别");
     return { path: extension.path, source: extension.source, scope: String(extension.scope ?? ""), origin: String(extension.origin ?? ""),
       ...(typeof extension.packageRoot === "string" ? { packageRoot: extension.packageRoot } : {}) };
-  });
+  }) };
 }
 
 /**
- * 用 pi 自己的解析器取得用户配置的扩展。在短命子进程中运行，环境与将要拉起的 pi 相同（决定用户 agent 目录），
- * 另加 `PI_OFFLINE=1`。失败时抛出说明原因的错误。
+ * 用 pi 自己的解析器取得用户配置的扩展。在短命子进程中运行，环境与将要拉起的 pi 相同：决定用户 agent 目录，
+ * 也决定 pi 是否处于离线模式，worker 和子进程对缺失的包看法一致。worker 不安装缺失的包，只在 `missing` 中报告。
+ * 失败时（包括用户设置读取或解析出错）抛出说明原因的错误。
  */
-export function resolveUserExtensions(packageDir: string, cwd: string, env: Record<string, string>): Promise<UserExtension[]> {
+export function resolveUserExtensions(packageDir: string, cwd: string, env: Record<string, string>): Promise<ResolvedUserExtensions> {
   return new Promise((resolve, reject) => {
-    execFile(process.execPath, [WORKER, packageDir, cwd], { cwd, env: { ...env, PI_OFFLINE: "1" }, timeout: WORKER_TIMEOUT_MS,
+    execFile(process.execPath, [WORKER, packageDir, cwd], { cwd, env, timeout: WORKER_TIMEOUT_MS,
       windowsHide: true, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" }, (error, stdout, stderr) => {
       if (error) {
         reject(new Error(error.killed ? `超过 ${WORKER_TIMEOUT_MS / 1000} 秒` : stderrExcerpt(stderr || error.message, 500) || "子进程异常退出"));

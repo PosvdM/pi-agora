@@ -152,12 +152,16 @@ export default function agoraExtension(pi: PiExtensionApi): void {
     const response = await client.request<{ items: Notice[] }>('GET', `/v1/inbox?wait=${wait}`, undefined, { signal: r.controller.signal });
     if (!current(r) || client !== r.client) return 0;
     if (!response || !Array.isArray(response.items)) throw new Error('agora 通知响应无效');
-    await delivery.accept(response.items);
+    await delivery.accept(response.items, { defer: true });
     return response.items.length;
   }
+  /** 取到空页为止，再把各页的通知作为一批投递：积压跨过每页 200 条的上限时也只唤醒一次。 */
   async function drain(r: SessionRuntime, wait: number): Promise<void> {
-    let count = await poll(r, wait);
-    while (current(r) && count > 0) count = await poll(r, 0);
+    const delivery = r.delivery;
+    try {
+      let count = await poll(r, wait);
+      while (current(r) && count > 0) count = await poll(r, 0);
+    } finally { await delivery?.deliverPending().catch(() => {}); }
   }
   async function pollLoop(r: SessionRuntime): Promise<void> {
     while (current(r)) {

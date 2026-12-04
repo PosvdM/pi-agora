@@ -65,17 +65,16 @@ export async function persistedNotices(file: string, wanted: SessionEntry[]): Pr
 
 /**
  * 通知是否需要唤醒收件人的 agent：
- * - 收件人已经用 status 或 result 看到结果的通知（`processed`）不唤醒。等待下级的父任务只等未结束的下级，
+ * - 直接召集人已经用 status 或 result 看到结果的通知（`processed`）不唤醒。等待下级的父任务只等未结束的下级，
  *   它们的通知不会已处理。
- * - `triggerTurn: true` 唤醒（daemon 给 `notify: wake` 的终态通知和等待下级的父任务设置）。
  * - 警告类通知（kind 以 `:warning` 结尾）不单独唤醒，随下一次投递或下一轮进入上下文。
+ * - `triggerTurn: true` 唤醒（daemon 给 `notify: wake` 的终态通知和等待下级的父任务设置）。
  * - 其余按任务的 `notify`：`silent` 不唤醒，`wake` 唤醒。
  */
 export function noticeWakes(notice: Notice): boolean {
   const p = notice.payload;
-  if (notice.processed === true) return false;
+  if (notice.processed === true || notice.kind.endsWith(':warning')) return false;
   if (p.triggerTurn === true) return true;
-  if (notice.kind.endsWith(':warning')) return false;
   return p.notify !== 'silent' && p.silent !== true;
 }
 function noticeContent(notice: Notice): string {
@@ -171,7 +170,13 @@ export class NoticeDelivery {
       }
     });
   }
-  accept(items: Notice[]): Promise<void> {
+  /** 收件箱一次收取（可能跨好几页）结束时调用：把 `accept(items, { defer: true })` 收下的通知作为一批投递，agent 忙时仍留在队列里。 */
+  deliverPending(): Promise<void> { return this.serialize(async () => this.flush()); }
+  /**
+   * 接收收件箱的一页通知。`defer` 为 true 时只放进队列，等调用方取完所有页后用 `deliverPending` 一起投递，
+   * 这样跨页的积压也只唤醒一次。
+   */
+  accept(items: Notice[], options: { defer?: boolean } = {}): Promise<void> {
     return this.serialize(async () => {
       for (const notice of items) {
         if (this.closed) return;
@@ -186,7 +191,7 @@ export class NoticeDelivery {
         // 同一通知重发时用新的内容，例如已经标为 processed。
         this.queued.set(key, notice);
       }
-      this.flush();
+      if (!options.defer) this.flush();
       await this.confirmEntries();
     });
   }

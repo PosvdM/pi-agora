@@ -7,7 +7,7 @@ import path from "node:path";
 export async function fakeExtensionResolver(packageDir, extensions = []) {
   await mkdir(path.join(packageDir, "dist", "core"), { recursive: true });
   await writeFile(path.join(packageDir, "dist", "config.js"), "export function getAgentDir() { return process.cwd(); }\n");
-  await writeFile(path.join(packageDir, "dist", "core", "settings-manager.js"), "export class SettingsManager { static create() { return {}; } }\n");
+  await writeFile(path.join(packageDir, "dist", "core", "settings-manager.js"), "export class SettingsManager { static create() { return { drainErrors() { return []; } }; } }\n");
   await writeFile(path.join(packageDir, "dist", "core", "package-manager.js"),
     `export class DefaultPackageManager { async resolve() { return { extensions: ${JSON.stringify(extensions)} }; } }\n`);
 }

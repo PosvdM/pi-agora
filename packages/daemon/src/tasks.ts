@@ -262,7 +262,7 @@ export class TaskManager {
     this.store.run("UPDATE agora_sessions SET archive_error=?,archive_state='suspect',revision=revision+1 WHERE id=?", message.slice(0, 2000), sessionId);
     this.store.change("session", sessionId);
     const session = this.store.session(sessionId);
-    for (const recipient of new Set([session.convener_id, "user"])) if (recipient) this.store.notice(recipient, `archive:${sessionId}:verification-error:${recipient}`, "archive:warning", { agoraSessionId: sessionId, ...archiveNoticeTarget(this.store, session.task_id), archiveState: "suspect", summary: "存档校验未完成，请查看诊断", diagnostic: message.slice(0, 2000) });
+    for (const recipient of new Set([session.convener_id, "user"])) if (recipient) this.store.notice(recipient, `archive:${sessionId}:verification-error:${recipient}`, "archive:warning", { agoraSessionId: sessionId, ...archiveNoticeTarget(this.store, session.task_id, sessionId), archiveState: "suspect", summary: "存档校验未完成，请查看诊断", diagnostic: message.slice(0, 2000) });
   }
   private checkArchive(sessionId: string, endedRun?: { runId: string; reason: string }): void {
     const check = (async () => {
@@ -279,7 +279,8 @@ export class TaskManager {
     const parent = this.store.get<TaskRow>("SELECT t.* FROM tasks t JOIN agora_sessions s ON s.id=t.agora_session_id WHERE s.principal_id=?", task.convener_id);
     // 等待下级的父任务必须进入真实回合；其余静默消息只投递。
     if (notify === "silent" && parent?.status !== "waiting_children") return;
-    this.store.run("UPDATE outbox SET payload=json_set(payload,'$.triggerTurn',json('true')) WHERE recipient_id=? AND acked_at IS NULL AND json_extract(payload,'$.taskId')=? AND json_extract(payload,'$.generation')=?", task.convener_id, task.id, task.generation);
+    // 警告类通知（如存档警告）也带 taskId 和 generation，但不需要召集人采取行动，不跟着终态通知唤醒。
+    this.store.run("UPDATE outbox SET payload=json_set(payload,'$.triggerTurn',json('true')) WHERE recipient_id=? AND acked_at IS NULL AND kind NOT LIKE '%:warning' AND json_extract(payload,'$.taskId')=? AND json_extract(payload,'$.generation')=?", task.convener_id, task.id, task.generation);
     this.wake(task.convener_id);
   }
   private releaseSlot(runtime: Runtime): void {
@@ -661,7 +662,8 @@ export class TaskManager {
     if (!Number.isSafeInteger(gen) || gen < 1) invalid("代数无效");
     const row = this.store.get<{ status: string; result_text: string | null; usage: string | null; agora_session_id: string | null }>("SELECT status,result_text,usage,agora_session_id FROM task_generations WHERE task_id=? AND generation=?", taskId, gen);
     if (!row) throw new AgoraError(404, "not_found", "任务代数不存在");
-    if (["completed", "failed", "interrupted"].includes(row.status)) this.markTerminalNoticesProcessed(task.convener_id, taskId, gen);
+    // 只有直接召集人自己查到终态才算看过结果；上层或宿主读取不影响召集人的唤醒。
+    if (TERMINAL.includes(row.status) && conn.principalId === task.convener_id) this.markTerminalNoticesProcessed(task.convener_id, taskId, gen);
     return { taskId, budget: this.budgets.view(task), agoraSessionId: row.agora_session_id ?? task.agora_session_id, generation: gen, status: row.status, resultText: row.result_text, usage: { ...(row.usage ? JSON.parse(row.usage) : {}), ...this.store.usage(taskId) }, generationUsage: this.store.usage(taskId, false, gen), treeUsage: this.store.usage(taskId, true), worktree: this.worktrees.get(taskId) };
   }
   /** 把召集人收到的、这个任务这一代的任务通知标为业务已处理（processed_at）。收件箱把它报为 processed，扩展据此不单独唤醒。 */

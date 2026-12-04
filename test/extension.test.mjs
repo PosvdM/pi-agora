@@ -225,7 +225,7 @@ test('只有警告、静默或已处理的通知时不唤醒；警告带任务�
   assert.equal(f.sends.some(send => send.options.triggerTurn), false);
   assert.match(f.sends[0].message.content, /任务：tk_warn；generation：2；.*状态：missing/);
   assert.equal(noticeWakes(warning), false);
-  assert.equal(noticeWakes({ ...warning, payload: { ...warning.payload, triggerTurn: true } }), true, 'daemon 要求启动回合时总是唤醒');
+  assert.equal(noticeWakes({ ...warning, payload: { ...warning.payload, triggerTurn: true } }), false, '警告带了 triggerTurn 也不单独唤醒');
   assert.equal(noticeWakes(wakeNotice('x')), true);
   assert.equal(noticeWakes(wakeNotice('x', { processed: true })), false, 'daemon 设了 triggerTurn，召集人已看到结果时也不唤醒');
   assert.equal(noticeWakes(f.notice), false);
@@ -240,4 +240,13 @@ test('排队中的通知重新取到时用新内容：召集人已查到结果�
   await f.delivery.deliverQueued();
   assert.equal(f.sends.length, 1);
   assert.equal(f.sends[0].options.triggerTurn, false);
+});
+
+test('跨页收取时先只入队，取完后一起投递，只唤醒一次', async t => {
+  const f = await fixture(t);
+  await f.delivery.accept([wakeNotice('p1')], { defer: true });
+  await f.delivery.accept([wakeNotice('p2')], { defer: true });
+  assert.equal(f.sends.length, 0, '空闲时也等取完再投递');
+  await f.delivery.deliverPending();
+  assert.deepEqual(f.sends.map(send => send.options.triggerTurn), [false, true]);
 });

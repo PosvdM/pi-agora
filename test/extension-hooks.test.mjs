@@ -374,15 +374,20 @@ test('450条通知分批排空，复投相同key不重复注入或叫醒', async
   assert.equal(sends.length, 450);
   assert.equal(new Set(sends.map(send => send.message.details.dedupeKey)).size, 450);
   const inboxCalls = f.wire.calls.filter(call => call.path.startsWith('/v1/inbox'));
-  // 同一批收到的通知只有最后一条带 triggerTurn，每批最多唤醒一次。
-  const wakes = sends.filter(send => send.options.triggerTurn).length;
-  assert.ok(wakes >= 1 && wakes < inboxCalls.length, `唤醒 ${wakes} 次`);
+  // 一次收取跨了好几页，也作为一批投递：只有最后一条带 triggerTurn。
+  assert.equal(sends.filter(send => send.options.triggerTurn).length, 1);
   assert.equal(sends.at(-1).options.triggerTurn, true);
   assert.ok(inboxCalls.length >= 6, '非空批次后继续获取，直至空批');
   f.wire.state.inboxItems.push(...notices);
   await f.handlers.get('agent_settled')({}, f.ctx);
   assert.equal(f.wire.state.inboxItems.length, 0);
   assert.equal(sends.length, 450);
+  // agent_settled 时积压跨页的新通知同样只唤醒一次。
+  const fresh = notices.map(notice => ({ ...notice, noticeId: `fresh-${notice.noticeId}`, dedupeKey: `fresh:${notice.dedupeKey}` }));
+  f.wire.state.inboxItems.push(...fresh);
+  await f.handlers.get('agent_settled')({}, f.ctx);
+  assert.equal(sends.length, 900);
+  assert.equal(sends.slice(450).filter(send => send.options.triggerTurn).length, 1);
 });
 
 test('fatal诊断、界面或shutdown抛错时tool_call仍返回block', async t => {

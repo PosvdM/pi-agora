@@ -16,11 +16,14 @@ interface VerifiedSession {
   pi_session_id: string | null;
 }
 
-/** 存档警告带上任务定位信息：会话属于任务时加 taskId 和任务当前的 generation。 */
-export function archiveNoticeTarget(store: Store, taskId: string | null): { taskId?: string; generation?: number } {
+/**
+ * 存档警告带上任务定位信息：会话属于任务时加 taskId，以及使用这个会话的最后一代的 generation。
+ * 任务经 recover reopen 或 replace 进入新一代时换用新会话，历史会话的警告不能指向新一代；找不到对应的代时不带 generation。
+ */
+export function archiveNoticeTarget(store: Store, taskId: string | null, sessionId: string): { taskId?: string; generation?: number } {
   if (!taskId) return {};
-  const task = store.get<{ generation: number }>("SELECT generation FROM tasks WHERE id=?", taskId);
-  return task ? { taskId, generation: task.generation } : { taskId };
+  const row = store.get<{ generation: number | null }>("SELECT MAX(generation) AS generation FROM task_generations WHERE task_id=? AND agora_session_id=?", taskId, sessionId);
+  return row?.generation ? { taskId, generation: row.generation } : { taskId };
 }
 
 export class ArchiveVerifier {
@@ -64,7 +67,7 @@ export class ArchiveVerifier {
       // pi 会话 ID 在运行通过就绪核对时入库。没有它说明没有一次运行就绪，会话文件本来就可能不存在，不发“存档缺失”。
       const neverStarted = result.state === "missing" && !session.pi_session_id;
       if (["suspect", "missing"].includes(result.state) && !neverStarted) {
-        const payload = { agoraSessionId: sessionId, ...archiveNoticeTarget(this.store, session.task_id), nodeId: `agora:session:${sessionId}`, archiveState: result.state, summary: result.state === "missing" ? "会话存档缺失，请核对存储目录" : "会话存档未通过完整性校验，请核对诊断", diagnostics: result.diagnostics };
+        const payload = { agoraSessionId: sessionId, ...archiveNoticeTarget(this.store, session.task_id, sessionId), nodeId: `agora:session:${sessionId}`, archiveState: result.state, summary: result.state === "missing" ? "会话存档缺失，请核对存储目录" : "会话存档未通过完整性校验，请核对诊断", diagnostics: result.diagnostics };
         const dedupe = `archive:${sessionId}:${result.state}:${result.hash ?? "missing"}`;
         for (const recipient of new Set([session.convener_id, "user"])) if (recipient) this.store.notice(recipient, `${dedupe}:${recipient}`, "archive:warning", payload);
       }

@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { DEFAULT_EXCLUDED_EXTENSIONS, resolveUserExtensions, selectExtensions, validExclusion } from '../packages/daemon/dist/harness/pi/extensions.js';
 import { stderrExcerpt } from '../packages/daemon/dist/stderr.js';
@@ -64,6 +64,25 @@ test('扩展集合：用户设置里的 agora 扩展不再加载；另一份 ago
   assert.ok(result.warnings[0].includes(other));
 });
 
+test('扩展集合：经符号链接引用的另一份 agora 按真实路径判断所在的包，同样跳过', async t => {
+  const root = await scratch(t);
+  const agora = path.join(root, 'daemon-agora', 'dist', 'index.js');
+  const other = path.join(root, 'old-agora', 'dist', 'index.js');
+  await mkdir(path.dirname(agora), { recursive: true });
+  await mkdir(path.dirname(other), { recursive: true });
+  await writeFile(agora, 'export default function () {}\n');
+  await writeFile(other, 'export default function () {}\n');
+  await writeFile(path.join(root, 'old-agora', 'package.json'), JSON.stringify({ name: '@pi-agora/extension', version: '0.0.1' }));
+  // 链接所在的目录及其上级都没有 agora 的 package.json；Windows 用目录联接，不需要管理员权限。
+  await mkdir(path.join(root, 'links'), { recursive: true });
+  await symlink(path.dirname(other), path.join(root, 'links', 'agora'), process.platform === 'win32' ? 'junction' : 'dir');
+  const linked = path.join(root, 'links', 'agora', 'index.js');
+  const result = selectExtensions([user(linked)], { agoraPath: agora, excluded: [] });
+  assert.deepEqual(result.paths, []);
+  assert.equal(result.warnings.length, 1);
+  assert.ok(result.warnings[0].includes(linked));
+});
+
 test('排除名单配置：只接受包来源或绝对路径；daemon 配置校验', async t => {
   for (const entry of ['npm:pi-web-ui', 'git:github.com/a/b', 'https://example.com/x.git', path.resolve('ext')]) assert.equal(validExclusion(entry), true, entry);
   for (const entry of ['', '  ', 'pi-web-ui', './ext', 'ext/index.ts', 1, null]) assert.equal(validExclusion(entry), false, String(entry));
@@ -105,7 +124,7 @@ export default function (pi) {
 }
 `;
 
-test('真实 pi 解析器：用户设置的扩展和包、agent 目录自动发现的扩展进入集合，项目设置和项目扩展不进入，缺失的包跳过', { timeout: 60_000 }, async t => {
+test('真实 pi 解析器：用户设置的扩展和包、agent 目录自动发现的扩展进入集合，项目设置和项目扩展不进入；离线时缺失的包既不安装也不报告', { timeout: 60_000 }, async t => {
   const f = await piFixture();
   t.after(() => f.cleanup());
   const userExtension = path.join(f.root, 'user-ext', 'index.ts');
@@ -122,7 +141,9 @@ test('真实 pi 解析器：用户设置的扩展和包、agent 目录自动发�
     extensions: [userExtension], packages: [localPackage, 'npm:agora-test-package-that-does-not-exist'] }));
   // 项目被信任也不读项目设置：子会话以 --no-approve 运行。
   await writeFile(path.join(f.agentDir, 'trust.json'), JSON.stringify({ [f.cwd]: true }));
-  const resolved = await resolveUserExtensions(f.install.packageDir, f.cwd, f.env);
+  // 现场的环境带 PI_OFFLINE=1：pi 离线时不为缺失的包调用 onMissing，子进程同样不会安装。
+  const { extensions: resolved, missing } = await resolveUserExtensions(f.install.packageDir, f.cwd, f.env);
+  assert.deepEqual(missing, []);
   const paths = await Promise.all(resolved.map(item => realpath(item.path)));
   for (const expected of [userExtension, path.join(localPackage, 'extensions', 'index.ts'), path.join(f.agentDir, 'extensions', 'auto.ts')]) {
     assert.ok(paths.includes(await realpath(expected)), `${expected} 应在集合中：${JSON.stringify(resolved)}`);
@@ -165,6 +186,37 @@ test('真实 pi 驱动：用户扩展的命令通过核对，排除名单生效�
     assert.ok(diagnostics.extensions.excluded[0].startsWith(excludedExtension));
     assert.ok(diagnostics.warnings.some(item => item.includes(otherAgora) && /只加载后者/.test(item)));
   } finally { await handle.stop(FAST_STOP).catch(() => {}); }
+});
+
+test('真实 pi 解析器：用户设置读取出错时失败，不按空设置继续；驱动拒绝拉起', { timeout: 60_000 }, async t => {
+  const f = await piFixture();
+  t.after(() => f.cleanup());
+  await writeFile(path.join(f.agentDir, 'settings.json'), '{ "packages": [ 语法错误');
+  await assert.rejects(resolveUserExtensions(f.install.packageDir, f.cwd, f.env), /用户设置无法读取/);
+  const driver = new RpcSubprocessDriver({ home: path.join(f.root, 'agora'), piPath: f.install.packageDir, extensionPath: driverExtension,
+    extraExtensions: [providerPath], env: f.env, containment, stopOptions: FAST_STOP });
+  await assert.rejects(driver.start({ agoraSessionId: 'session', runId: 'run', instanceId: 'bad-settings', cwd: f.cwd, model: 'p0-fake/scripted',
+    thinking: 'off', profile: 'explore', sessionFile: f.sessionPath('bad-settings'), env: f.env }),
+  error => error.code === 'EAGORA_EXTENSION_SET' && error.refusal === 'environment' && /用户设置无法读取/.test(error.message));
+});
+
+test('真实 pi：用户设置里有未安装的包时（包括排除名单里的）拒绝拉起，不让子会话安装', { timeout: 60_000 }, async t => {
+  const f = await piFixture();
+  t.after(() => f.cleanup());
+  const settings = JSON.parse(await readFile(path.join(f.agentDir, 'settings.json'), 'utf8'));
+  await writeFile(path.join(f.agentDir, 'settings.json'), JSON.stringify({ ...settings, packages: ['npm:agora-test-package-that-does-not-exist'] }));
+  // 不离线时 pi 会为缺失的包调用 onMissing，子进程会联网安装。worker 只记录，不安装。
+  const { PI_OFFLINE: _offline, ...online } = f.env;
+  const resolved = await resolveUserExtensions(f.install.packageDir, f.cwd, online);
+  assert.deepEqual(resolved.missing, ['npm:agora-test-package-that-does-not-exist']);
+  await assert.rejects(readFile(path.join(f.agentDir, 'npm', 'package.json')), { code: 'ENOENT' }, 'worker 没有安装');
+  for (const excludedExtensions of [undefined, ['npm:agora-test-package-that-does-not-exist']]) {
+    const driver = new RpcSubprocessDriver({ home: path.join(f.root, 'agora'), piPath: f.install.packageDir, extensionPath: driverExtension,
+      extraExtensions: [providerPath], excludedExtensions, env: online, containment, stopOptions: FAST_STOP });
+    await assert.rejects(driver.start({ agoraSessionId: 'session', runId: 'run', instanceId: 'missing', cwd: f.cwd, model: 'p0-fake/scripted',
+      thinking: 'off', profile: 'explore', sessionFile: f.sessionPath('missing'), env: online }),
+    error => error.code === 'EAGORA_EXTENSION_SET' && error.refusal === 'environment' && /尚未安装.*agora-test-package-that-does-not-exist/.test(error.message));
+  }
 });
 
 test('真实 pi 驱动：用户设置无法解析时拒绝拉起，不退回到只加载 agora', { timeout: 60_000 }, async t => {

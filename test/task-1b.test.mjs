@@ -540,7 +540,7 @@ test('配置文件约束子树与名额，非法配置拒绝启动；v3 迁移�
   assert.ok((await readdir(join(migration, 'backups'))).some(name => name.endsWith('.db')));
 });
 
-test('召集人用 status 查到终态后，收件箱把对应通知报为 processed 并立即重新可见；非召集人查询不影响', async t => {
+test('召集人用 status 查到终态后，收件箱把对应通知报为 processed 并立即重新可见', async t => {
   const f = await setup(t), main = await f.main(), task = await f.spawn(main);
   await f.settled(task, '已完成');
   const first = (await main.request('GET', '/v1/inbox')).items.filter(item => item.payload.taskId === task.taskId);
@@ -553,4 +553,48 @@ test('召集人用 status 查到终态后，收件箱把对应通知报为 proce
   assert.deepEqual(second.map(item => [item.noticeId, item.processed]), [[first[0].noticeId, true]]);
   const calls = await injectNotices(main, second);
   assert.equal(calls[0].options.triggerTurn, false, '已看到结果的终态通知不再唤醒');
+});
+
+test('只有直接召集人查结果才算看过：上层主代理读取孙任务的 result 或 status 不影响父任务的唤醒', async t => {
+  const f = await setup(t), main = await f.main(), parent = await f.spawn(main), p = await f.handle(parent);
+  const child = await f.spawn(p.client);
+  await f.settled(child, '孙任务完成');
+  // 主代理是上层，可以读取孙任务的结果和状态，但不是它的直接召集人。
+  assert.equal((await main.request('GET', `/v1/tasks/${child.taskId}/result`)).status, 'completed');
+  assert.equal((await main.request('GET', `/v1/tasks/${child.taskId}`)).status, 'completed');
+  const items = (await p.client.request('GET', '/v1/inbox')).items.filter(item => item.payload.taskId === child.taskId);
+  assert.deepEqual(items.map(item => [item.kind, item.processed]), [['task:completed', false]]);
+  assert.equal((await injectNotices(p.client, items))[0].options.triggerTurn, true, '父任务仍要被唤醒');
+  // 直接召集人自己读取 result 后才算看过。
+  await p.client.request('GET', `/v1/tasks/${child.taskId}/result`);
+  const again = (await p.client.request('GET', '/v1/inbox')).items.filter(item => item.payload.taskId === child.taskId);
+  assert.deepEqual(again.map(item => item.processed), [true]);
+});
+
+test('召集人用 result 查到 stopped 后，终态通知同样报为 processed、不再唤醒', async t => {
+  const f = await setup(t), main = await f.main(), task = await f.spawn(main, { notify: 'wake' });
+  await f.handle(task);
+  await main.request('POST', `/v1/tasks/${task.taskId}/stop`, {});
+  await until(() => f.daemon.store.task(task.taskId).status === 'stopped');
+  assert.equal((await main.request('GET', `/v1/tasks/${task.taskId}/result`)).status, 'stopped');
+  const items = (await main.request('GET', '/v1/inbox')).items.filter(item => item.payload.taskId === task.taskId);
+  assert.deepEqual(items.map(item => [item.kind, item.processed]), [['task:stopped', true]]);
+  assert.equal((await injectNotices(main, items))[0].options.triggerTurn, false);
+});
+
+test('终态通知要求唤醒时，同一任务同一代未确认的存档警告不跟着带 triggerTurn', async t => {
+  const f = await setup(t), main = await f.main(), task = await f.spawn(main, { notify: 'wake' });
+  const principal = f.daemon.store.get('SELECT convener_id FROM tasks WHERE id=?', task.taskId).convener_id;
+  // 同一代之前的一次存档校验留下的警告，召集人还没有确认。
+  f.daemon.store.notice(principal, `archive:test:${task.taskId}`, 'archive:warning', { agoraSessionId: task.agoraSessionId, taskId: task.taskId, generation: 1, archiveState: 'suspect', summary: '会话存档未通过完整性校验，请核对诊断' });
+  await f.settled(task, '已完成');
+  const items = (await main.request('GET', '/v1/inbox')).items.filter(item => item.payload.taskId === task.taskId);
+  const warning = items.find(item => item.kind === 'archive:warning'), terminal = items.find(item => item.kind === 'task:completed');
+  assert.equal(terminal.payload.triggerTurn, true);
+  assert.notEqual(warning.payload.triggerTurn, true);
+  // 召集人查到终态后，终态通知不再唤醒，警告也不会单独唤醒。
+  await main.request('GET', `/v1/tasks/${task.taskId}/result`);
+  const again = (await main.request('GET', '/v1/inbox')).items.filter(item => item.payload.taskId === task.taskId);
+  const calls = await injectNotices(main, again);
+  assert.equal(calls.some(call => call.options.triggerTurn), false);
 });

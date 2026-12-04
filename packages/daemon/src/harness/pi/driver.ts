@@ -367,12 +367,17 @@ export class RpcSubprocessDriver implements SessionDriver {
   /**
    * 按用户设置解析本次要加载的扩展，去掉排除名单和 agora 扩展。解析在取写锁、拉起进程之前，失败时按运行环境不满足拒绝，
    * 不退回到只加载 agora。解析子进程的环境与 pi 相同，但去掉启动凭证和 daemon 地址。
+   * 用户设置里有未安装或版本不符的包时也拒绝（包括排除名单里的包）：pi 在应用 `-ne` 之前就解析并安装用户设置里的全部包，
+   * 拉起子进程会联网安装它们。
    */
   private async extensionSet(pi: PiInstall, cwd: string, env: Record<string, string>): Promise<ExtensionSelection> {
     const workerEnv = Object.fromEntries(Object.entries(env).filter(([name]) => !["AGORA_LAUNCH_TICKET", "AGORA_URL"].includes(name.toUpperCase())));
     try {
       const resolved = await this.resolveExtensions(pi, cwd, workerEnv);
-      return selectExtensions(resolved, { agoraPath: this.options.extensionPath!, excluded: this.options.excludedExtensions ?? DEFAULT_EXCLUDED_EXTENSIONS });
+      if (resolved.missing.length) {
+        throw new Error(`用户设置中的包尚未安装或版本不符：${resolved.missing.join("、")}。子代理不安装包，请先启动一次 pi 主会话或运行 pi install 安装`);
+      }
+      return selectExtensions(resolved.extensions, { agoraPath: this.options.extensionPath!, excluded: this.options.excludedExtensions ?? DEFAULT_EXCLUDED_EXTENSIONS });
     } catch (error) {
       throw Object.assign(failure("EAGORA_EXTENSION_SET", `无法按用户设置解析 pi ${pi.version} 的扩展：${error instanceof Error ? error.message : String(error)}`.slice(0, 1000), "environment"), { cause: error });
     }
