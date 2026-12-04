@@ -217,13 +217,14 @@ test('任务当前会话切换后，历史result仍定位所属代数的会话',
   assert.equal((await main.request('GET', `/v1/tasks/${task.taskId}/result?generation=2`)).agoraSessionId, currentId);
 });
 
-test('HTTP 边界拒绝 Origin、错误协议、匿名、伪造用户身份与未实现权限', async t => {
+test('HTTP 边界拒绝 Origin、错误协议、匿名、未实现权限，Agora-Act-As 不改变身份', async t => {
   const f = await setup(t), cli = await f.client('host:cli');
   assert.equal((await http(f.daemon.url, undefined, 'GET', '/v1/health', undefined, { Origin: 'https://untrusted.example' })).status, 403);
   assert.equal((await http(f.daemon.url, undefined, 'GET', '/v1/health')).status, 200);
   assert.equal((await http(f.daemon.url, undefined, 'GET', '/v1/status')).status, 401);
   assert.equal((await http(f.daemon.url, cli.token, 'GET', '/v1/status', undefined, { 'Agora-Protocol': '999' })).status, 426);
-  assert.equal((await http(f.daemon.url, cli.token, 'GET', '/v1/status', undefined, { 'Agora-Act-As': 'user' })).status, 403);
+  // daemon 不读取 Agora-Act-As，请求按实际连接身份处理。
+  assert.equal((await http(f.daemon.url, cli.token, 'GET', '/v1/status', undefined, { 'Agora-Act-As': 'user' })).status, 200);
   assert.equal((await http(f.daemon.url, cli.token, 'POST', '/v1/tasks', { ...spawnBody, profile: 'invalid', cwd: f.home })).status, 400);
   assert.equal((await http(f.daemon.url, cli.token, 'POST', '/v1/tasks', { ...spawnBody, isolation: 'invalid', cwd: f.home })).status, 400);
   assert.equal((await http(f.daemon.url, cli.token, 'POST', '/v1/tasks', { ...spawnBody, boardId: '伪造', cwd: f.home })).status, 400);

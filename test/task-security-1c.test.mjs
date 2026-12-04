@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { randomUUID, generateKeyPairSync, sign } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { openStore } from '../packages/daemon/dist/store.js';
 import { Auth, proof as hostProof } from '../packages/daemon/dist/auth.js';
@@ -14,8 +14,8 @@ import { connectHost } from '../packages/protocol/dist/client.js';
 import { runCli } from '../packages/cli/dist/index.js';
 import { Budgets, budgetConfig, countTokens, localBudgetDay } from '../packages/daemon/dist/budgets.js';
 
-const signed = { deviceId: 'device-test', confirmationId: 'confirm-test', requestedBy: 'host:pane', confirmedBy: 'device' };
-const unsigned = { ...signed, confirmedBy: 'none' };
+// 以用户身份执行的来源；生产中只由 server 为 host 连接构造。
+const user = { requestedBy: 'host:cli' };
 const errorCode = code => error => error.code === code;
 const usage = (requestId, n = 1) => ({ type: 'usage_record', requestId, inputTokens: 10 * n, cacheReadTokens: 20 * n, cacheWriteTokens: 3 * n, outputTokens: 4 * n, reasoningTokens: 2 * n, contextTokens: 33 * n });
 async function until(fn) {
@@ -83,7 +83,7 @@ async function setup(t, options = {}) {
   const spawn = (conn, body = {}, proof) => tasks.spawn(conn, { model: 'test/model', profile: 'explore', prompt: '私有任务书', cwd: home, ...body }, proof);
   const handle = task => until(() => driver.handles.findLast(h => h.spec.agoraSessionId === task.agoraSessionId && h.ready && !h.stopped && h.commands.some(c => c.type === 'prompt')));
   const settle = async h => { h.emit({ type: 'agent_settled', aborted: false }); await tasks.flush(); };
-  return { home, store, auth, driver, tasks, requests, main, host, spawn, handle, settle };
+  return { home, store, auth, driver, tasks, requests, main, host, connect, spawn, handle, settle };
 }
 
 test('1c main、child、host 资源矩阵与跨级操作保护', async t => {
@@ -111,19 +111,26 @@ test('1c main、child、host 资源矩阵与跨级操作保护', async t => {
   await f.tasks.cleanup(f.host, root.taskId, {});
 });
 
-test('1c host.key 不能直接答复，可信答复保留证明与签名前后 revision', async t => {
+test('1c host 未以用户身份执行时发出 user_required 信号，以用户身份答复记录来源与 revision', async t => {
   const f = await setup(t), m = await f.main();
   const q = f.requests.ask(m, { questions: [{ id: 'q', question: '继续？' }] });
-  const body = { answers: [{ id: 'q', selected: [], custom: '同意' }], expectedRevision: q.revision, user: true, proof: signed };
-  assert.throws(() => f.requests.update(f.host, q.id, 'answer', body), e => e.code === 'confirmation_required' && e.details.action === 'agora.request.answer' && e.details.target === q.id && e.details.params === body);
-  assert.throws(() => f.requests.update(f.host, q.id, 'cancel', body), e => e.code === 'confirmation_required' && e.details.action === 'agora.request.cancel');
-  assert.throws(() => f.requests.updateUser(f.host, q.id, 'answer', { ...body, expectedRevision: 0 }, signed), errorCode('conflict'));
-  const answered = f.requests.updateUser(f.host, q.id, 'answer', body, signed);
-  assert.equal(answered.answeredBy, 'user'); assert.deepEqual(answered.answeredVia, signed);
-  assert.deepEqual(JSON.parse(f.store.get('SELECT answer_proof FROM requests WHERE id=?', q.id).answer_proof), signed);
-  assert.throws(() => f.requests.updateUser(f.host, q.id, 'answer', body, signed), errorCode('already_handled'));
-  const off = f.requests.ask(m, { questions: [{ id: 'q', question: '关闭保护后的来源？' }] });
-  assert.deepEqual(f.requests.updateUser(f.host, off.id, 'cancel', {}, unsigned).answeredVia, unsigned);
+  const body = { answers: [{ id: 'q', selected: [], custom: '同意' }], expectedRevision: q.revision, user: true, answeredVia: { requestedBy: 'host:pane' } };
+  assert.throws(() => f.requests.update(f.host, q.id, 'answer', body), e => e.code === 'user_required' && e.details.action === 'agora.request.answer' && e.details.target === q.id && e.details.params === body);
+  assert.throws(() => f.requests.update(f.host, q.id, 'cancel', body), e => e.code === 'user_required' && e.details.action === 'agora.request.cancel');
+  assert.throws(() => f.requests.updateUser(f.host, q.id, 'answer', { ...body, expectedRevision: 0 }, user), errorCode('conflict'));
+  const answered = f.requests.updateUser(f.host, q.id, 'answer', body, user);
+  assert.equal(answered.answeredBy, 'user'); assert.deepEqual(answered.answeredVia, { requestedBy: 'host:cli' });
+  assert.deepEqual(JSON.parse(f.store.get('SELECT answered_via FROM requests WHERE id=?', q.id).answered_via), { requestedBy: 'host:cli' });
+  assert.throws(() => f.requests.updateUser(f.host, q.id, 'answer', body, user), errorCode('already_handled'));
+  const viaPane = f.requests.ask(m, { questions: [{ id: 'q', question: 'pane 取消的来源？' }] });
+  // 用户来源必须与实际连接一致。
+  assert.throws(() => f.requests.updateUser(f.host, viaPane.id, 'cancel', {}, { requestedBy: 'host:pane' }), errorCode('forbidden'));
+  const pane = await f.connect('host:pane');
+  const cancelled = f.requests.updateUser(pane, viaPane.id, 'cancel', {}, { requestedBy: 'host:pane' });
+  assert.equal(cancelled.state, 'cancelled'); assert.deepEqual(cancelled.answeredVia, { requestedBy: 'host:pane' });
+  // Agent 连接带上用户来源也只按自身权限判断。
+  const other = f.requests.ask(m, { questions: [{ id: 'q', question: '自己的问题' }] });
+  assert.throws(() => f.requests.updateUser(m, other.id, 'answer', { answers: [] }, user), errorCode('forbidden'));
 });
 
 test('1c 提问只允许 asker/target 访问，逐级转交后不能撤销用户问题', async t => {
@@ -141,33 +148,33 @@ test('1c 提问只允许 asker/target 访问，逐级转交后不能撤销用户
   f.requests.update(m, q.id, 'escalate', {});
   assert.equal(f.requests.detail(f.host, q.id).targetId, 'user');
   for (const actor of [c.conn, p.conn, m]) assert.throws(() => f.requests.update(actor, q.id, 'cancel', {}), errorCode('forbidden'));
-  f.requests.updateUser(f.host, q.id, 'cancel', {}, signed);
+  f.requests.updateUser(f.host, q.id, 'cancel', {}, user);
   const open = f.requests.ask(c.conn, { questions: [{ id: 'q', question: '仍由父级接收' }] });
-  const answered = f.requests.updateUser(f.host, open.id, 'answer', { answers: [{ id: 'q', selected: [], custom: '用户代答' }] }, signed);
+  const answered = f.requests.updateUser(f.host, open.id, 'answer', { answers: [{ id: 'q', selected: [], custom: '用户代答' }] }, user);
   assert.equal(answered.answeredBy, 'user');
 });
 
-test('1c host 不得直接恢复 Agent 任务，用户可显式签名接管可达召集人的任务', async t => {
+test('1c host 不得直接恢复 Agent 任务，用户可显式接管可达召集人的任务', async t => {
   const f = await setup(t), m = await f.main(), root = await f.spawn(m), p = await f.handle(root);
   await p.stop(); await f.tasks.flush();
   assert.equal(f.store.task(root.taskId).status, 'interrupted');
-  await assert.rejects(f.tasks.recover(f.host, root.taskId, { mode: 'resume' }, signed), errorCode('convener_reachable'));
-  assert.throws(() => f.tasks.takeOver(f.host, root.taskId, { user: true, proof: signed }), errorCode('confirmation_required'));
-  const taken = f.tasks.takeOver(f.host, root.taskId, {}, signed);
+  await assert.rejects(f.tasks.recover(f.host, root.taskId, { mode: 'resume' }, user), errorCode('convener_reachable'));
+  assert.throws(() => f.tasks.takeOver(f.host, root.taskId, { user: true, answeredVia: user }), e => e.code === 'user_required' && e.details.action === 'agora.task.takeover' && e.details.target === root.taskId);
+  const taken = f.tasks.takeOver(f.host, root.taskId, {}, user);
   assert.equal(typeof taken.then, 'undefined');
   assert.equal(f.store.task(root.taskId).taken_over_from, m.principalId);
-  await assert.rejects(f.tasks.recover(f.host, root.taskId, { mode: 'resume' }), e => e.code === 'confirmation_required' && e.details.action === 'agora.task.recover');
-  await f.tasks.recover(f.host, root.taskId, { mode: 'resume' }, signed);
+  await assert.rejects(f.tasks.recover(f.host, root.taskId, { mode: 'resume' }), e => e.code === 'user_required' && e.details.action === 'agora.task.recover');
+  await f.tasks.recover(f.host, root.taskId, { mode: 'resume' }, user);
   await f.handle(root);
 });
 
-test('1c 活跃 ready child 的任务须显式接管，可信 none proof 允许接管', async t => {
+test('1c 活跃 ready child 的任务须显式接管，以用户身份接管后可恢复', async t => {
   const f = await setup(t), m = await f.main(), root = await f.spawn(m), p = await f.handle(root), child = await f.spawn(p.conn), c = await f.handle(child);
   await c.stop(); await f.tasks.flush();
-  await assert.rejects(f.tasks.recover(f.host, child.taskId, { mode: 'resume' }, signed), errorCode('convener_reachable'));
-  f.tasks.takeOver(f.host, child.taskId, {}, unsigned);
+  await assert.rejects(f.tasks.recover(f.host, child.taskId, { mode: 'resume' }, user), errorCode('convener_reachable'));
+  f.tasks.takeOver(f.host, child.taskId, {}, user);
   assert.equal(f.store.task(child.taskId).taken_over_from, p.conn.principalId);
-  await f.tasks.recover(f.host, child.taskId, { mode: 'resume' }, unsigned);
+  await f.tasks.recover(f.host, child.taskId, { mode: 'resume' }, user);
   await f.handle(child);
 });
 
@@ -177,7 +184,7 @@ test('1c 接管统一阻断旧 Agent 管理子树，任务 runtime 仍可管理�
   await f.tasks.flush();
   p.emit(usage('parent')); c.emit(usage('child'));
   const grants = f.store.get('SELECT SUM(tokens) AS n FROM budget_grants').n;
-  f.tasks.takeOver(f.host, child.taskId, {}, signed);
+  f.tasks.takeOver(f.host, child.taskId, {}, user);
   assert.equal(f.store.task(child.taskId).parent_task_id, root.taskId);
   assert.equal(f.store.usage(root.taskId, true).inputTokens, 20);
   c.emit(usage('child-after-takeover'));
@@ -219,7 +226,7 @@ for (const scope of ['root', 'nested']) test(`1c ${scope} 接管转交外部提�
   const userBefore = f.requests.update(m, alreadyUser.id, 'escalate', {});
   const boundary = scope === 'root' ? root : child, asker = scope === 'root' ? p : c;
   const direct = ask(asker.conn, '正在等待旧召集人', { expiresAt: new Date(Date.now() + 200).toISOString() });
-  f.tasks.takeOver(f.host, boundary.taskId, {}, signed);
+  f.tasks.takeOver(f.host, boundary.taskId, {}, user);
   for (const before of [direct, external]) {
     const row = f.requests.detail(f.host, before.id);
     assert.equal(row.targetId, 'user'); assert.equal(row.state, 'escalated');
@@ -238,21 +245,21 @@ for (const scope of ['root', 'nested']) test(`1c ${scope} 接管转交外部提�
     }
     assert.equal(f.requests.list(actor).items.some(item => item.id === q.id), false);
   }
-  for (const action of ['answer', 'cancel']) assert.throws(() => f.requests.updateUser(f.host, direct.id, action, { expectedRevision: direct.revision, answers: [] }, signed), errorCode('conflict'));
-  assert.throws(() => f.requests.update(f.host, direct.id, 'answer', { answers: [] }), errorCode('confirmation_required'));
+  for (const action of ['answer', 'cancel']) assert.throws(() => f.requests.updateUser(f.host, direct.id, action, { expectedRevision: direct.revision, answers: [] }, user), errorCode('conflict'));
+  assert.throws(() => f.requests.update(f.host, direct.id, 'answer', { answers: [] }), errorCode('user_required'));
   // 接管前安排的 timer 触发时，用户待办不能变成 expired。
   await delay(220);
   assert.equal(f.requests.detail(asker.conn, direct.id).state, 'escalated');
   assert.equal(f.requests.detail(asker.conn, direct.id).revision, direct.revision + 1);
   const answers = [{ id: 'q', selected: [], custom: '由用户确认' }];
-  f.requests.updateUser(f.host, direct.id, 'answer', { answers, expectedRevision: direct.revision + 1 }, signed);
+  f.requests.updateUser(f.host, direct.id, 'answer', { answers, expectedRevision: direct.revision + 1 }, user);
   assert.deepEqual(f.requests.detail(asker.conn, direct.id).answers, answers);
   for (const actor of oldActors) for (const action of ['answer', 'cancel', 'escalate']) {
     assert.throws(() => f.requests.update(actor, direct.id, action, { expectedRevision: direct.revision }), errorCode('task_taken_over'));
   }
   // resume 保留 principal，新的 runtime token 仍可答复内部下级的问题。
   await c.stop(); await f.tasks.flush();
-  await f.tasks.recover(scope === 'root' ? p.conn : f.host, child.taskId, { mode: 'resume' }, signed);
+  await f.tasks.recover(scope === 'root' ? p.conn : f.host, child.taskId, { mode: 'resume' }, user);
   const resumed = await f.handle(child);
   assert.notEqual(resumed.conn.token, c.conn.token);
   assert.equal(f.requests.update(resumed.conn, internal.id, 'answer', { answers }).answeredBy, resumed.conn.principalId);
@@ -267,9 +274,9 @@ test('1c 嵌套接管仅转交内层外部问题，内部 runtime 仍能答复�
   const outer = f.requests.ask(c.conn, { questions: [{ id: 'q', question: '外层问题' }] });
   const inner = f.requests.ask(g.conn, { questions: [{ id: 'q', question: '内层向外提问' }] });
   const internal = f.requests.ask(l.conn, { questions: [{ id: 'q', question: '内层协作' }] });
-  f.tasks.takeOver(f.host, child.taskId, {}, signed);
+  f.tasks.takeOver(f.host, child.taskId, {}, user);
   assert.equal(f.requests.detail(c.conn, inner.id).targetId, c.conn.principalId);
-  f.tasks.takeOver(f.host, grandchild.taskId, {}, signed);
+  f.tasks.takeOver(f.host, grandchild.taskId, {}, user);
   assert.equal(f.requests.detail(f.host, outer.id).revision, outer.revision + 1);
   assert.equal(f.requests.detail(g.conn, inner.id).targetId, 'user');
   assert.equal(f.requests.detail(g.conn, inner.id).revision, inner.revision + 1);
@@ -297,7 +304,7 @@ test('1c 问题列表逐项检查边界并正确翻页，兼容无 task_id 的�
   f.store.run('UPDATE requests SET task_id=NULL WHERE id=?', fallback.id);
   const own = f.requests.ask(p.conn, { questions: [{ id: 'q', question: '自己的问题' }] });
   const allowed = f.requests.ask(s.conn, { questions: [{ id: 'q', question: '未接管的同级问题' }] });
-  f.tasks.takeOver(f.host, child.taskId, {}, signed);
+  f.tasks.takeOver(f.host, child.taskId, {}, user);
   assert.equal(f.requests.detail(c.conn, fallback.id).targetId, 'user');
   assert.equal(f.requests.detail(c.conn, fallback.id).revision, fallback.revision + 1);
   for (const q of [...hidden, fallback]) assert.throws(() => f.requests.detail(p.conn, q.id), errorCode('task_taken_over'));
@@ -325,7 +332,7 @@ test('1c 提问转交和接管同事务回滚，旧通知仅标记业务完成�
   const snapshot = () => ['tasks', 'agora_sessions', 'requests', 'outbox', 'changes'].map(table => f.store.all(`SELECT * FROM ${table} ORDER BY rowid`));
   const before = snapshot();
   assert.throws(() => f.store.transaction(() => {
-    f.tasks.takeOver(f.host, child.taskId, {}, signed);
+    f.tasks.takeOver(f.host, child.taskId, {}, user);
     assert.equal(f.requests.detail(f.host, direct.id).targetId, 'user');
     assert.equal(f.requests.detail(f.host, external.id).targetId, 'user');
     assert.equal(f.requests.detail(f.host, internal.id).targetId, c.conn.principalId);
@@ -338,7 +345,7 @@ test('1c 提问转交和接管同事务回滚，旧通知仅标记业务完成�
     if (kind === 'request') throw new Error('写提问 changes 失败');
     return change.call(this, kind, objectId);
   };
-  try { assert.throws(() => f.tasks.takeOver(f.host, child.taskId, {}, signed), /写提问 changes 失败/); }
+  try { assert.throws(() => f.tasks.takeOver(f.host, child.taskId, {}, user), /写提问 changes 失败/); }
   finally { f.store.change = change; }
   assert.deepEqual(snapshot(), before);
   // 回滚的转交和随后接管可能得到同一 revision，旧回调不能误唤醒外部祖先。
@@ -347,7 +354,7 @@ test('1c 提问转交和接管同事务回滚，旧通知仅标记业务完成�
     throw new Error('转交回滚后立即接管');
   }), /转交回滚后立即接管/);
   assert.deepEqual(snapshot(), before);
-  f.store.transaction(() => f.tasks.takeOver(f.host, child.taskId, {}, signed));
+  f.store.transaction(() => f.tasks.takeOver(f.host, child.taskId, {}, user));
   await delay(0);
   assert.deepEqual(wakes, [p.conn.principalId]);
   for (const q of [direct, external]) {
@@ -364,20 +371,19 @@ test('1c 提问转交和接管同事务回滚，旧通知仅标记业务完成�
   assert.equal(notice.recipient_id, p.conn.principalId); assert.equal(notice.processed_at, null);
   assert.equal(JSON.parse(notice.payload).triggerTurn, true);
   assert.equal(f.store.takeInbox(p.conn.principalId, 0).some(n => n.id === notice.id), true);
-  f.tasks.takeOver(f.host, child.taskId, {}, signed);
+  f.tasks.takeOver(f.host, child.taskId, {}, user);
   assert.equal(f.store.get("SELECT COUNT(*) AS n FROM outbox WHERE kind='task:taken_over'").n, 1);
   assert.equal(f.store.get("SELECT COUNT(*) AS n FROM outbox WHERE recipient_id='user' AND kind='request:escalated'").n, 2);
 });
 
-test('1c 接管使签名前的提问 revision 失效，CLI 仍走用户确认通路', async t => {
+test('1c 接管使接管前的提问 revision 失效，CLI 以用户身份直接接管和答复并写审计', async t => {
   const home = await mkdtemp(join(tmpdir(), 'agora-request-takeover-http-')), driver = new Driver();
   const daemon = await startDaemon({ home, driver });
   driver.auth = daemon.auth; driver.tasks = daemon.tasks;
   const main = await connectHost({ home, as: 'agent:main', autoStart: false });
   const cli = await connectHost({ home, as: 'host:cli', autoStart: false });
-  const pane = await connectHost({ home, as: 'host:pane', autoStart: false });
   t.after(async () => {
-    main.close(); cli.close(); pane.close();
+    main.close(); cli.close();
     await daemon.close({ force: true, timeoutMs: 1000 }); await rm(home, { recursive: true, force: true });
   });
   await main.request('POST', '/v1/principals/register', { sessionId: randomUUID(), ephemeral: true, cwd: home });
@@ -385,29 +391,21 @@ test('1c 接管使签名前的提问 revision 失效，CLI 仍走用户确认通
     const response = await fetch(daemon.url + route, { method, headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${conn.token}`, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000) });
     return { status: response.status, body: await response.json() };
   };
-  const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
-    : value && typeof value === 'object' ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value);
-  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
-  const deviceId = randomUUID(), spki = publicKey.export({ type: 'spki', format: 'der' }).toString('base64url');
-  const confirm = async confirmation => http(pane, 'POST', `/v1/confirmations/${confirmation.confirmationId}/sign`, {
-    deviceId, publicKey: spki, alg: 'ECDSA-P256-SHA256',
-    signature: sign('sha256', Buffer.from(canonical({ domain: 'pi-pane/user-presence/v1', payload: confirmation.challenge })), { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url'),
-  });
-  const pairing = await http(pane, 'POST', '/v1/devices/pair', { deviceId, publicKey: spki, label: '接管测试设备' });
-  assert.equal(pairing.status, 202); assert.equal((await confirm(pairing.body.confirmation)).status, 200);
   const root = await main.request('POST', '/v1/tasks', { model: 'test/model', profile: 'explore', prompt: '待提问任务', cwd: home });
   const child = await until(() => driver.handles.find(h => h.ready && h.commands.some(c => c.type === 'prompt')));
   const asked = await http(child.conn, 'POST', '/v1/requests', { questions: [{ id: 'q', question: '需要用户决定' }] });
   assert.equal(asked.status, 201);
   const q = asked.body, answers = [{ id: 'q', selected: [], custom: '用户批准' }];
-  const pending = await http(cli, 'POST', `/v1/requests/${q.id}/answer`, { answers, expectedRevision: q.revision });
-  assert.equal(pending.status, 202);
   const takeover = await http(cli, 'POST', `/v1/tasks/${root.taskId}/takeover`, {});
-  assert.equal(takeover.status, 202);
-  const taken = await confirm(takeover.body.confirmation);
-  assert.equal(taken.status, 200, JSON.stringify(taken.body));
-  assert.equal((await confirm(pending.body.confirmation)).status, 409);
+  assert.equal(takeover.status, 200, JSON.stringify(takeover.body));
+  assert.equal(daemon.store.task(root.taskId).convener_id, 'user');
+  // 接管前读到的 revision 已失效，用户答复返回 409 并写 rejected 审计。
+  const stale = await http(cli, 'POST', `/v1/requests/${q.id}/answer`, { answers, expectedRevision: q.revision });
+  assert.equal(stale.status, 409); assert.equal(stale.body.error.code, 'conflict');
   assert.equal((await cli.request('GET', `/v1/requests/${q.id}`)).state, 'escalated');
+  const audit = rows => rows.map(row => [row.action, row.target, row.requested_by, row.outcome, row.reason]);
+  assert.deepEqual(audit((await cli.request('GET', `/v1/audit?target=${root.taskId}`)).items), [['agora.task.takeover', root.taskId, 'host:cli', 'applied', null]]);
+  assert.deepEqual(audit((await cli.request('GET', `/v1/audit?target=${q.id}`)).items), [['agora.request.answer', q.id, 'host:cli', 'rejected', 'conflict']]);
   for (const action of ['answer', 'cancel', 'escalate']) {
     const denied = await http(main, 'POST', `/v1/requests/${q.id}/${action}`, { expectedRevision: q.revision, answers });
     assert.equal(denied.status, 403); assert.equal(denied.body.error.code, 'task_taken_over');
@@ -418,19 +416,19 @@ test('1c 接管使签名前的提问 revision 失效，CLI 仍走用户确认通
   const output = [], errors = [];
   assert.equal(await runCli(['answer', q.id, '--answers', JSON.stringify(answers), '--home', home], { out: value => output.push(value), error: value => errors.push(value) }), 0, errors.join('\n'));
   const fresh = JSON.parse(output.at(-1));
-  assert.equal(fresh.code, 'confirmation_required');
-  const answered = await confirm(fresh.confirmation);
-  assert.equal(answered.status, 200, JSON.stringify(answered.body));
+  assert.equal(fresh.state, 'answered'); assert.equal(fresh.answeredBy, 'user');
+  assert.deepEqual(fresh.answeredVia, { requestedBy: 'host:cli' });
+  assert.deepEqual(audit((await cli.request('GET', `/v1/audit?target=${q.id}`)).items).at(-1), ['agora.request.answer', q.id, 'host:cli', 'applied', null]);
   const result = await http(child.conn, 'GET', `/v1/requests/${q.id}`);
   assert.equal(result.status, 200); assert.deepEqual(result.body.answers, answers);
-  assert.equal(result.body.answeredBy, 'user'); assert.equal(result.body.answeredVia.confirmedBy, 'device');
+  assert.equal(result.body.answeredBy, 'user'); assert.deepEqual(result.body.answeredVia, { requestedBy: 'host:cli' });
 });
 
 test('1c 祖先停止和调低预算在副作用前拒绝跨接管边界', async t => {
   const f = await setup(t), m = await f.main(), root = await f.spawn(m), p = await f.handle(root);
   const child = await f.spawn(p.conn), c = await f.handle(child), sibling = await f.spawn(p.conn), s = await f.handle(sibling);
   await f.tasks.flush();
-  f.tasks.takeOver(f.host, child.taskId, {}, signed);
+  f.tasks.takeOver(f.host, child.taskId, {}, user);
   const revision = f.store.task(root.taskId).revision;
   await assert.rejects(f.tasks.stop(m, root.taskId, {}), errorCode('task_taken_over'));
   await assert.rejects(f.tasks.recover(m, root.taskId, { mode: 'abandon' }), errorCode('task_taken_over'));
@@ -444,7 +442,7 @@ test('1c 祖先停止和调低预算在副作用前拒绝跨接管边界', async
     assert.equal(h.stopped, false);
     assert.equal(h.commands.some(c => ['abort', 'clear_queue'].includes(c.type)), false);
   }
-  f.tasks.limits(m, root.taskId, { maxTokens: 1100 }, signed);
+  f.tasks.limits(m, root.taskId, { maxTokens: 1100 }, user);
   await f.tasks.stop(p.conn, sibling.taskId, {});
   assert.equal(s.stopped, true);
   await f.tasks.stop(f.host, root.taskId, {});
@@ -462,7 +460,7 @@ test('1c 已排队的旧 Agent 控制及祖先停止在接管后重新检查权�
     f.tasks.stop(p.conn, child.taskId, {}),
     f.tasks.stop(m, root.taskId, {}),
   ]);
-  f.tasks.takeOver(f.host, child.taskId, {}, signed);
+  f.tasks.takeOver(f.host, child.taskId, {}, user);
   for (const result of await pending) {
     assert.equal(result.status, 'rejected'); assert.equal(result.reason.code, 'task_taken_over');
   }
@@ -474,8 +472,8 @@ test('1c 嵌套接管阻断上级 runtime，内部 runtime 保留管理权限', 
   const f = await setup(t), m = await f.main(), root = await f.spawn(m), p = await f.handle(root);
   const child = await f.spawn(p.conn), c = await f.handle(child), grandchild = await f.spawn(c.conn), g = await f.handle(grandchild);
   const leaf = await f.spawn(g.conn); await f.handle(leaf); await f.tasks.flush();
-  f.tasks.takeOver(f.host, child.taskId, {}, signed);
-  f.tasks.takeOver(f.host, grandchild.taskId, {}, signed);
+  f.tasks.takeOver(f.host, child.taskId, {}, user);
+  f.tasks.takeOver(f.host, grandchild.taskId, {}, user);
   await assert.rejects(f.tasks.stop(c.conn, leaf.taskId, {}), errorCode('task_taken_over'));
   assert.throws(() => f.tasks.limits(c.conn, grandchild.taskId, { maxTokens: 500 }), errorCode('task_taken_over'));
   await f.tasks.steer(g.conn, leaf.taskId, { message: '内层 runtime 继续管理' });
@@ -486,7 +484,7 @@ test('1c 嵌套接管阻断上级 runtime，内部 runtime 保留管理权限', 
 test('1c 接管保留祖先预算归属，正常用量耗尽仍暂停整树', async t => {
   const f = await setup(t), m = await f.main(), root = await f.spawn(m, { maxTokens: 60 }), p = await f.handle(root);
   const child = await f.spawn(p.conn), c = await f.handle(child); await f.tasks.flush();
-  f.tasks.takeOver(f.host, child.taskId, {}, signed);
+  f.tasks.takeOver(f.host, child.taskId, {}, user);
   p.emit(usage('parent')); c.emit(usage('child'));
   await f.tasks.flush();
   assert.equal(f.store.task(root.taskId).status, 'budget_paused');
@@ -501,21 +499,21 @@ test('1c 接管遇到正在执行的控制操作时拒绝，操作结束后允�
   h.barrier = { type: 'clear_queue', promise: new Promise(resolve => { release = resolve; }) };
   const pending = f.tasks.steer(m, root.taskId, { message: '中断返工', interrupt: true });
   await until(() => h.commands.some(c => c.type === 'clear_queue'));
-  assert.throws(() => f.tasks.takeOver(f.host, root.taskId, {}, signed), errorCode('task_busy'));
+  assert.throws(() => f.tasks.takeOver(f.host, root.taskId, {}, user), errorCode('task_busy'));
   assert.equal(f.store.task(root.taskId).convener_id, m.principalId);
   release(); await pending;
-  f.tasks.takeOver(f.host, root.taskId, {}, signed);
+  f.tasks.takeOver(f.host, root.taskId, {}, user);
   assert.equal(f.store.task(root.taskId).convener_id, 'user');
 });
 
-test('1c 接管与 outbox 同步复用签名事务，回滚不唤醒且通知可重投', async t => {
+test('1c 接管与 outbox 同步复用用户操作事务，回滚不唤醒且通知可重投', async t => {
   const f = await setup(t), m = await f.main(), root = await f.spawn(m), p = await f.handle(root);
   const child = await f.spawn(p.conn); await f.handle(child); await f.tasks.flush();
   const wakes = [];
   f.tasks.wake = principal => wakes.push(principal);
   const revision = f.store.task(child.taskId).revision;
   assert.throws(() => f.store.transaction(() => {
-    const taken = f.tasks.takeOver(f.host, child.taskId, { expectedRevision: revision }, signed);
+    const taken = f.tasks.takeOver(f.host, child.taskId, { expectedRevision: revision }, user);
     assert.equal(typeof taken.then, 'undefined');
     assert.equal(f.store.get("SELECT COUNT(*) AS n FROM outbox WHERE kind='task:taken_over'").n, 1);
     assert.equal(wakes.length, 0);
@@ -528,10 +526,10 @@ test('1c 接管与 outbox 同步复用签名事务，回滚不唤醒且通知可
   assert.equal(f.store.get("SELECT COUNT(*) AS n FROM outbox WHERE kind='task:taken_over'").n, 0);
   // 同一轮事件循环内回滚再提交，回滚回调不得借用重试的通知唤醒。
   assert.throws(() => f.store.transaction(() => {
-    f.tasks.takeOver(f.host, child.taskId, {}, signed);
+    f.tasks.takeOver(f.host, child.taskId, {}, user);
     throw new Error('立即重试前回滚');
   }), /立即重试前回滚/);
-  f.store.transaction(() => f.tasks.takeOver(f.host, child.taskId, { expectedRevision: revision }, unsigned));
+  f.store.transaction(() => f.tasks.takeOver(f.host, child.taskId, { expectedRevision: revision }, user));
   assert.equal(wakes.length, 0);
   await delay(0);
   assert.deepEqual(wakes, [p.conn.principalId]);
@@ -539,7 +537,7 @@ test('1c 接管与 outbox 同步复用签名事务，回滚不唤醒且通知可
   assert.equal(JSON.parse(notice.payload).summary, '任务已被用户接管');
   assert.equal(JSON.parse(notice.payload).triggerTurn, true);
   assert.equal(f.store.takeInbox(p.conn.principalId, 0).find(n => n.id === notice.id).id, notice.id);
-  f.tasks.takeOver(f.host, child.taskId, {}, signed);
+  f.tasks.takeOver(f.host, child.taskId, {}, user);
   await delay(0);
   assert.deepEqual(wakes, [p.conn.principalId]);
   assert.equal(f.store.get("SELECT COUNT(*) AS n FROM outbox WHERE kind='task:taken_over'").n, 1);
@@ -549,7 +547,7 @@ test('1c 接管与 outbox 同步复用签名事务，回滚不唤醒且通知可
 test('1c 不可达召集人仍需显式接管，祖先替换不能收回已接管下级', async t => {
   const f = await setup(t), m = await f.main(), root = await f.spawn(m), p = await f.handle(root);
   const child = await f.spawn(p.conn); await f.handle(child); await f.tasks.flush();
-  f.tasks.takeOver(f.host, child.taskId, {}, signed);
+  f.tasks.takeOver(f.host, child.taskId, {}, user);
   await p.stop(); await f.tasks.flush();
   await f.tasks.recover(m, root.taskId, { mode: 'replace' });
   const replacement = await f.handle(f.tasks.status(m, root.taskId));
@@ -558,27 +556,36 @@ test('1c 不可达召集人仍需显式接管，祖先替换不能收回已接�
   await assert.rejects(f.tasks.stop(replacement.conn, child.taskId, {}), errorCode('task_taken_over'));
   const other = await f.spawn(m), h = await f.handle(other); await h.stop(); await f.tasks.flush();
   f.auth.release(m);
-  await assert.rejects(f.tasks.recover(f.host, other.taskId, { mode: 'resume' }, signed), errorCode('takeover_required'));
-  f.tasks.takeOver(f.host, other.taskId, {}, unsigned);
-  await f.tasks.recover(f.host, other.taskId, { mode: 'resume' }, unsigned); await f.handle(other);
+  await assert.rejects(f.tasks.recover(f.host, other.taskId, { mode: 'resume' }, user), errorCode('takeover_required'));
+  f.tasks.takeOver(f.host, other.taskId, {}, user);
+  await f.tasks.recover(f.host, other.taskId, { mode: 'resume' }, user); await f.handle(other);
 });
 
-test('1c 多 principal 并发授予共用日账本，none proof 不能绕过封顶', async t => {
+test('1c 多 principal 并发授予共用日账本，agent 不能借用户来源绕过封顶，host 授予按用户记账', async t => {
   const f = await setup(t, { taskLimitDefaults: { maxTokens: 100 }, agentLimitCap: { perTaskFactor: 2, dailyTokens: 150 } }), m1 = await f.main(), m2 = await f.main();
   const results = await Promise.allSettled([f.spawn(m1, { maxTokens: 80 }), f.spawn(m2, { maxTokens: 80 })]);
   assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
-  assert.equal(results.find(r => r.status === 'rejected').reason.code, 'confirmation_required');
+  const rejected = results.find(r => r.status === 'rejected').reason;
+  assert.equal(rejected.code, 'budget_cap_exceeded'); assert.equal(rejected.status, 403);
+  assert.deepEqual(rejected.details, { maxTokens: 80, cap: 200, dailyRemaining: 70 });
   assert.equal(f.store.get('SELECT SUM(tokens) AS n FROM budget_grants').n, 80);
-  await assert.rejects(f.spawn(f.host, { maxTokens: 101 }, unsigned), errorCode('confirmation_required'));
-  await assert.rejects(f.spawn(f.host, { maxTokens: 101, user: true, proof: signed, principalId: m1.principalId }), errorCode('confirmation_required'));
-  await assert.rejects(f.spawn(m2, { maxTokens: 201 }, unsigned), errorCode('confirmation_required'));
-  await assert.rejects(f.spawn(f.host, { maxTokens: 71 }, unsigned), e => e.code === 'confirmation_required' && e.details.target === 'new');
-  const privileged = await f.spawn(f.host, { maxTokens: 900 }, signed); await f.handle(privileged);
-  assert.equal(f.store.get("SELECT SUM(tokens) AS n FROM budget_grants WHERE confirmed_by!='device'").n, 80);
-  assert.equal(f.store.get("SELECT tokens FROM budget_grants WHERE resource_id=?", privileged.taskId).tokens, 900);
+  const tasks = f.store.get('SELECT COUNT(*) AS n FROM tasks').n;
+  await assert.rejects(f.spawn(m2, { maxTokens: 201 }, user), errorCode('budget_cap_exceeded'));
+  await assert.rejects(f.spawn(m2, { maxTokens: 71 }, user), errorCode('budget_cap_exceeded'));
+  await assert.rejects(f.spawn(f.host, { maxTokens: 201 }), e => e.code === 'user_required' && e.details.action === 'agora.task.spawn' && e.details.target === 'new');
+  await assert.rejects(f.spawn(f.host, { maxTokens: 201, user: true, answeredVia: user, principalId: m1.principalId }), errorCode('user_required'));
+  assert.equal(f.store.get('SELECT COUNT(*) AS n FROM tasks').n, tasks);
+  // host 在单树封顶内直接授予，不受也不占每日封顶。
+  const within = await f.spawn(f.host, { maxTokens: 150 }); await f.handle(within);
+  const privileged = await f.spawn(f.host, { maxTokens: 900 }, user); await f.handle(privileged);
+  assert.equal(f.store.get("SELECT SUM(tokens) AS n FROM budget_grants WHERE granted_as='agent'").n, 80);
+  assert.deepEqual(f.store.all("SELECT resource_id,tokens,granted_as FROM budget_grants WHERE granted_as='user' ORDER BY rowid").map(row => ({ ...row })), [
+    { resource_id: within.taskId, tokens: 150, granted_as: 'user' }, { resource_id: privileged.taskId, tokens: 900, granted_as: 'user' },
+  ]);
+  assert.equal(f.store.task(privileged.taskId).convener_id, 'user');
 });
 
-test('1c 增额仅记差额，调低不退款，用户任务增额需可信入口', async t => {
+test('1c 增额仅记差额，调低不退款，agent 超封顶被拒，用户任务超封顶增额以用户身份执行', async t => {
   const f = await setup(t, { taskLimitDefaults: { maxTokens: 100 }, agentLimitCap: { perTaskFactor: 2, dailyTokens: 150 } }), m = await f.main();
   const root = await f.spawn(m, { maxTokens: 50 });
   await f.tasks.limits(m, root.taskId, { maxTokens: 100 });
@@ -586,13 +593,18 @@ test('1c 增额仅记差额，调低不退款，用户任务增额需可信入�
   assert.equal(f.store.get('SELECT SUM(tokens) AS n FROM budget_grants').n, 100);
   await f.tasks.limits(m, root.taskId, { maxTokens: 90 });
   assert.equal(f.store.get('SELECT SUM(tokens) AS n FROM budget_grants').n, 150);
-  assert.throws(() => f.tasks.limits(m, root.taskId, { maxTokens: 91 }, unsigned), errorCode('confirmation_required'));
-  await f.tasks.limits(m, root.taskId, { maxTokens: 1000 }, signed);
-  const user = await f.spawn(f.host, { maxTokens: 300 }, signed);
-  await f.tasks.limits(f.host, user.taskId, { maxTokens: 200 });
-  assert.throws(() => f.tasks.limits(f.host, user.taskId, { maxTokens: 201 }), e => e.code === 'confirmation_required' && e.details.action === 'agora.task.limits');
-  assert.throws(() => f.tasks.limits(f.host, user.taskId, { maxTokens: 201 }, unsigned), errorCode('confirmation_required'));
-  await f.tasks.limits(f.host, user.taskId, { maxTokens: 1000 }, signed);
+  const revision = f.store.task(root.taskId).revision;
+  assert.throws(() => f.tasks.limits(m, root.taskId, { maxTokens: 91 }, user), e => e.code === 'budget_cap_exceeded' && e.details.dailyRemaining === 0);
+  assert.throws(() => f.tasks.limits(m, root.taskId, { maxTokens: 1000 }, user), e => e.code === 'budget_cap_exceeded' && e.details.cap === 200);
+  assert.equal(f.store.task(root.taskId).max_tokens, 90); assert.equal(f.store.task(root.taskId).revision, revision);
+  assert.equal(f.store.get('SELECT SUM(tokens) AS n FROM budget_grants').n, 150);
+  const owned = await f.spawn(f.host, { maxTokens: 300 }, user);
+  await f.tasks.limits(f.host, owned.taskId, { maxTokens: 200 });
+  assert.throws(() => f.tasks.limits(f.host, owned.taskId, { maxTokens: 201 }), e => e.code === 'user_required' && e.details.action === 'agora.task.limits' && e.details.target === owned.taskId);
+  await f.tasks.limits(f.host, owned.taskId, { maxTokens: 1000 }, user);
+  assert.equal(f.store.task(owned.taskId).max_tokens, 1000);
+  assert.equal(f.store.get("SELECT SUM(tokens) AS n FROM budget_grants WHERE granted_as='user'").n, 1100);
+  assert.equal(f.store.get("SELECT SUM(tokens) AS n FROM budget_grants WHERE granted_as='agent'").n, 150);
 });
 
 test('1c 预算配置优先读取 settings，计数包含缓存但不重复 reasoning', async t => {
@@ -754,13 +766,13 @@ test('1c 同代两次预算暂停分别投递确认，重复用量和尾量去�
   } finally { reopened.close(); }
 });
 
-test('1c 预算签名事务回滚不唤醒、不停止，立即重试仅提交事件生效', async t => {
+test('1c 预算事务回滚不唤醒、不停止，立即重试仅提交事件生效', async t => {
   const f = await setup(t), m = await f.main(), parent = await f.spawn(m), p = await f.handle(parent);
   const child = await f.spawn(p.conn, { maxTokens: 100, notify: 'silent' }), c = await f.handle(child);
   c.emit(usage('before-limits')); await f.settle(p);
   const wakes = [];
   f.tasks.wake = principal => wakes.push(principal);
-  const pause = () => f.tasks.limits(p.conn, child.taskId, { maxTokens: 10 }, signed);
+  const pause = () => f.tasks.limits(p.conn, child.taskId, { maxTokens: 10 }, user);
   const rollback = () => assert.throws(() => f.store.transaction(() => {
     pause();
     assert.equal(f.store.task(child.taskId).status, 'budget_paused');
@@ -782,14 +794,14 @@ test('1c 预算签名事务回滚不唤醒、不停止，立即重试仅提交�
   assert.equal(f.store.get("SELECT COUNT(*) AS n FROM outbox WHERE kind='task:budget_paused'").n, 1);
 });
 
-test('1c child 不能用 proof 放宽祖先预算、权限或跨级恢复', async t => {
+test('1c child 不能借用户来源放宽祖先预算、档位、权限或跨级恢复', async t => {
   const f = await setup(t), m = await f.main(), root = await f.spawn(m, { maxTokens: 60 }), p = await f.handle(root), child = await f.spawn(p.conn), c = await f.handle(child);
-  await assert.rejects(f.spawn(p.conn, { maxTokens: 61 }, signed), errorCode('budget_limit_exceeded'));
-  await assert.rejects(f.spawn(p.conn, { profile: 'implement' }, signed), errorCode('profile_upgrade'));
-  assert.throws(() => f.tasks.limits(p.conn, child.taskId, { maxTokens: 61 }, signed), errorCode('budget_limit_exceeded'));
-  assert.throws(() => f.tasks.limits(c.conn, root.taskId, { maxTokens: 500 }, signed), errorCode('forbidden'));
+  await assert.rejects(f.spawn(p.conn, { maxTokens: 61 }, user), errorCode('budget_limit_exceeded'));
+  await assert.rejects(f.spawn(p.conn, { profile: 'implement' }, user), errorCode('profile_upgrade'));
+  assert.throws(() => f.tasks.limits(p.conn, child.taskId, { maxTokens: 61 }, user), errorCode('budget_limit_exceeded'));
+  assert.throws(() => f.tasks.limits(c.conn, root.taskId, { maxTokens: 500 }, user), errorCode('forbidden'));
   const grandchild = await f.spawn(c.conn); await f.handle(grandchild);
-  await assert.rejects(f.tasks.recover(p.conn, grandchild.taskId, { mode: 'resume' }, signed), errorCode('forbidden'));
+  await assert.rejects(f.tasks.recover(p.conn, grandchild.taskId, { mode: 'resume' }, user), errorCode('forbidden'));
 });
 
 test('1c 异步 settled 期间越额不得改成 completed 或 failed', async t => {
@@ -814,36 +826,36 @@ test('1c 停止中晚到用量保留账本，不重写终态或自动恢复', as
   await assert.rejects(f.tasks.steer(m, root.taskId, { message: '预算不能重置' }), errorCode('budget_exhausted'));
 });
 
-test('1c 同步 limits 与用户答复复用签名事务，回滚不停止运行', async t => {
+test('1c 同步 limits 与用户答复复用用户操作事务，回滚不停止运行', async t => {
   const f = await setup(t), m = await f.main(), root = await f.spawn(m, { maxTokens: 100 }), h = await f.handle(root);
   h.emit(usage('before-sign'));
   const revision = f.store.task(root.taskId).revision;
-  const updated = f.store.transaction(() => f.tasks.limits(m, root.taskId, { maxTokens: 110, expectedRevision: revision }, signed));
+  const updated = f.store.transaction(() => f.tasks.limits(m, root.taskId, { maxTokens: 110, expectedRevision: revision }, user));
   assert.equal(typeof updated.then, 'undefined'); assert.equal(updated.budget.maxTokens, 110);
   const grants = f.store.get('SELECT SUM(tokens) AS n FROM budget_grants').n;
   assert.throws(() => f.store.transaction(() => {
-    f.tasks.limits(m, root.taskId, { maxTokens: 10 }, signed);
+    f.tasks.limits(m, root.taskId, { maxTokens: 10 }, user);
     assert.equal(f.store.task(root.taskId).status, 'budget_paused');
-    throw new Error('模拟签名审计事务回滚');
-  }), /模拟签名/);
+    throw new Error('模拟用户操作审计事务回滚');
+  }), /模拟用户操作/);
   await delay(0); await f.tasks.flush();
   assert.equal(f.store.task(root.taskId).status, 'running'); assert.equal(h.stopped, false);
   assert.equal(f.tasks.status(m, root.taskId).budget.maxTokens, 110);
   assert.throws(() => f.store.transaction(() => {
-    f.tasks.limits(m, root.taskId, { maxTokens: 120 }, signed);
+    f.tasks.limits(m, root.taskId, { maxTokens: 120 }, user);
     throw new Error('模拟增额回滚');
   }), /模拟增额/);
   assert.equal(f.store.get('SELECT SUM(tokens) AS n FROM budget_grants').n, grants);
-  const q = f.requests.ask(m, { questions: [{ id: 'q', question: '签名事务答复' }] });
+  const q = f.requests.ask(m, { questions: [{ id: 'q', question: '用户操作事务答复' }] });
   assert.throws(() => f.store.transaction(() => {
-    const answer = f.requests.updateUser(f.host, q.id, 'answer', { answers: [{ id: 'q', selected: [], custom: '同意' }] }, signed);
+    const answer = f.requests.updateUser(f.host, q.id, 'answer', { answers: [{ id: 'q', selected: [], custom: '同意' }] }, user);
     assert.equal(typeof answer.then, 'undefined');
     throw new Error('模拟答复回滚');
   }), /模拟答复/);
   await delay(0);
   assert.equal(f.requests.detail(f.host, q.id).state, 'open');
-  const answered = f.store.transaction(() => f.requests.updateUser(f.host, q.id, 'answer', { expectedRevision: q.revision, answers: [{ id: 'q', selected: [], custom: '同意' }] }, signed));
-  assert.deepEqual(answered.answeredVia, signed);
+  const answered = f.store.transaction(() => f.requests.updateUser(f.host, q.id, 'answer', { expectedRevision: q.revision, answers: [{ id: 'q', selected: [], custom: '同意' }] }, user));
+  assert.deepEqual(answered.answeredVia, user);
 });
 
 test('1c 尚未启动的预算暂停任务恢复仍发送原任务书', async t => {
@@ -883,7 +895,7 @@ test('1c 重启读取持久日账本，日键使用本地日历日', async t => 
   store.transaction(() => new Budgets(store, options).grant(conn, 'first', 70, 70, {}, 'spawn'));
   store.close(); store = await openStore(home);
   try {
-    assert.throws(() => store.transaction(() => new Budgets(store, options).grant({ ...conn, principalId: 'main-two' }, 'second', 40, 40, {}, 'spawn', unsigned)), errorCode('confirmation_required'));
+    assert.throws(() => store.transaction(() => new Budgets(store, options).grant({ ...conn, principalId: 'main-two' }, 'second', 40, 40, {}, 'spawn', user)), errorCode('budget_cap_exceeded'));
     assert.equal(store.get('SELECT SUM(tokens) AS n FROM budget_grants').n, 70);
     assert.equal(localBudgetDay(new Date(2025, 0, 2, 23, 59)), '2025-01-02');
   } finally { store.close(); }
