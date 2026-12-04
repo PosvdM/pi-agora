@@ -14,9 +14,16 @@ import { connectHost } from '../packages/protocol/dist/client.js';
 const sample = fileURLToPath(new URL('./fixtures/legacy-db/agora-v7.db', import.meta.url));
 const driver = { async start() { throw new Error('升级测试不启动模型'); }, async recoverOldRun() { return { exited: true }; } };
 
-async function legacyHome(t, edit) {
+// t.after 按注册顺序执行；Windows 上数据库仍打开时删不掉目录，所以统一按后进先出清理。
+function cleanups(t) {
+  const list = [];
+  t.after(async () => { for (const fn of list.reverse()) await fn(); });
+  return fn => list.push(fn);
+}
+
+async function legacyHome(defer, edit) {
   const home = await mkdtemp(path.join(tmpdir(), 'agora-upgrade-'));
-  t.after(() => rm(home, { recursive: true, force: true }));
+  defer(() => rm(home, { recursive: true, force: true }));
   await mkdir(home, { recursive: true });
   await copyFile(sample, path.join(home, 'agora.db'));
   if (edit) {
@@ -31,14 +38,15 @@ function rows(home, sql, ...args) {
 }
 
 test('旧数据目录升级后 daemon 正常启动，遗留待确认被结束并写审计，不执行', async t => {
-  const home = await legacyHome(t);
+  const defer = cleanups(t);
+  const home = await legacyHome(defer);
   const before = rows(home, "SELECT id,target FROM pending_confirmations WHERE state='pending' ORDER BY rowid");
   assert.equal(before.length, 2, '样本含两条 pending 待确认');
   const daemon = await startDaemon({ home, driver });
   let closed = false;
-  t.after(() => closed ? undefined : daemon.close({ force: true, timeoutMs: 5_000 }));
+  defer(() => closed ? undefined : daemon.close({ force: true, timeoutMs: 5_000 }));
   const client = await connectHost({ home, as: 'host:cli' });
-  t.after(() => client.close());
+  defer(() => client.close());
 
   assert.equal(rows(home, 'SELECT version FROM schema_version')[0].version, SCHEMA_VERSION);
   assert.ok((await readdir(path.join(home, 'backups'))).some(name => name.startsWith('agora-7-')), '迁移前保存了备份');
@@ -96,13 +104,14 @@ test('旧数据目录升级后 daemon 正常启动，遗留待确认被结束并
 });
 
 test('升级时正在执行的待确认记为中断失败，等待它的幂等操作不重放', async t => {
-  const home = await legacyHome(t, db => {
+  const defer = cleanups(t);
+  const home = await legacyHome(defer, db => {
     db.prepare("UPDATE pending_confirmations SET state='executing' WHERE target='taskLimitDefaults'").run();
   });
   const daemon = await startDaemon({ home, driver });
-  t.after(() => daemon.close({ force: true, timeoutMs: 5_000 }));
+  defer(() => daemon.close({ force: true, timeoutMs: 5_000 }));
   const client = await connectHost({ home, as: 'host:cli' });
-  t.after(() => client.close());
+  defer(() => client.close());
   const audit = (await client.request('GET', '/v1/audit?target=taskLimitDefaults&limit=200')).items;
   assert.ok(audit.some(row => row.outcome === 'failed' && row.reason === 'operation_interrupted'));
   assert.ok(!audit.some(row => row.reason === 'confirmation_removed'));
