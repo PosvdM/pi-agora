@@ -86,17 +86,26 @@ test("在线 show/log 与 verify 路由、身份及幂等键", async () => {
 });
 test("在线删除通过认证连接发起；离线删除只调用维护入口", async () => {
   const h = harness();
-  h.client.request = async (...args) => { h.calls.push(args); return args[0] === "POST" ? { confirmation: { confirmationId: "cf_delete" } } : { alerts: [] }; };
+  h.client.request = async (...args) => { h.calls.push(args); return args[0] === "POST" ? { deleted: true, archiveState: "missing" } : { alerts: [] }; };
   assert.equal(await h.run(["archive", "delete", "as_one"]), 0);
-  assert.match(h.errors[0], /已配对/);
+  // 删除直接执行并输出结果，不再提示确认。
+  assert.deepEqual(h.errors, []);
+  assert.equal(h.output.at(-1).archiveState, "missing");
   assert.equal(h.calls[1][1], "/v1/sessions/as_one/archive/delete");
   assert.ok(h.calls[1][3].idempotencyKey);
+  for (const option of [["--wait"], ["--reset"]]) assert.equal(await h.run(["archive", "delete", "as_one", ...option]), 1);
   let called;
   h.deps.deleteOffline = async (...args) => { called = args; return { archiveState: "missing" }; };
   assert.equal(await h.run(["archive", "delete", "as_one", "--offline", "--home", compiled]), 0);
   assert.deepEqual(called, [path.resolve(compiled), "as_one"]);
   assert.equal(h.opened, 0);
   assert.equal(await h.run(["archive", "delete", "../escape", "--offline"]), 1);
+});
+test("archive delete 不接受 --timeout", { todo: "源码问题：--timeout 是全局选项，archive delete 仍接受且忽略" }, async () => {
+  const h = harness();
+  h.client.request = async (...args) => { h.calls.push(args); return args[0] === "POST" ? { deleted: true, archiveState: "missing" } : { alerts: [] }; };
+  assert.equal(await h.run(["archive", "delete", "as_one", "--timeout", "8"]), 1);
+  assert.equal(h.calls.some(call => call[1] === "/v1/sessions/as_one/archive/delete"), false);
 });
 test("ls --tree 保留分页及循环节点；未知用量不补零", async () => {
   const h = harness();
