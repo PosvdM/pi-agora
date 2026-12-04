@@ -79,6 +79,7 @@ test("接管目录和空表单明确说明确认及权限后果，重读和重�
   const form = await s.actions.resolveForm(spec.id, target);
   assert.match(form.title, /接管任务/);
   assert.match(form.description, /接管后原 Agent 将不能再管理该任务及子树/);
+  assert.match(form.description, /提交后直接生效/);
   assert.deepEqual(form.fields, []);
   assert.deepEqual(await s.actions.resolveForm(spec.id, target), form);
   const next = setup({ dataDir: s.dataDir });

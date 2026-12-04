@@ -689,7 +689,7 @@ test("五个动作跨重启使用落盘的 HTTP 快照，不查表单和当前�
   }
 });
 
-test("旧版本写入的快照带 actAsUser: true 仍能加载，按同一幂等键查询且不再带该字段", async () => {
+test("旧版本写入的 recover 快照带 actAsUser: true 仍能加载，按同一幂等键查询且不再带该字段；其他路径带它时拒绝", async () => {
   for (const [action, status, fields] of [["recover", "interrupted", { mode: "resume" }], ["stop", "running", undefined]]) {
     const s = setup(status);
     const inv = action === "stop" ? stop("legacy-act-as") : await invocation(s, action, fields, "legacy-act-as");
@@ -703,6 +703,12 @@ test("旧版本写入的快照带 actAsUser: true 仍能加载，按同一幂等
     await writeFile(file, JSON.stringify(saved));
     const recovered = setup("stopped", s.dataDir);
     recovered.setReadFailure(new Error("重试不能预检"));
+    if (action === "stop") {
+      // 旧版本只在 recover、takeover 快照里写 actAsUser；其他路径带它说明快照被改过，无法核实时只能返回 pending。
+      assert.equal((await recovered.actions.invoke(inv, origin)).status, "pending");
+      assert.equal(recovered.calls.length, 0);
+      continue;
+    }
     assert.equal((await recovered.actions.invoke(inv, origin)).status, "ok", action);
     assert.equal(recovered.calls.length, 1);
     assert.deepEqual(recovered.calls[0], { ...s.calls[0], options: { idempotencyKey: inv.idempotencyKey, origin } });
