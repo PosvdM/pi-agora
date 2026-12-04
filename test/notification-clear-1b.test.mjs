@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { notificationFixture, records, until } from './fixtures/notify-helpers.mjs';
 
 // notificationFixture隔离HOME、agent配置和锁目录；使用真实pi队列、生产扩展及daemon。
-test('真实主会话clear_queue+abort后settled重投通知，同代不重复唤醒，新generation再次唤醒',
+test('真实主会话忙时通知留在扩展队列，clear_queue+abort后settled只投递一次，同代不重复唤醒，新generation再次唤醒',
   { concurrency: false, timeout: 90000 }, async t => {
     const f = await notificationFixture(t);
     await f.setScript({
@@ -27,7 +27,8 @@ test('真实主会话clear_queue+abort后settled重投通知，同代不重复�
     await until(async () => (await records(f.env.FAKE_REQUEST_LOG)).some(e => e.kind === 'hang'), 15000);
     await seed(1);
     await until(async () => (await row(1))?.attempts >= 2, 15000);
-    assert.equal((await injections(1)).length, 1, '未落盘的同代通知多次投递只入队一次');
+    // 忙时通知留在扩展自己的队列里，不写进 pi 的跟进队列，clear_queue 清不掉它。
+    assert.equal((await injections(1)).length, 0, '主会话忙时不注入通知');
     assert.equal((await row(1)).acked_at, null);
     assert.equal((await f.notices(key(1))).length, 0, '排队通知未进入会话文件');
     assert.equal((await requests()).length, 1, '主会话仍阻塞在首个模型请求');
@@ -38,9 +39,9 @@ test('真实主会话clear_queue+abort后settled重投通知，同代不重复�
     await until(async () => (await row(1))?.acked_at, 15000);
     await idle();
     assert.equal((await records(f.env.FAKE_REQUEST_LOG)).filter(e => e.kind === 'abort_received').length, 1);
-    assert.equal((await injections(1)).length, 2, '被清掉的通知必须在agent_settled后重新注入');
-    assert.equal((await f.notices(key(1))).length, 1, '原队列确实被清除，最终只落盘重投的一条通知');
-    assert.equal((await requests()).length, 2, '重投仅唤醒一个模型回合');
+    assert.equal((await injections(1)).length, 1, '排队的通知在agent_settled后注入一次');
+    assert.equal((await f.notices(key(1))).length, 1, '最终只落盘一条通知');
+    assert.equal((await requests()).length, 2, '投递仅唤醒一个模型回合');
     const stored = (await f.notices(key(1)))[0];
     assert.equal((await row(1)).entry_id, stored.id);
     assert.equal((await row(1)).persisted, 1);
@@ -54,7 +55,7 @@ test('真实主会话clear_queue+abort后settled重投通知，同代不重复�
     await until(async () => (await row(2))?.acked_at, 15000);
     await idle();
     assert.equal((await row(1)).id, originalId);
-    assert.equal((await injections(1)).length, 2);
+    assert.equal((await injections(1)).length, 1);
     assert.equal((await injections(2)).length, 1);
     assert.equal((await f.notices(key(1))).length, 1);
     assert.equal((await f.notices(key(2))).length, 1);

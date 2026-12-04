@@ -20,6 +20,7 @@ import { commandSourceProblem, rpcFailure, sessionIdentity } from "./runtime-che
 import { isTestedPiVersion } from "./versions.js";
 export type { LaunchSpec } from "../types.js";
 export { normalizePiEvent } from "./events.js";
+export { DEFAULT_EXCLUDED_EXTENSIONS, validExclusion } from "./extensions.js";
 
 export const DEFAULT_CHILD_UI_TIMEOUT_MS = 10 * 60_000;
 export interface DriverOptions {

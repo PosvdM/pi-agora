@@ -179,7 +179,8 @@ for (const fault of ['start', 'model', 'fatal', 'exit', 'result']) test(`F3：�
   const inbox = await p.client.request('GET', '/v1/inbox');
   const taskNotices = inbox.items.filter(item => item.kind.startsWith('task:') && item.payload.taskId === child.taskId);
   assert.equal(taskNotices.length, 1);
-  if (fault === 'start') assert.ok(inbox.items.some(item => item.kind === 'archive:warning'));
+  // 从未就绪的运行没有会话文件是正常的，不报存档缺失。
+  if (fault === 'start') assert.equal(inbox.items.some(item => item.kind === 'archive:warning'), false);
   const calls = await injectNotices(p.client, taskNotices);
   assert.equal(calls[0].options.triggerTurn, true, '等待下级时必须实际启动回合');
   await f.settled(parent, '故障已经处理'); assert.equal(f.daemon.store.task(parent.taskId).status, 'completed');

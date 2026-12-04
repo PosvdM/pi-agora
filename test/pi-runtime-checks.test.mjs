@@ -10,6 +10,7 @@ import { startDaemon, RpcSubprocessDriver } from '../packages/daemon/dist/index.
 import { commandSourceProblem, rpcFailure, sessionIdentity } from '../packages/daemon/dist/harness/pi/runtime-checks.js';
 import { isTestedPiVersion, testedPiVersions } from '../packages/daemon/dist/harness/pi/versions.js';
 import { connectHost } from '../packages/protocol/dist/index.js';
+import { fakeExtensionResolver } from './fixtures/fake-extension-resolver.mjs';
 import { piFixture, containment, providerPath, extensionPath as driverExtension, until, delay } from './fixtures/driver-helpers.mjs';
 
 const agoraExtension = fileURLToPath(new URL('../packages/extension/dist/index.js', import.meta.url));
@@ -263,13 +264,6 @@ createInterface({ input: process.stdin }).on('line', line => {
   process.stdout.write(JSON.stringify({ type: 'response', id: request.id, command: request.type, success, data }) + String.fromCharCode(10));
 });
 `;
-async function fakeExtensionResolver(packageDir, extensions = []) {
-  await mkdir(path.join(packageDir, 'dist', 'core'), { recursive: true });
-  await writeFile(path.join(packageDir, 'dist', 'config.js'), 'export function getAgentDir() { return process.cwd(); }\n');
-  await writeFile(path.join(packageDir, 'dist', 'core', 'settings-manager.js'), 'export class SettingsManager { static create() { return {}; } }\n');
-  await writeFile(path.join(packageDir, 'dist', 'core', 'package-manager.js'),
-    `export class DefaultPackageManager { async resolve() { return { extensions: ${JSON.stringify(extensions)} }; } }\n`);
-}
 async function startRpcOnly(t, mode, options = {}) {
   const pi = await fakePi(t, Object.values(testedPiVersions()).at(-1));
   await writeFile(path.join(pi.packageDir, 'cli.js'), RPC_ONLY_PI);
