@@ -52,7 +52,6 @@ export interface PaneHostContext {
   clearBanner(id: string): void;
   listBanners(): PaneBanner[];               // 本插件当前的横幅
   mainSessions: MainSessionsApi;
-  userPresence: UserPresenceApi;
 }
 
 export interface MainSessionsApi {
@@ -73,47 +72,11 @@ export interface MainSessionInfo {
 }
 
 // 草案，P0 后冻结
-/** 由 pi-pane 服务端填写，插件不能伪造；用于审计和把确认请求路由回发起的标签页 */
+/** 由 pi-pane 服务端填写，插件不能伪造；用于审计和识别发起请求的标签页 */
 export interface RequestOrigin {
   client: "browser";
   connectionId: string;  // 发起请求的浏览器标签页连接
-  deviceId?: string;     // 该标签页登录时报告的设备密钥 id；只用于显示和路由，不是身份证明
   receivedAt: string;
-}
-
-// 草案，P0 后冻结
-export interface UserPresenceApi {
-  devices(): PresenceDevice[];                       // 当前已登录的浏览器设备
-  onDevicesChange(listener: () => void): () => void;
-  confirm(req: UserPresenceRequest): Promise<UserPresenceProof>;
-}
-
-export interface UserPresenceRequest {
-  title: string;
-  summary: string;              // Markdown，说明用户在确认什么
-  payload: unknown;             // 要签名的 JSON 值，由插件定义
-  origin?: RequestOrigin;       // 有值时优先在发起请求的标签页弹出
-  timeoutMs?: number;           // 默认 120000，最长 600000
-}
-
-export interface UserPresenceProof {
-  deviceId: string;
-  publicKey: string;            // SPKI，base64url
-  alg: "ECDSA-P256-SHA256";
-  signature: string;            // base64url
-}
-
-export interface PresenceDevice {
-  deviceId: string;
-  publicKey: string;            // SPKI，base64url
-  alg: "ECDSA-P256-SHA256";
-  label: string;                // 用户在设置页起的名字，如“办公室 Chrome”
-  connected: boolean;
-}
-
-/** confirm 失败时 reject 的错误 */
-export interface UserPresenceError extends Error {
-  code: "rejected" | "timeout" | "noDevice" | "unsupported";
 }
 
 // pane 协议 v1，草案，P0 后冻结
@@ -476,8 +439,11 @@ export interface BannerState extends PaneBanner {
   sourceUnavailable: boolean;    // 来源插件未加载、初始化失败、停用或卸载
 }
 
-export const PANE_PROTOCOL = 1;
-export function negotiateProtocol(peer: readonly [number, number], supported: readonly [number, number] = [1, 1]): number {
+/** pi-pane 当前的 pane 协议版本。 */
+export const PANE_PROTOCOL = 2;
+/** pi-pane 支持的 pane 协议范围：当前版本和上一个版本。 */
+export const PANE_PROTOCOL_RANGE: readonly [number, number] = [1, PANE_PROTOCOL];
+export function negotiateProtocol(peer: readonly [number, number], supported: readonly [number, number] = PANE_PROTOCOL_RANGE): number {
   for (const range of [peer, supported]) {
     if (!Array.isArray(range) || range.length !== 2 || !Number.isSafeInteger(range[0]) || !Number.isSafeInteger(range[1]) || range[0] < 1 || range[0] > range[1]) throw new Error("协议版本范围无效");
   }
