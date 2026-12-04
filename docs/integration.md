@@ -220,7 +220,7 @@ HTTP 签名入口的同步动作（包括 task takeover、limits、提问答复�
 | | `GET /v1/sessions/:id/history?before=&limit=` | 历史水位之前的更早条目 | 同上 |
 | | `GET /v1/sessions/:id/stream?epoch=&afterSeq=` | 实时事件流（SSE） | 同上 |
 | | `GET /v1/sessions/:id/diagnostics` | 各次 run 的退出诊断 | 同上 |
-| 收件箱 | `GET /v1/inbox?wait=25` | 长轮询通知：按创建时间、id 排序，每批最多 200 条，无游标；非空批后用 wait=0 连续拉取到空批，见 [tasks.md](tasks.md#投递) | 全部扩展、pane 插件 |
+| 收件箱 | `GET /v1/inbox?wait=25` | 长轮询通知：按创建时间、id 排序，每批最多 200 条，无游标；非空批后用 wait=0 连续拉取到空批，见 [tasks.md](tasks.md#投递)。每项为 `{ noticeId, dedupeKey, kind, payload, createdAt, processed }` | 全部扩展、pane 插件 |
 | | `POST /v1/inbox/ack` | 确认通知已写入会话文件（扩展）或已展示（pane 插件） | 同上 |
 | 变更流 | `GET /v1/changes?epoch=&afterSeq=` | 切片 2：领域对象变更（SSE），见“变更流” | pane 插件 |
 | 存档 | `POST /v1/archive/verify?limit=&cursor=` | 单会话或分页校验可见范围；主 Agent 级，更新校验元数据 | CLI |
@@ -229,7 +229,7 @@ HTTP 签名入口的同步动作（包括 task takeover、limits、提问答复�
 | 主会话定时项 | `/v1/main/*` | 后续设计：登记额度暂停、上报会话状态、创建和管理定时项、立即续跑。具体端点在实现时确定，见 [tasks.md](tasks.md#主会话的额度暂停定时发送与续跑) | 主会话扩展、pane 插件、CLI |
 | 管理 | `POST /v1/admin/shutdown` | 排空或强制关闭 | CLI |
 
-收件箱采用至少一次投递：返回通知时设置默认 120 秒的可见性超时，未确认项到期后可再次返回。扩展按 `dedupeKey` 去重，只有核实会话条目和完整磁盘记录后才调用 ack；ephemeral 会话单独记录内存送达，不声明已持久化。业务上取得结果与写入会话的确认互不替代。
+收件箱采用至少一次投递：返回通知时设置默认 120 秒的可见性超时，未确认项到期后可再次返回。扩展按 `dedupeKey` 去重，只有核实会话条目和完整磁盘记录后才调用 ack；ephemeral 会话单独记录内存送达，不声明已持久化。业务上取得结果与写入会话的确认互不替代：召集人用 `GET /v1/tasks/:id`（任务已结束时）或 `GET /v1/tasks/:id/result` 看到某一代的终态后，daemon 把这一代发给它的任务通知标为业务已处理，收件箱条目的 `processed` 为 `true`，已取走但未确认的这类通知立即重新可见；通知仍要写入会话并确认，扩展据 `processed` 不再为它唤醒主代理。
 
 各端点的访问控制见 [security.md](security.md#资源级访问控制)。请求和响应的完整字段在 `packages/protocol` 里以 TypeScript 类型和 JSON schema 给出；工具参数与 [tasks.md](tasks.md)、[board.md](board.md)、[meetings.md](meetings.md) 中的定义一一对应。
 

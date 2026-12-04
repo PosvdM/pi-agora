@@ -89,21 +89,38 @@ CLI、pane 插件和主会话里的扩展用 `host.key` 与 daemon 双向握手�
 
 ### 协作会话
 
-daemon 拉起协作会话时生成一次性 launch ticket，经环境变量 `AGORA_LAUNCH_TICKET` 传入。扩展启动后立即用 `POST /v1/auth/launch` 兑换连接 token，并从 `process.env` 删除该变量，避免 `bash` 子进程继承。ticket 绑定 runId，60 秒内有效、只能兑换一次；进程退出后对应 token 作废，重新拉起换新 ticket。环境变量在被删除之前对同一进程里的其他代码可见，实际暴露范围：
+daemon 拉起协作会话时生成一次性 launch ticket，经环境变量 `AGORA_LAUNCH_TICKET` 传入。扩展启动后立即用 `POST /v1/auth/launch` 兑换连接 token，并从 `process.env` 删除该变量，避免 `bash` 子进程继承。ticket 绑定 runId，60 秒内有效、只能兑换一次；进程退出后对应 token 作废，重新拉起换新 ticket。
 
-- explore、review、会议席位和书记用 `-ne` 只加载 agora 扩展，进程里没有其他扩展。
-- 生产 implement 同样固定 `-ne --no-mcp --no-approve`，只显式加载 agora 扩展。可选扩展、`builtin:mcp` 和 saved 项目信任尚不接受配置。agora 扩展在工厂函数的首个异步操作之前读取并删除 ticket；P0 对可选扩展/MCP 的实测只能作为后续隔离设计的依据，不能代替生产配置隔离。
+#### 子会话加载的扩展
+
+协作会话加载的扩展与同一 cwd 下普通 pi 主会话一致，再去掉排除名单里的项。用户的模型常由扩展提供（如 `pi-endpoints` 注册 provider），不加载它们子代理就找不到模型。
+
+- pi 以 `-ne` 关闭自己的扩展发现，扩展全部用 `-e` 显式传入。每次拉起前，驱动在短命子进程（`packages/daemon/src/harness/pi/extension-set-worker.ts`）里调用 pi 自己的 `SettingsManager` 和 `DefaultPackageManager`，按用户 agent 目录的 `settings.json`（`extensions`、`packages`，含包内过滤）和 agent 目录下自动发现的扩展得出集合。子进程的环境与将要拉起的 pi 相同，但去掉启动凭证和 daemon 地址，另加 `PI_OFFLINE=1`。
+- 项目不受信任，与子进程的 `--no-approve` 一致：项目级 settings 的扩展和包、`.pi/extensions` 不加载。pi 内置扩展不加载。缺失的包跳过，不安装。
+- 解析失败或超过 15 秒时拒绝拉起，错误码 `EAGORA_EXTENSION_SET`，`refusal: "environment"`，不退回到只加载 agora。
+- daemon 配置 `excludedExtensions` 列出的扩展不加载，格式见 [development.md](development.md#启动与配置)。默认排除 `npm:pi-web-ui`：它只注册 `/webui` 命令，调用时在工作目录写 `.pi-web`、起本机网页服务并打开浏览器，对子代理没有用处。
+- agora 扩展由 daemon 指定，是第一个 `-e`，只加载一份。用户集合里真实路径与它相同的扩展跳过；所在包的 `package.json` 名为 `@pi-agora/extension` 的扩展是另一份 agora（例如用户全局加载了另一个版本的检出），同样跳过，只用 daemon 指定的那一份，并在退出诊断的 `warnings` 里记一条。退出诊断的 `extensions` 字段列出本次加载和被排除的扩展。运行时另有核对，见[运行时核对](#运行时核对)。
+- 子代理加载的用户扩展视为可信代码，与主会话相同；agora 的工具白名单和 tool_call 拦截约束的是模型的工具调用，不约束扩展本身。其他扩展注册的工具不在 `--tools` 白名单里，模型调用不到。
+
+#### 启动凭证的暴露范围
+
+环境变量在被删除之前对同一进程里的其他代码可见：
+
+- pi 按 `-e` 的顺序逐个导入扩展模块并调用工厂函数（pi 1.8.0 的 `dist/core/extensions/loader.js` 中 `loadExtensionsInternal`）。agora 扩展排第一，在工厂函数的首个异步操作之前读取并删除 ticket，这时其他扩展的代码还没有执行。
+- 这一顺序是 pi 的实现细节。pi 改为先导入全部模块、再调用工厂时，其他扩展的模块顶层代码能读到 ticket。这项风险按同一系统用户的威胁模型接受：用户扩展本来就是可信代码，兜底见下一条。
 - 读到 ticket 的代码最多抢先兑换它：ticket 只能兑换一次，被抢先后 agora 扩展兑换失败，就绪检查不通过，run 被结束（见 [architecture.md](architecture.md#受管扩展的就绪检查)）；抢到的 token 只有该协作会话自己的权限，且随进程退出作废。兑换之后还要完成受管扩展的就绪检查，见 [architecture.md](architecture.md#受管扩展的就绪检查)。
 
 ## 可选扩展与 MCP 的隔离边界
 
-切片 1c 推迟可选扩展、MCP 白名单与 `implement.projectTrust: "saved"`，见 [#10](https://github.com/PosvdM/pi-agora/issues/10)。这与原设计在 1c 开放这些配置的范围不同：pi 1.5 CLI 没有独立 auth/models 路径；私有 `agentDir` 若复制 OAuth refresh token，会分叉凭证并可能使原登录失效。给 auth 文件建立链接也不能保证不同路径共用同一锁。只有 SDK 支持单独传入这些路径，采用它会扩大驱动和内部 API 的耦合，当前不引入第二种启动路径。
+子会话加载用户配置的扩展（见[子会话加载的扩展](#子会话加载的扩展)），与主会话共用用户的 agent 目录、凭证和扩展配置，按主会话的信任级别对待；不提供私有 agent 目录或只对子代理生效的扩展白名单，只提供排除名单。
 
-生产配置保持 fail closed。工具白名单不会阻止未列入名单的 MCP 服务器启动，因此不能只添加 `mcp__<server>__*` 就声称实现隔离。待 pi CLI 提供独立凭证路径或 MCP 来源覆盖能力后，再考虑私有配置目录、白名单 MCP 配置和已保存信任的受控投影；当前不复制凭证、不投影配置、不改变项目文件。
+MCP 仍用 `--no-mcp` 关闭，`-ns`、`--no-approve` 不变。MCP 白名单与 `implement.projectTrust: "saved"` 推迟，见 [#10](https://github.com/PosvdM/pi-agora/issues/10)。pi CLI 没有独立的 auth/models 路径；私有 `agentDir` 若复制 OAuth refresh token，会分叉凭证并可能使原登录失效。给 auth 文件建立链接也不能保证不同路径共用同一锁。只有 SDK 支持单独传入这些路径，采用它会扩大驱动和内部 API 的耦合，当前不引入第二种启动路径。
+
+MCP 配置保持 fail closed。工具白名单不会阻止未列入名单的 MCP 服务器启动，因此不能只添加 `mcp__<server>__*` 就声称实现隔离。待 pi CLI 提供独立凭证路径或 MCP 来源覆盖能力后，再考虑私有配置目录、白名单 MCP 配置和已保存信任的受控投影；当前不复制凭证、不投影配置、不改变项目文件。
 
 ## pi 版本与运行时核对
 
-协作会话的安全依赖一组 pi 的行为前提，例如 `-ne` 不加载其他扩展、每次工具执行都经过 `tool_call`。pi 没有版本上限，这些前提不靠版本号保证：能在运行时核对的，每次拉起子代理都核对，核对失败就拒绝拉起或停止运行；核对不了的，靠“已测过”名单和 CI 跟踪 pi 新版本来发现。
+协作会话的安全依赖一组 pi 的行为前提，例如 `-ne` 不加载 `-e` 以外的扩展、每次工具执行都经过 `tool_call`。pi 没有版本上限，这些前提不靠版本号保证：能在运行时核对的，每次拉起子代理都核对，核对失败就拒绝拉起或停止运行；核对不了的，靠“已测过”名单和 CI 跟踪 pi 新版本来发现。
 
 ### 版本门槛
 
@@ -123,10 +140,11 @@ daemon 拉起协作会话时生成一次性 launch ticket，经环境变量 `AGO
 
 | 前提 | 核对 | 位置 | 失败时 |
 | --- | --- | --- | --- |
-| 模型能调用的工具只有策略内的内置工具和 agora 自己的工具 | `pi.getAllTools()` 的每一项：内置工具的来源必须是 `builtin:<名称>` 且在策略的工具名单内；其他工具必须是 agora 的工具，来源路径与 agora 扩展模块的真实路径一致；暴露方式只能是 `direct`，不能带 `reachesTools`（不能调用或加载其他工具）；活动工具都在其中。另一个扩展注册同名工具覆盖内置 `read` 时，活动工具名单不变，只有这一项能发现 | 扩展：就绪前、最终授权、每次 `tool_call` 前后 | 不报告就绪或拒绝工具调用，上报 fatal 并关闭 pi |
+| 模型能调用的工具只有策略内的内置工具和 agora 自己的工具 | `pi.getAllTools()` 的每一项：暴露方式只能是 `direct`，不能带 `reachesTools`（不能调用或加载其他工具），这样只有活动工具能被调用；策略内的工具名只能来自 `builtin:<名称>`，agora 的工具名只能来自 agora 扩展模块的真实路径；其他用户扩展注册的工具可以存在，但不能占用这些名字，也不能是活动工具；活动工具都在其中。另一个扩展注册同名工具覆盖内置 `read` 时，活动工具名单不变，只有这一项能发现 | 扩展：就绪前、最终授权、每次 `tool_call` 前后 | 不报告就绪或拒绝工具调用，上报 fatal 并关闭 pi |
 | 项目目录不被信任（`--no-approve` 生效） | `ctx.isProjectTrusted()` 必须为 `false` | 同上 | 同上 |
 | 启动凭证不在进程环境中 | `process.env` 里没有 `AGORA_LAUNCH_TICKET` | 同上 | 同上 |
-| 没有加载其他扩展的命令、提示词模板或名单外的 skill | RPC `get_commands`：扩展命令的来源只能是 agora 扩展路径，skill 命令只能来自本次 `--skill` 传入的目录，不能有提示词模板，不认识的来源一律拒绝。命令的来源由 pi 按注册它的扩展填写，注册参数里的 `sourceInfo` 不被采用（1.5.0、1.7.0 实测） | daemon：RPC 二次核对之后、发送任务书之前，以及每次心跳 | 拉起时：拒绝拉起，任务失败，说明为“运行时安全核对未通过”；心跳时：停止运行 |
+| agora 扩展只加载了一份 | agora 扩展在工厂函数里把自己的真实路径登记到进程级的全局表（`Symbol.for("pi-agora.extension.instances")`），表里只能有本模块一项 | 同上 | 同上 |
+| 没有本次未加载的扩展的命令、提示词模板或名单外的 skill | RPC `get_commands`：扩展命令的来源只能是本次用 `-e` 加载的扩展（agora 扩展和驱动解析出的用户扩展），skill 命令只能来自本次 `--skill` 传入的目录，不能有提示词模板，不认识的来源一律拒绝。命令的来源由 pi 按注册它的扩展填写，注册参数里的 `sourceInfo` 不被采用（1.5.0、1.7.0 实测） | daemon：RPC 二次核对之后、发送任务书之前，以及每次心跳 | 拉起时：拒绝拉起，任务失败，说明为“运行时安全核对未通过”；心跳时：停止运行 |
 | 每次工具执行都经过 `tool_call` 并遵守 `block` | 扩展记录 `tool_call` 放行的调用 ID，同一 ID 还有未用掉的放行时不再放行；`tool_result` 的调用 ID 不在其中，或扩展的会话运行时不存在，就把结果替换成“agora 权限检查失败，已拒绝工具结果”（`isError: true`，`details` 一并清空）并停止运行。pi 对每个调用先调用 `tool_result` 处理器、再发 `tool_execution_end`（1.5.0、1.7.0 实测，并行批次相同），放行记录在 `tool_execution_end`、`agent_end` 和会话关闭时作废，被取消的调用留下的放行不能被之后复用同一 ID 的执行使用。并行批次里几个调用用同一 ID 时，被阻断的那个在准备阶段就发 `tool_execution_end`，事件里分不出是哪一个结束了，所以扩展按 `tool_execution_start` 计数，同一 ID 还有执行未结束时保留放行，最后一个结束时再作废。pi 只为实际执行过的调用发 `tool_result`，未知工具和参数错误不执行，不会误判 | 扩展 | 替换结果，上报 fatal 并关闭 pi。越权工具的输出不写入会话、不发给模型，但这次执行本身已经发生 |
 | 进程内不替换会话 | RPC `get_state`：会话文件必须是拉起时指定的文件，sessionId 必须存在且等于拉起核对时取得的值。daemon 入库的 pi 会话 ID 和心跳的基准取自同一次 `get_state` | daemon：拉起核对时，以及每次心跳（默认 10 秒） | 拉起时：拒绝拉起；心跳时：停止运行，原因为“会话发生未授权替换” |
 
@@ -136,7 +154,7 @@ pi 的 RPC 不转发扩展事件 `session_shutdown`，所以会话被替换只�
 
 下面这些前提运行时核对不了，或核对代价过高，靠“未测过”时的版本核对、CI 和定时跟踪 pi 新版本来发现：
 
-- `--no-mcp` 和 `-ne` 确实没有启动 MCP 服务器或其他子进程。只注册工具或命令的扩展能被上面的核对发现；不注册任何东西、只启动子进程的不能。就绪前核对 pi 的子进程见 [#47](https://github.com/PosvdM/pi-agora/issues/47)。
+- `--no-mcp` 确实没有启动 MCP 服务器，`-ne` 确实没有加载 `-e` 以外的扩展。用户扩展启动的子进程不在核对范围内，用户扩展视为可信代码。就绪前核对 pi 的子进程见 [#47](https://github.com/PosvdM/pi-agora/issues/47)。
 - `bash` 等工具启动的子进程看不到已删除的启动凭证：取决于 pi 构造子进程环境的方式。运行时只核对 `process.env`，兜底是凭证只能兑换一次。
 - pi 新增的、不经过工具和命令的行为，例如新的自动网络请求、自动加载的上下文、环境变量的传递方式。
 - 发给 provider 的工具声明与 `getAllTools()` 一致：各 provider 的请求格式不同，不做逐请求比对。

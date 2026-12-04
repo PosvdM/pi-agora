@@ -9,7 +9,7 @@
 | 位置 | pi 依赖 | 更换 Harness 时的工作 | 代价 |
 | --- | --- | --- | --- |
 | `packages/daemon/src/harness/pi/driver.ts`：`RpcSubprocessDriver.start` | `locatePi`、pi 版本门槛（`harness/pi/versions.ts` 的已测名单与 hostkit 的 `checkPiRules`）、hostkit 的 `spawnWriter` 与 pi RPC 启动门闩。 | 替换定位、版本约束和启动门闩；保持写锁先于会话写者、身份记录先于放行的保证。停止依赖 hostkit 的退出可见性，适配器在有效报告后只核对一次身份；alive / unknown 保锁，显式重试不重放底层停止。hostkit 的写者 API 也校验 pi 参数，不能直接当作通用进程启动器。 | 中 |
-| `packages/daemon/src/harness/pi/launch.ts`：`buildPiArgv` | `--mode rpc`、`--session-dir`、`--session`、`--model`、`--thinking`、`--tools`、资源开关和显式扩展 / skill 参数。 | 在新适配器中生成原生参数并验证资源隔离；当前参数顺序、默认工具及路径传递保持原样。 | 低 |
+| `packages/daemon/src/harness/pi/launch.ts`：`buildPiArgv`；`extensions.ts`、`extension-set-worker.ts` | `--mode rpc`、`--session-dir`、`--session`、`--model`、`--thinking`、`--tools`、资源开关和显式扩展 / skill 参数；用 pi 的私有模块（`SettingsManager`、`DefaultPackageManager`）解析用户配置的扩展，再按 `excludedExtensions` 和 agora 去重筛选。 | 在新适配器中生成原生参数并验证资源隔离；当前参数顺序、默认工具及路径传递保持原样。 | 低 |
 | `packages/daemon/src/index.ts`：`DaemonOptions/startDaemon/childEnvironment`；`main.ts` | `piPath`、`extensionPath`、默认 pi 扩展产物位置、`--pi-path` / `--extension-path`，清理环境中的 `PI_PANE_HOME`。 | 在了解目标接口后确定 Harness 选择和配置兼容；保留现有启动参数。 | 中 |
 
 ## RPC 命令与事件
@@ -67,7 +67,7 @@
 | 位置 | pi 依赖 | 更换 Harness 时的工作 | 代价 |
 | --- | --- | --- | --- |
 | `harness/pi/driver.ts`：`resolveSkills`；`harness/pi/launch.ts` | 动态导入 pi 私有 `dist/core/skills.js` 的 `loadSkillsFromDir`；默认用户 skills、配置路径与 `SKILL.md`；`-ns -np --skill`。 | 替换发现、名字解析与显式加载；保留同名歧义拒绝、真实目录去重、不查项目 skill。 | 中 |
-| `tasks.ts`、`auth.ts` 的 `RunPolicy`、`extension/src/permissions.ts`；配置 `skillDirectories/defaultSkills` | 名单继承收紧、只读根授权与 pi 工具路径检查结合。`-ne --no-mcp` 关闭 MCP，当前没有可选 MCP 配置。 | 复用名单规则，适配工具访问语义；开放 MCP 前单独验证服务器启动隔离、异步注册与 exposure。 | 中；跨层权限验证高 |
+| `tasks.ts`、`auth.ts` 的 `RunPolicy`、`extension/src/permissions.ts`；配置 `skillDirectories/defaultSkills` | 名单继承收紧、只读根授权与 pi 工具路径检查结合。`--no-mcp` 关闭 MCP，当前没有可选 MCP 配置；用户扩展的工具不在 `--tools` 白名单内。 | 复用名单规则，适配工具访问语义；开放 MCP 前单独验证服务器启动隔离、异步注册与 exposure。 | 中；跨层权限验证高 |
 
 ## 路径规则（经 hostkit）
 
