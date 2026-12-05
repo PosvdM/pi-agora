@@ -111,7 +111,7 @@ test('host 直接接管主会话租约并写审计；旧 expectedConnectionId �
   ]);
 });
 
-test('host 的用户级操作失败时只写一条 rejected 审计', { todo: '源码问题：路由内调用 executeUser 的动作失败后，perform 的 catch 按 userOperation 再写一条 rejected' }, async t => {
+test('host 的用户级操作失败时只写一条 rejected 审计', async t => {
   const f = await setup(t);
   const principalId = f.daemon.auth.authenticate(`Bearer ${f.main.token}`).principalId;
   assert.equal((await f.http(f.pane, 'POST', `/v1/principals/${principalId}/takeover`, { expectedConnectionId: 'conn_old' })).status, 409);

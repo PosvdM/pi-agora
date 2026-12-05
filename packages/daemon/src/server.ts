@@ -79,6 +79,13 @@ function userOperation(pathname: string, method: string, conn: Connection): { ac
   }
 }
 const failureReason = (error: unknown) => error instanceof AgoraError ? error.code : "execution_failed";
+/** executeUser 已为这些错误写过 rejected 审计；路由内直接调用 executeUser 的动作失败时，外层不再按路径重复记录。 */
+const audited = new WeakSet<object>();
+function rejectUser(context: ServerContext, action: string, target: string, user: UserAct, error: unknown): never {
+  context.security.record(action, target, user.requestedBy, "rejected", failureReason(error));
+  if (typeof error === "object" && error !== null) audited.add(error);
+  throw error;
+}
 /** host 连接以用户身份执行用户级操作；同步动作的业务写入和审计在同一事务内提交，异步动作结束后写审计。 */
 async function executeUser(context: ServerContext, conn: Connection, action: string, target: string, params: Record<string, unknown>): Promise<unknown> {
   if (conn.type !== "host:cli" && conn.type !== "host:pane") throw new AgoraError(403, "user_required", "此操作只能由用户在 pi-pane 或 agora CLI 中执行");
@@ -89,19 +96,13 @@ async function executeUser(context: ServerContext, conn: Connection, action: str
       const value = await execute();
       context.security.record(action, target, user.requestedBy, "applied");
       return value;
-    } catch (error) {
-      context.security.record(action, target, user.requestedBy, "rejected", failureReason(error));
-      throw error;
-    }
+    } catch (error) { rejectUser(context, action, target, user, error); }
   }
   try { return context.store.transaction(() => {
     const value = execute();
     context.security.record(action, target, user.requestedBy, "applied");
     return value;
-  }); } catch (error) {
-    context.security.record(action, target, user.requestedBy, "rejected", failureReason(error));
-    throw error;
-  }
+  }); } catch (error) { rejectUser(context, action, target, user, error); }
 }
 function executeUserAction(context: ServerContext, conn: Connection, action: string, target: string, params: Record<string, unknown>, user: UserAct): unknown {
   if (action === "agora.request.answer" || action === "agora.request.cancel") return context.requests.updateUser(conn, target, action.slice("agora.request.".length), params, user);
@@ -142,7 +143,7 @@ export function createHttpServer(context: ServerContext) {
         catch (error) {
           if (!(error instanceof AgoraError) || error.code !== "user_required" || !conn) {
             const operation = conn ? userOperation(url.pathname, method, conn) : undefined;
-            if (operation) context.security.record(operation.action, operation.target, conn!.principalId ?? conn!.type, "rejected", failureReason(error));
+            if (operation && !audited.has(error as object)) context.security.record(operation.action, operation.target, conn!.principalId ?? conn!.type, "rejected", failureReason(error));
             throw error;
           }
           const pending = object(error.details);
