@@ -162,6 +162,11 @@ UPDATE operations SET state='succeeded',status=200,result=(SELECT COALESCE(c.res
     WHERE c.id=json_extract(operations.result,'$.confirmation.confirmationId'))
   WHERE state='awaiting_confirmation' AND EXISTS(SELECT 1 FROM pending_confirmations c
     WHERE c.id=json_extract(operations.result,'$.confirmation.confirmationId') AND c.state='confirmed');
+-- 执行中被中断的待确认，旧 daemon 可能已完成副作用（如创建了任务），不能报“未执行”。
+UPDATE operations SET state='failed',status=409,
+    result='{"error":{"code":"operation_interrupted","message":"操作在执行中被中断，可能已经执行；重试前请先核对结果"}}'
+  WHERE state='awaiting_confirmation' AND EXISTS(SELECT 1 FROM pending_confirmations c
+    WHERE c.id=json_extract(operations.result,'$.confirmation.confirmationId') AND c.state='executing');
 UPDATE operations SET state='failed',status=409,
     result='{"error":{"code":"confirmation_removed","message":"待确认未执行，请重新发起操作"}}'
   WHERE state='awaiting_confirmation';

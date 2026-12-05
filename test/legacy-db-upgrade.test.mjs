@@ -103,7 +103,7 @@ test('旧数据目录升级后 daemon 正常启动，遗留待确认被结束并
   assert.equal(rows(home, "SELECT COUNT(*) AS n FROM security_audit WHERE reason='confirmation_removed'")[0].n, 2);
 });
 
-test('升级时正在执行的待确认记为中断失败，等待它的幂等操作不重放', async t => {
+test('升级时正在执行的待确认记为中断失败，等待它的幂等操作不重放，错误说明可能已执行', async t => {
   const defer = cleanups(t);
   const home = await legacyHome(defer, db => {
     db.prepare("UPDATE pending_confirmations SET state='executing' WHERE target='taskLimitDefaults'").run();
@@ -117,4 +117,9 @@ test('升级时正在执行的待确认记为中断失败，等待它的幂等�
   assert.ok(!audit.some(row => row.reason === 'confirmation_removed'));
   const replay = await client.request('POST', '/v1/settings/taskLimitDefaults', { value: { maxTokens: 60_000_000 } }, { idempotencyKey: 'legacy-awaiting' }).then(() => null, error => error);
   assert.equal(replay?.status, 409);
+  // 旧 daemon 可能已执行，不能报“未执行、请重新发起”，否则调用方换键重发会重复执行。
+  assert.equal(replay?.code, 'operation_interrupted');
+  const stored = JSON.parse(rows(home, "SELECT result FROM operations WHERE key='legacy-awaiting'")[0].result);
+  assert.match(stored.error.message, /可能已经执行.*重试前请先核对/);
+  assert.doesNotMatch(stored.error.message, /未执行/);
 });

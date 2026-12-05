@@ -111,7 +111,7 @@ cleanup 在有未提交改动且未指定 `discard` 时返回 `409 worktree_dirt
 - **不重复执行**：同一 key 的请求只执行一次。
 - **重复请求返回当前状态**：同一 key 再次请求时，操作已结束则返回最终结果（成功或失败，与第一次结束时相同）；尚未结束则返回 `202` 和当前状态（`{ "operation": { "id": "op_…", "state": "in_progress" } }`），不返回旧的中间响应。只有最终结果被缓存。
 - **参数不同**：同一 key、请求指纹不同，返回 `409 idempotency_mismatch`，不执行，也不返回原操作的结果。
-- **旧版本留下的记录**：数据库升级到 schema 8 时，仍在等待用户确认的操作记录结束为 `409 confirmation_removed`（对应的确认已执行的，取其结果），用同一 key 重放不会执行，见 [architecture.md](architecture.md#数据库迁移)。
+- **旧版本留下的记录**：数据库升级到 schema 8 时，仍在等待用户确认的操作记录结束为 `409 confirmation_removed`（对应的确认已执行的，取其结果；确认正在执行、可能已经生效的，结束为 `409 operation_interrupted`，调用方应先核对结果再决定是否重新发起），用同一 key 重放不会执行，见 [architecture.md](architecture.md#数据库迁移)。
 - **pane 插件侧**：把 `ActionInvocation.idempotencyKey` 原样作为该头的值，每次 `invoke` 都把请求转给 daemon，不在插件里缓存中间结果；按 daemon 返回的当前状态映射 `ActionResult`（见“动作”）。`needsInput` 之后的再次提交使用 pi-pane 生成的 `<原 key>/<n>`，是另一次操作。与 pane 协议的约定一致：同一 key 只执行一次，还在处理时返回 `pending`，结束后返回最终结果。
 
 ### 任务预算、额度与用量字段
