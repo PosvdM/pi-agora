@@ -12,12 +12,19 @@ export const PROTOCOL_VERSION = 2;
 export const PROTOCOL_RANGE = { min: 2, max: 2 } as const;
 export interface ProtocolRange { min: number; max: number }
 
+/** 后台与客户端的协议版本不兼容。说明里写明哪一方过旧、该怎么处理，调用方应原样交给用户。 */
+export class AgoraProtocolError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AgoraProtocolError';
+  }
+}
 export function negotiateProtocol(remote: ProtocolRange, local: ProtocolRange = PROTOCOL_RANGE): number {
   const valid = (range: ProtocolRange) => Number.isSafeInteger(range.min) && Number.isSafeInteger(range.max) && range.min >= 1 && range.min <= range.max;
-  if (!valid(remote) || !valid(local)) throw new Error('协议版本不兼容，请运行 agora shutdown 后启动兼容版本');
+  if (!valid(remote) || !valid(local)) throw new AgoraProtocolError('协议版本不兼容，请运行 agora shutdown 后启动兼容版本');
   const versions = `后台支持协议 ${remote.min}–${remote.max}，客户端支持 ${local.min}–${local.max}`;
-  if (remote.max < local.min) throw new Error(`agora 后台版本过旧（${versions}），请运行 agora shutdown 停止旧后台，再用新版本启动`);
-  if (remote.min > local.max) throw new Error(`agora 客户端版本过旧（${versions}），请升级 agora CLI、扩展和 pane 插件`);
+  if (remote.max < local.min) throw new AgoraProtocolError(`agora 后台版本过旧（${versions}），请运行 agora shutdown 停止旧后台，再用新版本启动`);
+  if (remote.min > local.max) throw new AgoraProtocolError(`agora 客户端版本过旧（${versions}），请升级 agora CLI、扩展和 pane 插件`);
   return Math.min(local.max, remote.max);
 }
 

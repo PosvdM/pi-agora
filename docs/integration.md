@@ -590,7 +590,7 @@ GET /v1/health
 ```
 
 - 主机与 launch 连接都先读取 `/v1/health`，校验协议范围并选择双方区间交集中的最大值，固定为该连接之后每个请求（包括认证、业务和续期）的 `Agora-Protocol` 头。主机连接还核对 health、发现记录与握手中的 instanceId 一致，并按 host.key 验证 serverProof；health 不能替代身份认证。
-- 没有交集时，在发送 clientProof 或 launch ticket 前拒绝连接，报错说明哪一方过旧：daemon 过旧时提示运行 `agora shutdown` 停止旧 daemon 后用新版本启动，客户端过旧时提示升级 agora CLI、扩展和 pane 插件。CLI 以非零状态退出，pane 插件激活失败并显示这条错误。不会因版本不兼容而自动启动另一个 daemon。
+- 没有交集时，在发送 clientProof 或 launch ticket 前拒绝连接，报错说明哪一方过旧：daemon 过旧时提示运行 `agora shutdown` 停止旧 daemon 后用新版本启动，客户端过旧时提示升级 agora CLI、扩展和 pane 插件。这类错误的类型是 `AgoraProtocolError`（`packages/protocol/src/client.ts`），各客户端把说明原样交给用户：CLI 以非零状态退出，pane 插件激活失败并显示这条错误，Pi 扩展的主会话初始化失败并在错误通知里显示这条错误。不会因版本不兼容而自动启动另一个 daemon。
 - 请求头里的版本不在 daemon 的区间内时，daemon 返回 `426 protocol_unsupported`，`details` 里带 daemon 的区间。
 - `agora shutdown` 例外：它的含义在协议 1、2 之间没有变化，CLI 只为这条命令接受协议 1–2，升级后仍能用新 CLI 停止旧 daemon。
 - 增加可选字段、增加端点不升版本；删除或改变字段语义才升版本。daemon 通常同时支持当前和上一个版本。
