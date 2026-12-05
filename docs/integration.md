@@ -1,6 +1,6 @@
 # 集成协议
 
-> 本文描述完整集成设计。切片 1c 开放任务、提问、最终就绪、待确认、设备签名、安全状态、设置与审计；1d 提供任务存档、会话快照、历史、事件流和在线签名删除。浏览器交互、`/v1/changes` 和按 pane 父节点筛选会话在切片 2 接入；pane、board 和会议按后续切片提供，下表中对应后续切片的端点不表示已经开放。当前实现见 [development.md](development.md)。
+> 本文描述完整集成设计。切片 1c 开放任务、提问、最终就绪、安全状态、设置与审计；1d 提供任务存档、会话快照、历史、事件流和在线删除存档。浏览器交互、`/v1/changes` 和按 pane 父节点筛选会话在切片 2 接入；pane、board 和会议按后续切片提供，下表中对应后续切片的端点不表示已经开放。当前实现见 [development.md](development.md)。
 
 本文定义 pi-agora 自己对外的接口，以及 agora 如何接入 pi-pane：
 
@@ -15,9 +15,9 @@
 
 | 内容 | 以哪里为准 |
 | --- | --- |
-| pane 协议（`TreeNode`、`TreeChange`、`SessionSnapshot`、`SessionStreamEvent`、`PanelSpec`、`PanelContent`、`ActionSpec`、`ActionTarget`、`ActionInvocation`、`FormSpec`、`PaneNotification`、`RequestOrigin`、`userPresence` 等类型，渲染与同步规则，pane 协议版本） | pi-pane 仓库的 `docs/plugin-api.md` |
+| pane 协议（`TreeNode`、`TreeChange`、`SessionSnapshot`、`SessionStreamEvent`、`PanelSpec`、`PanelContent`、`ActionSpec`、`ActionTarget`、`ActionInvocation`、`FormSpec`、`PaneNotification`、`RequestOrigin` 等类型，渲染与同步规则，pane 协议版本） | pi-pane 仓库的 `docs/plugin-api.md` |
 | pi-hostkit（RPC 传输、进程、锁、路径） | pi-hostkit 仓库的 [docs/design.md](https://github.com/PosvdM/pi-hostkit/blob/main/docs/design.md) |
-| 安全模型（principal、用户确认、设备配对、访问控制） | 本仓库 [security.md](security.md) |
+| 安全模型（principal、用户级操作、访问控制、审计） | 本仓库 [security.md](security.md) |
 | daemon HTTP API、daemon 侧会话视图与变更流、agora → pane 协议的映射、archive adapter | 本文及 pi-agora 的其他文档 |
 
 本文用到 pane 协议的类型时只写类型名和语义，不重复定义字段。
@@ -34,7 +34,7 @@ pi-hostkit        ◄── daemon、extension（pi-pane 服务端也依赖它�
 
 - `daemon`、`extension`、`cli`、`archive`、`protocol` 都不依赖 pi-pane。不装 pi-pane 时 pi-agora 完整可用。
 - 只有 `packages/pane-plugin` 把 `@pi-pane/plugin-api` 作为 peer 依赖，负责把 agora 的数据翻译成 pane 协议。pane 协议升级时只需改这个包。
-- 插件固定使用 pi-pane 提交 `dae5aaf68de453e1c2356bfe6ff647c23ba135c9` 的协议源码。monorepo 子包通过只读 `vendor/plugin-api` 副本参与离线构建；来源记录、哈希、CI 比对和升级步骤见 [pane-plugin.md](pane-plugin.md#协议副本)。禁止手工修改副本。
+- 插件固定使用 pi-pane 提交 `79f8f1c75a9ca214d601ed2a7309f0052ba447f8` 的协议源码。monorepo 子包通过只读 `vendor/plugin-api` 副本参与离线构建；来源记录、哈希、CI 比对和升级步骤见 [pane-plugin.md](pane-plugin.md#协议副本)。禁止手工修改副本。
 - `packages/archive` 提供 `projectUserView` 和 `projectPartials`，在线与离线共用用户聊天分支和中断块投影（见 [archive.md](archive.md#三种投影)）。pi 专有文件解析位于共享的 `packages/harness-pi`，archive 不依赖 daemon。
 
 
@@ -42,15 +42,15 @@ pi-hostkit        ◄── daemon、extension（pi-pane 服务端也依赖它�
 
 ```text
 浏览器 ──HTTP/WebSocket──► pi-pane 服务端 ──► 主会话 pi --mode rpc ──► agora 扩展（agent:main）──┐
-  ▲ 设备密钥签名               │                                                              │
-  └── userPresence.confirm ◄──┴─ agora pane 插件（host:pane）──HTTP──► agora daemon ◄──────────┘
+                               │                                                              │
+                               └─ agora pane 插件（host:pane）──HTTP──► agora daemon ◄──────────┘
                                         │
                                         └─ daemon 不在线时：archive adapter 只读打开存档
 ```
 
 - **浏览器只连 pi-pane**，不持有任何 daemon 凭证；daemon 拒绝带 `Origin` 头的请求。
 - pi-pane 托管的主会话里装着 agora 扩展，它和终端里的主代理一样，以 `agent:main` 身份连 daemon。
-- agora pane 插件运行在 pi-pane 服务端进程里，以 `host:pane` 身份连 daemon，只有主 Agent 级权限。用户级操作由插件向 daemon 取挑战，经 `ctx.userPresence.confirm()` 交给浏览器签名，再把签名转交 daemon（见 [security.md](security.md#经-pi-pane-确认)）。
+- agora pane 插件运行在 pi-pane 服务端进程里，以 `host:pane` 身份连 daemon。用户在浏览器里发起的用户级操作由插件直接转给 daemon，daemon 以 `user` 身份执行（见 [security.md](security.md#用户级操作的执行)）。
 
 ## daemon HTTP API 概要
 
@@ -58,16 +58,8 @@ pi-hostkit        ◄── daemon、extension（pi-pane 服务端也依赖它�
 
 - 地址：`http://127.0.0.1:<port>/v1/...`，端口从 `AGORA_HOME/run/daemon.json` 读取。
 - 鉴权：除 `GET /v1/health` 和 `/v1/auth/*` 外，所有请求带 `Authorization: Bearer <连接 token>`。身份只由 token 决定，请求体里的身份字段一律忽略。
-- **以用户身份执行**：用户级端点要求请求头 `Agora-Act-As: user`。daemon 不直接执行，而是生成待确认并返回 `202`：
-
-  ```json
-  { "confirmation": { "confirmationId": "cf_71d2", "challenge": { "action": "agora.request.answer", "target": "rq_31c0",
-      "paramsHash": "…", "nonce": "…", "expiresAt": "2026-11-05T10:26:00Z" },
-      "title": "答复提问 rq_31c0", "summary": "选择：方案 B", "expiresAt": "2026-11-05T10:26:00Z" } }
-  ```
-
-  签名提交到 `POST /v1/confirmations/:id/sign` 后，响应体为原操作的结果。`userConfirmation = off` 时，仅 `host:cli` 的非强制签名用户级请求可直接执行；未签名预算封顶仍有效，设备及安全设置等动作仍按强制签名规则处理（见 [security.md](security.md#只用终端)）。
-- 协议版本：每个请求带 `Agora-Protocol: 1`，见“版本协商”。
+- **以用户身份执行**：`host:cli`、`host:pane` 调用用户级操作时，daemon 以 `user` 身份直接执行，返回原操作的结果并写审计；不需要额外的请求头。Agent 连接调用时被拒：在线删除存档对 `agent:main` 返回 `403 user_required`；根任务 spawn、limits 超过封顶返回 `403 budget_cap_exceeded`；修改设置、确认知悉、两种接管，以及 `agent:child` 删除存档，返回 `403 forbidden`。原召集人操作已被用户接管的任务、会话或提问时得到 `403 task_taken_over`。逐项对照和审计见 [security.md](security.md#agent-的拒绝码)。范围和审计见 [security.md](security.md#用户级操作的执行)。
+- 协议版本：每个请求带 `Agora-Protocol: 2`，见“版本协商”。
 - 请求和响应都是 JSON（UTF-8）。时间用 ISO 8601 UTC 字符串。
 - **幂等**：有副作用的 `POST` 支持 `Idempotency-Key` 头，见下文“幂等”。
 - 列表分页：`?limit=&cursor=`，响应 `{ "items": [...], "nextCursor": "..." }`。`limit` 默认 50，最大 200。
@@ -79,13 +71,13 @@ pi-hostkit        ◄── daemon、extension（pi-pane 服务端也依赖它�
 
   | HTTP | code（示例） |
   | --- | --- |
-  | 202 | `confirmation_required`（不是错误；带 `confirmation`） |
+  | 202 | 不是错误：同一幂等键的操作仍在进行中，带 `operation`（见“幂等”） |
   | 400 | `invalid_params`、`invalid_ref`、`duplicate_role`、`unanswered_objections`、`exceeds_concurrency` |
   | 401 | `unauthenticated`、`token_expired` |
-  | 403 | `forbidden`（权限档位、角色或 ACL 不允许）、`signature_invalid`、`device_unknown` |
+  | 403 | `forbidden`（权限档位、角色或 ACL 不允许，包括只对 host 开放的入口）、`task_taken_over`（目标任务或其祖先已被用户接管、调用方不在被接管的子树内；调低预算时目标子树里有已被接管的任务也返回它。判定范围和各入口的先后见 [security.md](security.md#agent-的拒绝码)）、`user_required`（业务层判断出的用户级操作，目前只有 `agent:main` 在线删除存档会收到）、`budget_cap_exceeded`（Agent 超过单树或每日封顶）、`budget_limit_exceeded`（下级预算超过祖先） |
   | 404 | `not_found` |
   | 409 | `lease_held`、`conflict`（条件迁移失败）、`invalid_state`、`already_handled`、`idempotency_mismatch`、`harness_refused`（Harness 拒绝运行，见“任务预算、额度与用量字段”中的 skills） |
-  | 410 | `confirmation_expired`、`cursor_expired` |
+  | 410 | `cursor_expired` |
   | 426 | `protocol_unsupported` |
   | 503 | `draining`（daemon 正在排空，拒绝新任务） |
 
@@ -97,17 +89,15 @@ pi-hostkit        ◄── daemon、extension（pi-pane 服务端也依赖它�
 
 cleanup 在有未提交改动且未指定 `discard` 时返回 `409 worktree_dirty`。含 gitlink（子模块）的 worktree 返回 `409 worktree_submodules`，包括指定 `discard` 的请求；需调用方手动验收和清理，不能以 `discard` 绕过 Git 子仓库配置的安全边界。
 
-提问返回 targetId（当前接收方）、route（逐级转交链）和 revision；答复始终送给 askerId。主代理也能 ask，直接面向 user。host 答复或取消必须通过用户确认；直接接收方 Agent 可答复发给自己的提问。已转交给 user 的提问不能由原提问者或原接收方 Agent 答复、取消。answeredVia 返回实际确认方式、发起方和设备信息，保护关闭时 CLI 答复的 confirmedBy 为 none。
+提问返回 targetId（当前接收方）、route（逐级转交链）和 revision；答复始终送给 askerId。主代理也能 ask，直接面向 user。host 答复或取消是用户级操作，以 `user` 身份执行；直接接收方 Agent 可答复发给自己的提问。已转交给 user 的提问不能由原提问者或原接收方 Agent 答复、取消。用户答复的提问 `answeredBy` 为 `user`，`answeredVia` 为 `{ requestedBy }`，记录实际发起的 `host:cli` 或 `host:pane`。
 
 子会话 inbox 只向最终就绪、未停止的 run 返回通知。run 未持有推理名额时只返回静默通知；需要推理的通知必须等 run 获得名额后领取。父任务处于 waiting_children 时，下级终态通知不受 notify: silent 限制：daemon 为其排队或重新拉起，并在通知 payload 中设置 triggerTurn: true，扩展据此真正启动回合。静默投递不领取名额，启动恢复扫描也不因纯静默 outbox 唤醒任务。
 
-### 安全查询与确认执行
+### 安全查询与用户级操作
 
-`GET /v1/settings` 返回扁平的有效配置，不返回整个安全状态；安全状态通过 `GET /v1/security/state` 查询。`GET /v1/confirmations`、`GET /v1/devices` 与 `GET /v1/audit` 都返回 `{ items }`。待确认与审计支持 `limit`、`cursor`，默认 50 条，最多 200 条；待确认使用记录水位，审计使用 `seq` 水位；两者返回 `nextCursor`，为 null 表示已到末尾。
+`GET /v1/settings` 返回扁平的有效配置 `{ agentLimitCap, taskLimitDefaults, tokenAccounting, meetingLimitDefaults }`，不返回整个安全状态；安全状态通过 `GET /v1/security/state` 查询，返回 `{ alerts, config }`。`GET /v1/audit` 返回 `{ items, nextCursor }`，支持 `target`、`limit`、`cursor`，默认 50 条，最多 200 条，游标为 `seq` 水位，`nextCursor` 为 null 表示已到末尾。
 
-host 可读取全部待确认，主 Agent 只能读取 `requestedBy` 为自己的记录。host 可取消其他 host 或主 Agent 发起的待确认，用于浏览器拒绝 CLI 请求；主 Agent 只能取消自己发起的待确认。取消与过期不等于同意。
-
-HTTP 签名入口的同步动作（包括 task takeover、limits、提问答复与取消）与 nonce、待确认状态及审计共用事务；spawn、recover 和 archive delete 使用异步确认，先提交 `executing` 并消费 nonce，再执行文件或进程操作。重启把遗留 `executing` 标为 `failed`、`operation_interrupted`，不重放。同步动作执行时业务状态已变（`409 conflict`、`409 already_handled`）的待确认同样结束为 `failed`。字段与回滚规则见 [security.md](security.md#验签)。
+用户级的同步动作（包括 task takeover、limits、租约接管、提问答复与取消）与审计共用事务；spawn、recover 和 archive delete 执行结束后再写审计，archive delete 另在删除文件前写一条 `executing`。执行失败时写 `rejected` 审计并返回原错误。规则见 [security.md](security.md#用户级操作的执行)。
 
 ### 主会话重连
 
@@ -117,11 +107,11 @@ HTTP 签名入口的同步动作（包括 task takeover、limits、提问答复�
 
 `Idempotency-Key` 标识的是**一次操作**，不是一份响应快照：
 
-- **记录**：daemon 以（principal，key）为键保存操作记录：请求指纹（方法、路径、规范化请求体的 sha256）、操作 id、当前状态（`in_progress`、`awaiting_confirmation`、`succeeded`、`failed`）和最终结果。记录保留 24 小时。
+- **记录**：daemon 以（principal，key）为键保存操作记录：请求指纹（方法、路径、规范化请求体的 sha256）、操作 id、当前状态（`in_progress`、`succeeded`、`failed`）和最终结果。记录保留 24 小时。
 - **不重复执行**：同一 key 的请求只执行一次。
-- **重复请求返回当前状态**：同一 key 再次请求时，操作已结束则返回最终结果（成功或失败，与第一次结束时相同）；尚未结束则返回 `202` 和当前状态（如 `{ "operation": { "id": "op_…", "state": "awaiting_confirmation", "confirmation": { … } } }`），不返回旧的中间响应。只有最终结果被缓存。
+- **重复请求返回当前状态**：同一 key 再次请求时，操作已结束则返回最终结果（成功或失败，与第一次结束时相同）；尚未结束则返回 `202` 和当前状态（`{ "operation": { "id": "op_…", "state": "in_progress" } }`），不返回旧的中间响应。只有最终结果被缓存。
 - **参数不同**：同一 key、请求指纹不同，返回 `409 idempotency_mismatch`，不执行，也不返回原操作的结果。
-- **后台完成**：用户级操作在待确认被签名、执行之后，daemon 把操作记录更新为最终结果；之后用同一 key 查询得到的就是这个结果。待确认被拒绝或过期时，操作记录的最终结果为失败（`confirmation_cancelled`、`confirmation_expired`）；待确认因执行失败结束为 `failed` 时为其失败原因，如业务状态已变时为 `409 conflict` 或 `409 already_handled`。
+- **旧版本留下的记录**：数据库升级到 schema 8 时，仍在等待用户确认的操作记录结束为 `409 confirmation_removed`（对应的确认已执行的，取其结果；确认正在执行、可能已经生效的，结束为 `409 operation_interrupted`，调用方应先核对结果再决定是否重新发起），用同一 key 重放不会执行，见 [architecture.md](architecture.md#数据库迁移)。
 - **pane 插件侧**：把 `ActionInvocation.idempotencyKey` 原样作为该头的值，每次 `invoke` 都把请求转给 daemon，不在插件里缓存中间结果；按 daemon 返回的当前状态映射 `ActionResult`（见“动作”）。`needsInput` 之后的再次提交使用 pi-pane 生成的 `<原 key>/<n>`，是另一次操作。与 pane 协议的约定一致：同一 key 只执行一次，还在处理时返回 `pending`，结束后返回最终结果。
 
 ### 任务预算、额度与用量字段
@@ -151,13 +141,13 @@ HTTP 签名入口的同步动作（包括 task takeover、limits、提问答复�
 - `revision`：会话行修订号，不受其他会话影响。以下变化使它递增：任务状态迁移写入会话状态（包括预算暂停）、用户接管改写任务当前会话的召集人、存档状态或校验结果更新。返工开始新一代时会话状态改回 `running`，以及停止中标记、pi 会话 ID、结束时间的变化，都不递增；因此它不能用来判断会话状态是否变过，只用于存档删除的版本核对。列表、详情、快照响应和 `agora_status` 事件返回的 `revision` 都是它，存档删除的 `expectedRevision` 也与它比较；客户端回填刚读到的值即可。
 - `treeRevision`：列表和详情返回的树修订号，取该会话及其任务最近一次变更的 `seq` 与最近 `tree/all` 结构标记 `seq` 的较大值，与变更流同一口径。pane 插件按[修订号的换算](#同步与按需加载)用它填 `TreeNode.revision`。它会随其他任务的结构迁移变化，不能用作删除等条件操作的版本。
 
-`packages/protocol` 的 `SessionSummary`（列表项和详情）声明这两个字段，`SessionSnapshot` 声明 `revision`。daemon 协议版本仍为 1，`treeRevision` 不另行协商：pane 插件读到缺少 `treeRevision` 的列表项或详情时，判定对方是旧版 daemon，树快照、子节点分页和树订阅都报错，提示运行 `agora shutdown` 后重新启动后台，不用会话行 `revision` 顶替。
+`packages/protocol` 的 `SessionSummary`（列表项和详情）声明这两个字段，`SessionSnapshot` 声明 `revision`。`treeRevision` 是在协议 1 内增加的字段，不另行协商：pane 插件读到缺少 `treeRevision` 的列表项或详情时，判定对方是旧版 daemon，树快照、子节点分页和树订阅都报错，提示运行 `agora shutdown` 后重新启动后台，不用会话行 `revision` 顶替。
 
 列表、详情、快照、历史、事件流、诊断及完整性校验统一使用会话 ACL：host 全读；主 Agent 只读自己的会话及自己召集的任务树，拒绝跨越接管边界；协作子代理没有全量会话视图权限。异步读取返回前复查 ACL。SSE 每次写出事件前同步复查身份和权限，用户接管等权限变化提交后产生的事件不会发给已失去权限的连接，连接随即关闭；空闲连接每秒复查一次。
 
 `POST /v1/archive/verify` 接受 `{ sessionId? }`。指定 ID 时返回单会话校验结果；省略时按当前身份可见范围分页，查询参数 `limit` 默认 200、上限 200，`cursor` 为不透明水位，响应 `{ items, nextCursor }`，末页 `nextCursor` 为 `null`。CLI 无 ID 时自动跟页并拒绝重复游标。在线校验更新元数据并通知异常；离线校验只读。`GET /v1/status` 返回 `archiveBytes`，是统计时刻 `sessions` 目录下普通文件的字节数；统计期间被重命名或删除的文件和目录不计入，不影响同一目录中其他文件的统计，也不会让状态查询失败。
 
-`POST /v1/sessions/:id/archive/delete` 只接受 `{ expectedRevision? }`，取值为列表、详情或快照返回的会话 `revision`，省略时使用当前会话 revision。挑战动作是 `agora.archive.delete`，目标为会话 ID，签名参数仅含 `expectedRevision`；即使 `userConfirmation = off` 也强制设备签名。签名前版本冲突返回 `409 conflict`，执行时再次核验。验签先提交 `executing` 与 nonce，再在目标任务控制队列中排空归档并设置删除屏障；执行前复查 ACL、终态、全部 run 的退出 / cleanup、写锁释放和路径证据。无任务关联时返回 `409 archive_offline_required`，要求显式离线维护。删除成功保留元数据并设 `archiveState: "missing"`；规则见 [archive.md](archive.md#保留策略)。
+`POST /v1/sessions/:id/archive/delete` 只接受 `{ expectedRevision? }`，取值为列表、详情或快照返回的会话 `revision`，省略时使用当前会话 revision。在线删除是用户级操作（审计动作 `agora.archive.delete`，目标为会话 ID），只接受 host，主 Agent 得到 `403 user_required`；会话所属的任务在已被用户接管的子树里时得到 `403 task_taken_over`，各拒绝码的先后见 [security.md](security.md#agent-的拒绝码)。版本冲突返回 `409 conflict`，执行时再次核验。daemon 在目标任务控制队列中排空归档并设置删除屏障；执行前复查 ACL、终态、全部 run 的退出 / cleanup、写锁释放和路径证据。无任务关联时返回 `409 archive_offline_required`，要求显式离线维护。删除成功保留元数据并设 `archiveState: "missing"`；规则见 [archive.md](archive.md#保留策略)。
 
 ### 运行状态
 
@@ -190,23 +180,16 @@ HTTP 签名入口的同步动作（包括 task takeover、limits、提问答复�
 | 主会话 | `POST /v1/principals/register`、`/reclaim` | 注册、恢复后认领 principal | 主会话扩展 |
 | | `POST /v1/lease/renew`、`/release` | 每 30 秒续控制租约及连接 token；关闭或切换主会话时释放租约 | 主会话扩展 |
 | | `POST /v1/principals/:id/takeover` | 强制转移租约（用户级） | CLI、pane 插件 |
-| 用户确认 | `GET /v1/confirmations`、`GET /v1/confirmations/:id` | 确认列表与详情（状态、发起方、挑战、过期时间和执行结果）；重复 state 参数过滤活动状态，省略时保留全状态列表 | CLI、pane 插件 |
-| | `POST /v1/confirmations/:id/sign` | 提交设备签名 `{ deviceId, publicKey, alg, signature }`，验签后执行 | pane 插件 |
-| | `POST /v1/confirmations/:id/cancel` | 用户拒绝 | pane 插件、CLI |
-| 设备 | `POST /v1/devices/pair` | 取配对挑战（`action: "agora.device.pair"`），新设备用自己的密钥签名后提交。同一事务内按三种情况处理：`everPaired = false` → TOFU 直接配对；`reTofuArmed = true`（离线重置后）→ 直接配对并消费该状态；其他 → 进入待批准。规则见 [security.md](security.md#配对状态) | pane 插件 |
-| | `GET /v1/devices` | 已配对和待批准设备 | CLI、pane 插件 |
-| | `POST /v1/devices/:id/approve`、`/revoke` | 批准、撤销（用户级，已配对设备签名） | CLI、pane 插件 |
-| | `POST /v1/devices/reset` | 在线重置配对（`agora pair --reset`，用户级，已配对设备签名）：保留签名设备，清掉其余。没有可用浏览器时用离线命令，不经 API | CLI、pane 插件 |
-| 安全状态 | `GET /v1/security/state` | 保护设置、everPaired、reTofuArmed、设备概要与持久警告；status 同时返回 security | CLI、pane 插件 |
-| 安全警告 | `GET /v1/security/alerts` | 当前的安全警告（`alertId`、类型、`revision`、内容、状态） | CLI、pane 插件 |
-| | `POST /v1/security/alerts/:alertId/acknowledge` | 带 `revision` 发起确认知悉，返回 `202` 和待确认；签名走 `/v1/confirmations/:id/sign`。适用于 `devices-reset` 和 `budget-config-changed`，不适用于 `protection-off` | pane 插件 |
-| 配置 | `GET /v1/settings`、`POST /v1/settings/:key`（也接受 `PUT`） | 返回扁平有效配置；键包括 `userConfirmation`、`taskLimitDefaults`、`agentLimitCap`、`tokenAccounting`、`meetingLimitDefaults`。关闭保护、调高预算配置或改变计数口径须签名，开启保护、完整字段内调低可直接设置 | CLI |
+| 安全状态 | `GET /v1/security/state` | `{ alerts, config }`：未知悉的警告和有效预算配置；status 同时返回 security | CLI、pane 插件 |
+| 安全警告 | `GET /v1/security/alerts` | 未知悉的安全警告（`alertId`、类型、`revision`、内容） | CLI、pane 插件 |
+| | `POST /v1/security/alerts/:alertId/acknowledge` | 带 `revision` 确认知悉 `budget-config-changed`（用户级，只接受 host），返回 `{ acknowledged: true }`；已知悉或 `revision` 不符返回 `409 conflict` | CLI、pane 插件 |
+| 配置 | `GET /v1/settings`、`POST /v1/settings/:key`（也接受 `PUT`） | 返回扁平有效配置；键为 `taskLimitDefaults`、`agentLimitCap`、`tokenAccounting`、`meetingLimitDefaults`。修改是用户级操作，只接受 host，请求体 `{ value }`，调高调低都直接生效，返回 `{ key, value }` | CLI |
 | 任务 | `POST /v1/tasks` | spawn；maxDepth / maxChildren 逐层收紧，按 principal 与任务树授权 | 主 / 子会话扩展、CLI、pane 插件 |
 | | `GET /v1/tasks`、`GET /v1/tasks/:id`、`GET /v1/tasks/:id/result?generation=` | 列表、当前详情、指定代结果 | 同上 |
 | | `POST /v1/tasks/:id/steer`、`/stop`、`/cleanup`、`/recover`、`/limits`、`/takeover` | 返工、停止、清理 worktree、中断后的处理、调整任务树软预算、接管 | 同上 |
 | 提问 | `POST /v1/requests` | 提问 | 协作会话扩展 |
 | | `GET /v1/requests`、`GET /v1/requests/:id` | 当前身份可见提问，支持 taskId、重复 state 参数及 limit / cursor 分页 | 全部 |
-| | `POST /v1/requests/:id/answer`、`/escalate`、`/cancel` | 答复、逐级转交、取消；保留原 requestId，答案回原提问者 | 直接接收方、未转给用户前的提问者取消、host 发起用户确认 |
+| | `POST /v1/requests/:id/answer`、`/escalate`、`/cancel` | 答复、逐级转交、取消；保留原 requestId，答案回原提问者 | 直接接收方、未转给用户前的提问者取消、host（以用户身份） |
 | board | `GET /v1/boards/:id`、`GET /v1/boards/:id/entries?afterSeq=` | 元数据、公开条目 | 成员、`host:*` |
 | | `POST /v1/boards/:id/entries` | 发条目（`sealed` 仅会议密封阶段） | 成员、召集人、`host:*`（作者为 user，用户级） |
 | | `POST /v1/boards` | 新建独立 board（非会议） | 主会话扩展、`host:*` |
@@ -224,8 +207,8 @@ HTTP 签名入口的同步动作（包括 task takeover、limits、提问答复�
 | | `POST /v1/inbox/ack` | 确认通知已写入会话文件（扩展）或已展示（pane 插件） | 同上 |
 | 变更流 | `GET /v1/changes?epoch=&afterSeq=` | 切片 2：领域对象变更（SSE），见“变更流” | pane 插件 |
 | 存档 | `POST /v1/archive/verify?limit=&cursor=` | 单会话或分页校验可见范围；主 Agent 级，更新校验元数据 | CLI |
-| | `POST /v1/sessions/:id/archive/delete` | 在线删除，仅 `expectedRevision` 参数，强制设备签名后异步执行 | CLI、pane 插件 |
-| 审计 | `GET /v1/audit?target=` | 审计记录 | CLI、pane 插件 |
+| | `POST /v1/sessions/:id/archive/delete` | 在线删除，仅 `expectedRevision` 参数；用户级，只接受 host | CLI、pane 插件 |
+| 审计 | `GET /v1/audit?target=&limit=&cursor=` | 审计记录，只接受 host | CLI、pane 插件 |
 | 主会话定时项 | `/v1/main/*` | 后续设计：登记额度暂停、上报会话状态、创建和管理定时项、立即续跑。具体端点在实现时确定，见 [tasks.md](tasks.md#主会话的额度暂停定时发送与续跑) | 主会话扩展、pane 插件、CLI |
 | 管理 | `POST /v1/admin/shutdown` | 排空或强制关闭 | CLI |
 
@@ -330,7 +313,7 @@ CLI `tail` 在连接凭证到期前续期，按最后收到的 `{ epoch, seq }` 
 
 ## 变更流
 
-`GET /v1/changes?epoch=<e>&afterSeq=<n>`（SSE）推送领域对象的变更：任务、协作会话、会议、提问、board 头序号、待确认、设备；主会话的额度暂停、定时项和会话状态（后续设计）也写入变更流。pane 插件据此生成 `TreeChange`、刷新面板和表单。当前只允许 `host:cli`、`host:pane` 读取全局变更流，主/子 Agent 不能用它取得无权读取的对象 ID。
+`GET /v1/changes?epoch=<e>&afterSeq=<n>`（SSE）推送领域对象的变更：任务、协作会话、会议、提问、board 头序号、安全设置与警告；主会话的额度暂停、定时项和会话状态（后续设计）也写入变更流。pane 插件据此生成 `TreeChange`、刷新面板和表单。当前只允许 `host:cli`、`host:pane` 读取全局变更流，主/子 Agent 不能用它取得无权读取的对象 ID。
 
 每条记录使用 `event: change`，data 为 `{ cursor: { epoch, seq }, objectType, objectId, tombstone }`。无效切点只返回一条 `event: reset`，data 为 `{ epoch }`，随后关闭连接。流保持期间持续检查 token，关闭 daemon、撤销或过期凭证都会终止连接。
 
@@ -378,7 +361,7 @@ agora:root:user-tasks            〔用户任务〕   用户通过 CLI 或 pi-pa
 
 #### 同步与按需加载
 
-- **修订号**：插件对 pane 报告的 `epoch` 是 `<变更流 epoch>.<处理器实例的随机标识>`（见下一条），来源级 `revision` 由变更流的 `seq` 换算：每个 `seq` 占 4 个修订号（`REVISION_SLOTS`），第 `i` 帧的修订号为 `seq × 4 + i`。pane 协议要求每条 `upsert`/`remove` 各分配一个新修订号，而一条变更可能推送多帧。一条变更的最后一帧总是取子序号 3，前面的帧按顺序往前排：只推一帧时（节点本身，或非树对象推进水位的根节点 `upsert`）取 3；节点本身之后还要推送用户任务根的 `childCount` 更新时，两帧分别取 2、3。因此一条变更最多推送 4 帧，超过时插件报错并按 `reset` 处理；目前最多 2 帧。节点在快照和分页里的 `revision` 为 `treeRevision × 4`。快照和分页的切点包含该 `seq` 的全部帧，修订号取 `seq × 4 + 3`。pi-pane 以收到的最大修订号为水位，分页的 `revision` 大于水位时要等订阅追上，超过 5 秒按 `reset` 处理；最后一帧取切点值，处理完一条变更后水位就等于同一 `seq` 的分页修订号，展开“历史”不必等待。节点数据是插件处理该变更时读到的最新详情，可能新于该条变更（例如回放时后面已提交的变更），但不会更旧。pi-pane 只应用修订号大于已知值的 upsert，同一节点之后的推送或分页只会带来同样新或更新的数据，因此不会出现旧数据覆盖新数据。提问、设备等非树对象以虚拟用户任务根的 `upsert` 推进来源水位，避免分页等待不会推送的修订号；`tree/all` 结构标记对应 `reset`，重建整棵来源树。
+- **修订号**：插件对 pane 报告的 `epoch` 是 `<变更流 epoch>.<处理器实例的随机标识>`（见下一条），来源级 `revision` 由变更流的 `seq` 换算：每个 `seq` 占 4 个修订号（`REVISION_SLOTS`），第 `i` 帧的修订号为 `seq × 4 + i`。pane 协议要求每条 `upsert`/`remove` 各分配一个新修订号，而一条变更可能推送多帧。一条变更的最后一帧总是取子序号 3，前面的帧按顺序往前排：只推一帧时（节点本身，或非树对象推进水位的根节点 `upsert`）取 3；节点本身之后还要推送用户任务根的 `childCount` 更新时，两帧分别取 2、3。因此一条变更最多推送 4 帧，超过时插件报错并按 `reset` 处理；目前最多 2 帧。节点在快照和分页里的 `revision` 为 `treeRevision × 4`。快照和分页的切点包含该 `seq` 的全部帧，修订号取 `seq × 4 + 3`。pi-pane 以收到的最大修订号为水位，分页的 `revision` 大于水位时要等订阅追上，超过 5 秒按 `reset` 处理；最后一帧取切点值，处理完一条变更后水位就等于同一 `seq` 的分页修订号，展开“历史”不必等待。节点数据是插件处理该变更时读到的最新详情，可能新于该条变更（例如回放时后面已提交的变更），但不会更旧。pi-pane 只应用修订号大于已知值的 upsert，同一节点之后的推送或分页只会带来同样新或更新的数据，因此不会出现旧数据覆盖新数据。提问、安全警告等非树对象以虚拟用户任务根的 `upsert` 推进来源水位，避免分页等待不会推送的修订号；`tree/all` 结构标记对应 `reset`，重建整棵来源树。
 - **删除**：`agora archive delete` 只删存档文件、保留元数据，节点仍可列出，插件发 `upsert`，节点的 `availability` 变为 `missing`。只有对象的元数据也被删除、不再能列出时，才发带 `revision` 的 `remove`（tombstone）；MVP 没有删除元数据的操作。
 - **订阅与重置**：`tree.subscribe` 以快照或上次收到的 `{ epoch, revision }` 为起点（参数形状以 pi-pane `docs/plugin-api.md` 为准）。插件维护一个来源级的变更处理器实例：只读取一条 daemon 变更流，每条变更只处理一次，算出带修订号的帧（含是否附发用户任务根），记入缓存后原样推给所有订阅；各订阅只按自己的起点过滤，不推修订号不大于起点的帧。帧只在第一次处理时生成，之后只从缓存取，已分配修订号的变更不会重新计算，因此同一修订号在所有标签页、续订前后都是同一帧。缓存保留最近 512 条变更的帧，缓存下界及更早的变更不能续订。没有订阅时处理器停止读取变更流，保留已处理的位置和缓存。
 
@@ -428,7 +411,7 @@ agora:root:user-tasks            〔用户任务〕   用户通过 CLI 或 pi-pa
 | 会议 | `action:agora.meeting.interject`、`action:agora.meeting.decide`、`action:agora.meeting.limits`、`action:agora.meeting.stop` | 无 |
 | board | 无（点击 resource 节点时 pi-pane 打开适用的 `agora.board` 面板；`open` 只用于 session 节点） | 无 |
 
-Agent 管理的当前任务在状态说明里显示“由 Agent 管理，接管后可操作”。接管动作的表单与确认提示写明原 Agent 将不能继续管理任务及子树，并经设备签名；成功后才开放输入和恢复，不能自动替用户接管。结构 marker 同时使已打开的会话 resync，重新读取只读权限。排队的 `created` 任务尚不能返工。
+Agent 管理的当前任务在状态说明里显示“由 Agent 管理，接管后可操作”。接管动作的表单与确认提示写明原 Agent 将不能继续管理任务及子树；成功后才开放输入和恢复，不能自动替用户接管。结构 marker 同时使已打开的会话 resync，重新读取只读权限。排队的 `created` 任务尚不能返工。
 
 - `send`：用户管理的任务当前会话节点同时填 `composer: { actionId: "agora.task.steer", placeholder: "对子代理补充说明或返工", images: false }`。pi-pane 把聊天输入框的提交转成该动作（文字在 `input.fields.message`），不附动作表单的 id 或 revision；该受限通路只接受文字并固定 `interrupt: false`，仍保存固定请求快照。菜单里的返工表单保留版本校验，`interrupt` 由 checkbox 选择。两条通路都调用 `POST /v1/tasks/:id/steer`，保证有记录、有代数；`sessions.send` 也复用同一请求机制。`isCurrent: false` 的历史任务会话只有 `open` 能力，不能误控任务的当前运行。
 - `abort`：插件实现 `sessions.abort(ref, { clearQueue, origin })`，调用 `POST /v1/tasks/:id/stop`，语义是取消（先 `clear_queue` 再 `abort`，见 [tasks.md](tasks.md#agora_task-接口)）。`AbortResult.clearedText` 填被清掉的返工消息原文（去掉 agora 加的标注行），pi-pane 放回输入框。
@@ -471,7 +454,7 @@ pane 插件通过 `renderers.customMessages` 声明 agora 自定义消息的渲�
 
 | 面板 id | `placement` | `appliesTo` | 内容 |
 | --- | --- | --- | --- |
-| `agora.task` | node | `kinds: ["session"]`，`sources: ["agora"]`（参会者和书记节点返回席位信息） | `keyValue`：模型、档位、代数、worktree、用量，各代结果；答复过的提问附“由谁、怎样确认” |
+| `agora.task` | node | `kinds: ["session"]`，`sources: ["agora"]`（参会者和书记节点返回席位信息） | `keyValue`：模型、档位、代数、worktree、用量，各代结果；由用户答复的提问附答复来源（如“由 user 经 host:pane 答复”） |
 | `agora.meeting` | node | `kinds: ["group"]`，`sources: ["agora"]` | `steps`：各阶段为一步（`StepItem.status` 取 pending / active / done / failed / skipped），`progress` 为合并—核对循环数与上限；`detail` 写修订号、认可情况、用量与上限、暂停或排队原因 |
 | `agora.board` | node | `kinds: ["resource"]`，`resourceTypes: ["board"]` | `timeline`，按 seq 显示公开条目，`note` 标注替代关系、“基于旧版本”和“旧阶段产物，不计入” |
 | `agora.main-schedule` | node | `kinds: ["session"]`，`sources: ["pane"]` | `table`：主会话的额度暂停状态和定时项，见[主会话的定时项与续跑](#主会话的定时项与续跑)（后续设计） |
@@ -488,7 +471,7 @@ pane 插件通过 `renderers.customMessages` 声明 agora 自定义消息的渲�
 | `agora.task.stop` | `["node"]` | 否，`confirm` | — | `POST /v1/tasks/:id/stop` | 主 Agent 级 |
 | `agora.task.cleanup` | `["node"]` | 是 | checkbox `discard` | `POST /v1/tasks/:id/cleanup` | 主 Agent 级 |
 | `agora.task.recover` | `["node"]` | 是 | 单选 resume / reopen / replace / abandon（选项随任务状态） | `POST /v1/tasks/:id/recover` | 用户级；只用于用户管理的任务 |
-| `agora.task.takeover` | `["node"]` | 是，且 `confirm` | 说明接管后原 Agent 将不能再管理该任务及子树，无额外参数 | `POST /v1/tasks/:id/takeover` | 用户级，需显式设备确认 |
+| `agora.task.takeover` | `["node"]` | 是，且 `confirm` | 说明接管后原 Agent 将不能再管理该任务及子树，无额外参数 | `POST /v1/tasks/:id/takeover` | 用户级 |
 | `agora.meeting.convene` | `["global", "node"]` | 是 | 议题、交付物、brief、参会者（`type: "group"`，`min: 2`、`max: 4`，子字段为名称、模型、角色）、合并人、上限 | `POST /v1/meetings` | 主 Agent 级；pane 召集的会议是用户召集，上限超出 `meetingLimitDefaults` 时用户级 |
 | `agora.meeting.interject` | `["node"]` | 是 | kind 单选 + 正文 | `POST /v1/meetings/:id/interject` | 用户级 |
 | `agora.meeting.decide` | `["node"]` | 是 | 由当前决策请求生成 | `POST /v1/meetings/:id/decide` | 见 [security.md](security.md#会议) |
@@ -503,12 +486,12 @@ pane 插件通过 `renderers.customMessages` 声明 agora 自定义消息的渲�
   | --- | --- |
   | 2xx 成功 | `{ status: "ok", message, openNodeId }`（spawn、convene 时 `openNodeId` 为新节点） |
   | 4xx 错误 | `{ status: "failed", message }` |
-  | `202` 且操作未结束（处理中、等待用户确认）、调用超时 | `{ status: "pending", message }`；pi-pane 之后用同一 `idempotencyKey` 查询，插件把查询转给 daemon，得到当前状态 |
+  | `202` 且操作未结束、调用超时 | `{ status: "pending", message }`；pi-pane 之后用同一 `idempotencyKey` 查询，插件把查询转给 daemon，得到当前状态 |
   | `409 idempotency_mismatch` | `{ status: "idempotencyConflict", message }` |
   | 需要进一步输入（如 recover 选了 replace 后要选模型和档位） | `{ status: "needsInput", followUpForm }` |
 
 - **幂等**：见上文“幂等”。插件不缓存 daemon 的中间响应，同一 key 的每次 `invoke` 都转给 daemon，由 daemon 保证只执行一次并返回当前状态。
-- **用户级动作**：插件拿到 `202 confirmation_required` 后调用 `ctx.userPresence.confirm({ title, summary, payload: challenge, origin, timeoutMs })`，`origin` 取 `invoke` 收到的 `RequestOrigin`，确认框优先弹在发起的标签页。用户级动作声明 `timeoutMs: 60000`；确认在此之前完成时，插件提交签名并返回 `ok`；未完成时返回 `pending`，确认在后台继续，签名提交后 daemon 把操作记录更新为最终结果，插件再以 `PaneNotification` 告知；之后用同一 key 查询得到最终结果。用同一 key 查询时，daemon 仍报告 `awaiting_confirmation`：插件还有进行中的 `confirm` 就不再弹第二个确认框；插件重启过、已没有进行中的 `confirm` 时，对同一条待确认重新发起确认。`UserPresenceError` 的处理见 [security.md](security.md#经-pi-pane-确认)。
+- **用户级动作**：插件把请求直接发给 daemon，daemon 以 `user` 身份执行并返回结果，没有确认框。recover 和 takeover 声明 `timeoutMs: 60000`，给异步恢复留出时间。
 
 ### 表单
 
@@ -516,36 +499,35 @@ pi-pane 只有一个“待处理”区，承载所有插件的持久表单。ago
 
 | 事项 | `FormSpec.id` | `title` | 内容 | `cancel` 按钮 | 提交后 |
 | --- | --- | --- | --- | --- | --- |
-| 转给用户的提问（含召集人不可达时的提问） | `agora:request:<requestId>` | `提问：<首个问题>` | 由提问的题目生成（`RequestQuestion` 的字段与 pane 协议 v1 的 `FormQuestion` 相同，见 [tasks.md](tasks.md#数据模型)） | “不答复，取消提问” | `answer` 或 `cancel`（用户级） |
+| 转给用户的提问（含召集人不可达时的提问） | `agora:request:<requestId>` | `提问：<首个问题>` | 由提问的题目生成（`RequestQuestion` 的字段与 pane 协议的 `FormQuestion` 相同，见 [tasks.md](tasks.md#数据模型)） | “不答复，取消提问” | `answer` 或 `cancel`（用户级） |
 | 发给用户的决策请求（会议、中断任务） | `agora:decision:<id>` | `决策：<说明>`，中断任务为 `决策：处理中断任务：<任务标题>` | 选项来自决策请求 | 无 | `decide` 或 `recover`（用户级） |
-| CLI 等发起的待确认 | `agora:confirmation:<confirmationId>` | `待确认：<待确认的标题>` | 操作内容、发起方、过期时间 | “拒绝” | 签名后执行；取消为 `cancel` |
-| 待批准设备 | `agora:device:<deviceId>` | `待批准设备：<设备标签>` | 新设备标签、公钥指纹、请求时间 | “拒绝” | `approve` 或拒绝（用户级） |
 | 子会话的扩展对话框（`childUiPolicy = "pending"` 时） | `agora:ui:<runId>:<uiRequestId>` | 原对话框的标题，不加前缀 | 原对话框的标题和选项 | “取消” | 回应该对话框 |
 
 规则：
 
 - **标题前缀**：`title` 以事项类型开头，pi-pane 的待处理区据此区分类型。提问的标题取首个问题的文字，去掉 Markdown 标记（强调、链接和图片只留文字，行内代码只去掉反引号、内容原样保留（如 `obj.__init__()`、`a * b`），标题、引用和列表标记删去）并合并空白，尖括号按普通文字保留（如 `Promise<string>`），超过 40 个字符时保留前 40 个字符并加“…”；去掉标记后为空时标题为“提问”。无法归类的事项使用兜底标题“待处理事项”，不加前缀。
 - `FormSpec.revision` 取 daemon 中对象的 `revision`；`expiresAt` 只用于显示。
-- **关联节点**：`nodeId` 填相关的树节点，pi-pane 据此在树节点上显示待处理数，并在子会话顶部显示“待处理：…”和“处理”。转给用户的提问填发起提问的任务当前会话节点 `agora:session:<agoraSessionId>`，插件按提问的 `taskId` 读取 `GET /v1/tasks/:id` 得到；答复或取消提问的待确认（`action` 为 `agora.request.answer`、`agora.request.cancel`，`target` 为提问 ID）填同一节点。提问没有 `taskId` 或任务读取失败时省略 `nodeId`，待处理区照常列出。中断任务的决策填该任务的当前会话节点；待批准设备不填。pi-pane 只接受同一表单更高的 `revision`，首次列出时省略的 `nodeId` 要等该事项的 `revision` 变化或 pi-pane 重启后才会显示。任务重开或换人后当前会话改变，daemon 迁移该任务的未答提问时递增其 `revision`（见 [tasks.md](tasks.md#提问答复与转交)），表单因此以新 `revision` 和新会话节点重新推送；用户按迁移前的 `revision` 提交时 daemon 不生成待确认，直接返回 `409 conflict`，插件映射为 `stale` 并附新表单。待确认生成后提问才被迁移时，签名执行返回 `409`，待确认结束为 `failed`，插件返回 `alreadyHandled` 并提示这次确认已作废、请在待处理区重新打开该事项，重读列表后移除该待确认表单，提问表单以新 `revision` 留在“待处理”中。离线时表单来自上次在线时写入的缓存，保留当时的 `nodeId`。
-- **提交**：`forms.submit(submission, origin)` 中，用户级事项先用 `origin` 调 `ctx.userPresence.confirm()`（确认框出现在提交的标签页），再把签名交给 daemon。结果映射（`FormSubmitResult`）：成功为 `accepted`；`202` 且尚未结束（等待用户确认、处理中）为 `pending`；`409 already_handled` 为 `alreadyHandled`；`revision` 落后为 `stale`（附新表单）；`409 idempotency_mismatch` 为 `idempotencyConflict`；其他错误为 `failed`。
-- **关闭显示与取消**：用户关闭弹窗（dismiss）不通知插件，事项仍待处理。用户点 `cancel` 按钮提交的 `{ status: "cancelled" }` 是明确的业务结果：提问被取消且不视为同意，待确认变为 `cancelled`，设备批准变为拒绝。取消提问同样是用户级操作。
-- **过期与移除**：由 daemon 统一裁定。事项被处理、取消、过期或撤回（如召集人已答复、CLI 已确认）后，daemon 推送变更，插件调用 `ctx.formRemoved(id, reason)`，`reason` 对应 `handled`、`cancelled`、`expired`、`withdrawn`。插件启动或重连时 `forms.pending()` 从 daemon 重新列出。
+- **关联节点**：`nodeId` 填相关的树节点，pi-pane 据此在树节点上显示待处理数，并在子会话顶部显示“待处理：…”和“处理”。转给用户的提问填发起提问的任务当前会话节点 `agora:session:<agoraSessionId>`，插件按提问的 `taskId` 读取 `GET /v1/tasks/:id` 得到；提问没有 `taskId` 或任务读取失败时省略 `nodeId`，待处理区照常列出。中断任务的决策填该任务的当前会话节点。pi-pane 只接受同一表单更高的 `revision`，首次列出时省略的 `nodeId` 要等该事项的 `revision` 变化或 pi-pane 重启后才会显示。任务重开或换人后当前会话改变，daemon 迁移该任务的未答提问时递增其 `revision`（见 [tasks.md](tasks.md#提问答复与转交)），表单因此以新 `revision` 和新会话节点重新推送；用户按迁移前的 `revision` 提交时 daemon 返回 `409 conflict`，插件映射为 `stale` 并附新表单。离线时表单来自上次在线时写入的缓存，保留当时的 `nodeId`。
+- **提交**：`forms.submit(submission, origin)` 把用户的答复或决定直接交给 daemon（幂等键透传），提交后直接生效。结果映射（`FormSubmitResult`）：成功为 `accepted`；`202` 且尚未结束为 `pending`；`409 already_handled` 为 `alreadyHandled`；`revision` 落后为 `stale`（附新表单）；`409 idempotency_mismatch` 为 `idempotencyConflict`；其他错误为 `failed`。
+- **关闭显示与取消**：用户关闭弹窗（dismiss）不通知插件，事项仍待处理。用户点 `cancel` 按钮提交的 `{ status: "cancelled" }` 是明确的业务结果：提问被取消且不视为同意。取消提问同样是用户级操作。
+- **过期与移除**：由 daemon 统一裁定。事项被处理、取消、过期或撤回（如召集人已答复、用户已在 CLI 里答复）后，daemon 推送变更，插件调用 `ctx.formRemoved(id, reason)`，`reason` 对应 `handled`、`cancelled`、`expired`、`withdrawn`。插件启动或重连时 `forms.pending()` 从 daemon 重新列出。
 - **并发**：多个标签页、多台设备或 CLI 同时处理同一事项时 daemon 只接受一次（按 `revision` 条件更新），其余返回 `alreadyHandled`。
 - 取消、过期都不算同意。
+- **旧版本的表单**：表单缓存里旧版本插件留下的 `agora:confirmation:*`、`agora:device:*` 表单在下一次刷新时以 `cancelled` 移除，不再请求 daemon。
 
 ### 通知
 
-pane 插件以 `host:pane` 身份长轮询 `/v1/inbox`，把发给用户的通知（转交的提问、中断、会议决策请求和排队提示、存档校验异常、后台完成的用户确认结果）转成 `PaneNotification`，展示后 ack。需要处理的事项同时作为持久表单进入“待处理”。发给 Agent 召集人的通知由主会话里的 agora 扩展处理，pane 插件不重复展示，只更新对应节点。
+pane 插件以 `host:pane` 身份长轮询 `/v1/inbox`，把发给用户的通知（转交的提问、中断、会议决策请求和排队提示、存档校验异常）转成 `PaneNotification`，展示后 ack。需要处理的事项同时作为持久表单进入“待处理”。发给 Agent 召集人的通知由主会话里的 agora 扩展处理，pane 插件不重复展示，只更新对应节点。
 
 ### 安全状态横幅
 
-daemon 的安全警告（规则见 [security.md](security.md#启动检查与安全警告)）由 pane 插件以**持久横幅**显示：`ctx.setBanner({ id, level: "error", title, body, actions, persistent: true })`（接口以 pi-pane `docs/plugin-api.md` 为准）。持久横幅由 pi-pane 落盘，pi-pane 重启后恢复，所有标签页顶部常驻，用户不能关闭，直到插件显式 `clearBanner(id)`。来源插件不可用（未加载、停用、初始化失败）时，pi-pane 保留横幅并附加“来源不可用，无法确认状态”。
+daemon 的安全警告（规则见 [security.md](security.md#安全警告)）由 pane 插件以**持久横幅**显示：`ctx.setBanner({ id, level: "error", title, body, actions, persistent: true })`（接口以 pi-pane `docs/plugin-api.md` 为准）。持久横幅由 pi-pane 落盘，pi-pane 重启后恢复，所有标签页顶部常驻，用户不能关闭，直到插件显式 `clearBanner(id)`。来源插件不可用（未加载、停用、初始化失败）时，pi-pane 保留横幅并附加“来源不可用，无法确认状态”。
 
 | 横幅 id | 内容 | 动作 | 清除条件 |
 | --- | --- | --- | --- |
-| `agora:security:devices-reset` | 检测时间、来源（离线命令 / 未知修改）、当前配对设备的标签和指纹、警告 `revision` | “我已知悉”：调用 `POST /v1/security/alerts/:alertId/acknowledge`（带横幅显示的 `revision`），签名走通用确认流程 | 插件从 daemon 收到该警告变为已知悉的变更后清除；`revision` 更新时用新内容替换横幅 |
-| `agora:security:budget-config-changed` | 磁盘预算配置放宽的字段、前后值、检测时间和警告 `revision` | “我已知悉”：按当前 revision 发起签名确认；保护关闭也需签名 | daemon 确认知悉后清除；再次放宽的 revision 替换旧横幅 |
-| `agora:security:protection-off` | “用户确认已关闭，无法区分你和 Agent 的操作” | 无（不能确认知悉） | daemon 报告保护已重新开启后清除 |
+| `agora:security:budget-config-changed` | 磁盘预算配置放宽的字段、前后值、检测时间和警告 `revision` | “我已知悉”（`agora.security.acknowledge-budget`）：带横幅显示的 `revision` 调用 `POST /v1/security/alerts/:alertId/acknowledge`，直接生效 | daemon 确认知悉后清除；再次放宽的 revision 替换旧横幅 |
+
+其他以 `agora:security:` 开头的横幅（旧版本插件留下的）在刷新时清除。
 
 插件的规则：
 
@@ -559,11 +541,11 @@ daemon 的安全警告（规则见 [security.md](security.md#启动检查与安�
 
 - **面板**：插件不能给 pi-pane 自己的主会话节点增加 `capabilities`，所以操作不放在会话视图顶部，放在节点面板 `agora.main-schedule` 里（`placement: "node"`，`appliesTo: { kinds: ["session"], sources: ["pane"] }`，`table`）。第一行显示额度暂停、预计重置时间和是否可续跑，提供续跑、定时续跑和定时发送；其余每行一个定时项，提供修改和取消。动作的目标为 `panelRow`，插件从行的 `nodeId` 找到主会话。
 - **状态来源**：插件读不到 pi-pane 主会话的快照，面板的状态取自扩展上报给 daemon 的数据，并随变更流刷新。
-- **权限**：定时发送的创建和修改是用户级操作，经设备签名；续跑、定时续跑和取消是主 Agent 级操作。
+- **权限**：定时发送的创建和修改是用户级操作，插件以 `host:pane` 直接执行；续跑、定时续跑和取消是主 Agent 级操作。
 - **错过的定时项**：以持久表单 `agora:schedule:<scheduleId>` 进入“待处理”，选项为“立即执行”和“放弃”。
 - **保活**：主会话有未处理的定时项或带重置时间的额度暂停时，插件对它持有 hold。
 - **重置提示**：由主会话里的扩展调用 `ctx.ui.notify`，pi-pane 按扩展 UI 通知显示，插件不重复显示。
-- 定时发送的正文只支持纯文本：pane 协议 v1 的 `FormField` 没有图片类型。
+- 定时发送的正文只支持纯文本：pane 协议的 `FormField` 没有图片类型。
 
 ### 渲染安全
 
@@ -594,9 +576,9 @@ pane 插件与 pi-pane 服务端在同一进程里运行，pi-pane 对插件调�
 
 | 层 | 归属 | 标识 | 当前 |
 | --- | --- | --- | --- |
-| daemon HTTP API | pi-agora（本文） | `Agora-Protocol` 请求头；`/v1/health` 返回 `protocol: { min, max }` | 1 |
+| daemon HTTP API | pi-agora（本文） | `Agora-Protocol` 请求头；`/v1/health` 返回 `protocol: { min, max }` | 2 |
 | archive adapter | pi-agora（[archive.md](archive.md)） | `openArchive({ apiVersion })` | 1 |
-| pane 协议 | pi-pane（`docs/plugin-api.md`） | 插件声明 `paneProtocol: [min, max]`，pi-pane 协商 | 1 |
+| pane 协议 | pi-pane（`docs/plugin-api.md`） | 插件声明 `paneProtocol: [min, max]`，pi-pane 协商 | 2（插件声明 `[2, 2]`） |
 
 pi-hostkit 是独立仓库，版本为 0.x，不发布到 npm，使用方以 git 依赖或本地路径安装。会话写锁协议的版本见 [pi-hostkit 设计文档的“外部写者与协议版本”](https://github.com/PosvdM/pi-hostkit/blob/main/docs/design.md#外部写者与协议版本)。
 
@@ -604,13 +586,22 @@ daemon HTTP API：
 
 ```json
 GET /v1/health
-{ "daemonVersion": "0.1.0", "instanceId": "in_5f2c", "protocol": { "min": 1, "max": 1 } }
+{ "daemonVersion": "0.1.0", "instanceId": "in_5f2c", "protocol": { "min": 2, "max": 2 } }
 ```
 
 - 主机与 launch 连接都先读取 `/v1/health`，校验协议范围并选择双方区间交集中的最大值，固定为该连接之后每个请求（包括认证、业务和续期）的 `Agora-Protocol` 头。主机连接还核对 health、发现记录与握手中的 instanceId 一致，并按 host.key 验证 serverProof；health 不能替代身份认证。
-- 没有交集时，在发送 clientProof 或 launch ticket 前拒绝连接，明确提示协议不兼容；不会因版本不兼容而自动启动另一个 daemon。
-- 没有交集：daemon 返回 `426 protocol_unsupported`，`details` 里带 daemon 的区间；主会话扩展提示用户升级哪一方，CLI 提示运行 `agora shutdown` 后用新版本启动。
-- 增加可选字段、增加端点不升版本；删除或改变字段语义才升版本。daemon 至少同时支持当前和上一个版本。
+- 没有交集时，在发送 clientProof 或 launch ticket 前拒绝连接，报错说明哪一方过旧：daemon 过旧时提示运行 `agora shutdown` 停止旧 daemon 后用新版本启动，客户端过旧时提示升级 agora CLI、扩展和 pane 插件。这类错误的类型是 `AgoraProtocolError`（`packages/protocol/src/client.ts`），各客户端把说明原样交给用户：CLI 以非零状态退出，pane 插件激活失败并显示这条错误，Pi 扩展的主会话初始化失败并在错误通知里显示这条错误。不会因版本不兼容而自动启动另一个 daemon。
+- 请求头里的版本不在 daemon 的区间内时，daemon 返回 `426 protocol_unsupported`，`details` 里带 daemon 的区间。
+- `agora shutdown` 例外：它的含义在协议 1、2 之间没有变化，CLI 只为这条命令接受协议 1–2，升级后仍能用新 CLI 停止旧 daemon。
+- 增加可选字段、增加端点不升版本；删除或改变字段语义才升版本。daemon 通常同时支持当前和上一个版本。
+
+协议 2 是例外，daemon 只支持协议 2，不再接受协议 1。协议 2 删除了用户确认（见 [security.md](security.md)），同一个请求在两个版本里含义不同：协议 1 的 daemon 对用户级操作只创建待确认、返回 `202 confirmation_required`，协议 2 的 daemon 直接执行。新旧版本混用时，任何一方都不能把对方的回应当成自己理解的结果。各种混用的结果：
+
+| 客户端 | daemon | 结果 |
+| --- | --- | --- |
+| 新（协议 2） | 旧（协议 1） | 客户端读 `/v1/health` 后发现没有交集，不发送凭证，报错“agora 后台版本过旧……请运行 agora shutdown 停止旧后台，再用新版本启动”。即使绕过协商直接发送 `Agora-Protocol: 2`，旧 daemon 也返回 `426 protocol_unsupported` |
+| 旧（协议 1） | 新（协议 2） | 旧客户端自己的协商失败，提示“协议版本不兼容，请运行 agora shutdown 后启动兼容版本”；直接发送 `Agora-Protocol: 1` 的请求（包括握手）一律返回 `426 protocol_unsupported`，不会执行 |
+| 新 `agora shutdown` | 旧（协议 1） | 以协议 1 连接并停止旧 daemon |
 
 archive adapter：`apiVersion` 只在返回结构不兼容时递增，旧版本保留至少一个大版本。
 

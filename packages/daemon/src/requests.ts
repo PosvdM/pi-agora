@@ -3,14 +3,14 @@ import type { Auth, Connection } from './auth.js';
 import { Store, id, now } from './store.js';
 import type { TaskManager } from './tasks.js';
 import { AccessControl, isHost } from './acl.js';
-import type { UserExecutionProof } from './budgets.js';
+import type { UserAct } from './budgets.js';
 
 import type { RequestQuestion } from '@pi-agora/protocol';
 export interface RequestRow {
   id: string; asker_id: string; target_id: string; task_id: string | null;
   questions: string; context: string | null; state: string; route: string;
   answers: string | null; answered_by: string | null; expires_at: string | null;
-  revision: number; created_at: string; updated_at: string; answer_proof: string | null;
+  revision: number; created_at: string; updated_at: string; answered_via: string | null;
 }
 function questionsOf(value: unknown): RequestQuestion[] {
   if (!Array.isArray(value) || value.length < 1 || value.length > 3) invalid('提问必须有 1 到 3 题');
@@ -105,7 +105,7 @@ export class Requests {
       questions: JSON.parse(row.questions), context: row.context, state: row.state,
       route: JSON.parse(row.route), answers: row.answers ? JSON.parse(row.answers) : undefined,
       answeredBy: row.answered_by, expiresAt: row.expires_at, revision: row.revision, createdAt: row.created_at, updatedAt: row.updated_at,
-      ...(row.answer_proof ? { answeredVia: JSON.parse(row.answer_proof) as UserExecutionProof } : {}) };
+      ...(row.answered_via ? { answeredVia: JSON.parse(row.answered_via) as UserAct } : {}) };
   }
   detail(conn: Connection, id: string) {
     this.actor(conn);
@@ -157,27 +157,20 @@ export class Requests {
   update(conn: Connection, requestId: string, action: string, body: Record<string, unknown>) {
     return this.updateInternal(conn, requestId, action, body);
   }
-  updateUser(conn: Connection, requestId: string, action: string, body: Record<string, unknown>, proof: UserExecutionProof) {
+  updateUser(conn: Connection, requestId: string, action: string, body: Record<string, unknown>, user: UserAct) {
     this.actor(conn);
-    if (!isHost(conn) || !proof || !['device', 'none'].includes(proof.confirmedBy)) throw new AgoraError(403, 'forbidden', '用户动作只接受可信主机确认入口');
-    return this.updateInternal(conn, requestId, action, body, proof);
+    if (!isHost(conn) || user?.requestedBy !== conn.type) throw new AgoraError(403, 'forbidden', '用户动作只接受 pi-pane 或 agora CLI 发起');
+    return this.updateInternal(conn, requestId, action, body, user);
   }
-  private updateInternal(conn: Connection, requestId: string, action: string, body: Record<string, unknown>, proof?: UserExecutionProof) {
+  private updateInternal(conn: Connection, requestId: string, action: string, body: Record<string, unknown>, user?: UserAct) {
     this.actor(conn);
     this.expire();
-    const actor = proof ? 'user' : conn.principalId!, row = this.get(requestId);
+    const actor = user ? 'user' : conn.principalId!, row = this.get(requestId);
     if (action !== 'answer' && action !== 'escalate' && action !== 'cancel') invalid('提问动作无效');
-    const current = () => {
-      if (!['open', 'escalated'].includes(row.state)) throw new AgoraError(409, 'already_handled', '提问已经处理');
-      if (body.expectedRevision !== undefined && body.expectedRevision !== row.revision) throw new AgoraError(409, 'conflict', '提问状态已变化');
-    };
-    // 主机连接答复或取消提问时，acl 会为它建持久待确认。先核对状态和版本，旧答复直接得到 409，
-    // 不留下签名时必然失败的待确认。主机连接本就可以读取任何提问，提前核对不会泄露状态；
-    // Agent 连接仍先经过 acl，无权访问的提问只得到拒绝。
-    const hostDecision = isHost(conn) && (action === 'answer' || action === 'cancel');
-    if (hostDecision) current();
-    this.acl.question(conn, row, action, body, proof, requestId);
-    if (!hostDecision) current();
+    // 先经过 acl，无权访问的提问只得到拒绝，不泄露状态。
+    this.acl.question(conn, row, action, body, user, requestId);
+    if (!['open', 'escalated'].includes(row.state)) throw new AgoraError(409, 'already_handled', '提问已经处理');
+    if (body.expectedRevision !== undefined && body.expectedRevision !== row.revision) throw new AgoraError(409, 'conflict', '提问状态已变化');
     const answers = action === 'answer' ? answersOf(JSON.parse(row.questions), body.answers) : undefined;
     let target = row.target_id;
     if (action === 'escalate') {
@@ -188,7 +181,7 @@ export class Requests {
     const noticeKey = `request:${requestId}:${action === 'escalate' ? `escalated:${row.revision}` : state}`;
     let noticeId: string;
     this.tasks.budgets.atomic(() => {
-      const changed = this.store.run('UPDATE requests SET state=?,target_id=?,route=?,answers=?,answered_by=?,answer_proof=?,revision=revision+1,updated_at=? WHERE id=? AND revision=?', state, target, action === 'escalate' ? JSON.stringify([...JSON.parse(row.route), actor]) : row.route, answers ? JSON.stringify(answers) : null, action === 'answer' ? actor : null, proof ? JSON.stringify(proof) : null, now(), requestId, row.revision);
+      const changed = this.store.run('UPDATE requests SET state=?,target_id=?,route=?,answers=?,answered_by=?,answered_via=?,revision=revision+1,updated_at=? WHERE id=? AND revision=?', state, target, action === 'escalate' ? JSON.stringify([...JSON.parse(row.route), actor]) : row.route, answers ? JSON.stringify(answers) : null, action === 'answer' ? actor : null, user ? JSON.stringify({ requestedBy: user.requestedBy }) : null, now(), requestId, row.revision);
       if (!changed.changes) throw new AgoraError(409, 'already_handled', '提问已经处理');
       this.store.notice(recipient, noticeKey, `request:${state}`, { requestId, taskId: row.task_id, state, questions: JSON.parse(row.questions), answers, summary: action === 'escalate' ? `提问 ${requestId} 已逐级转交，请答复或继续转交。` : action === 'cancel' ? `提问 ${requestId} 未获答复，取消不代表批准。请停在安全状态。` : `提问 ${requestId} 已答复：${JSON.stringify(answers)}` });
       noticeId = this.store.get<{ id: string }>('SELECT id FROM outbox WHERE recipient_id=? AND dedupe_key=?', recipient, noticeKey)!.id;

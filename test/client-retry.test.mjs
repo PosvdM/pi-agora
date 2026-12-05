@@ -25,7 +25,7 @@ async function fixture(t, handler) {
         body: Buffer.concat(chunks).toString(), socket: request.socket };
       calls.push(call);
       if (call.path === '/v1/health') {
-        json(response, { daemonVersion: 'test', instanceId: 'retry-instance', protocol: { min: 1, max: 1 } });
+        json(response, { daemonVersion: 'test', instanceId: 'retry-instance', protocol: { min: 2, max: 2 } });
         return;
       }
       await handler(call, response);
@@ -89,7 +89,7 @@ test('副作用已发生且响应正文中断时，重试保留原凭证、参�
     assert.equal(call.headers.connection, 'keep-alive');
     assert.equal(call.headers.authorization, 'Bearer token-before');
     assert.equal(call.headers['idempotency-key'], 'original-key');
-    assert.equal(call.headers['agora-protocol'], '1');
+    assert.equal(call.headers['agora-protocol'], '2');
     assert.deepEqual(JSON.parse(call.body), { prompt: '原始参数' });
   }
 });

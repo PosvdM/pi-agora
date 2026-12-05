@@ -53,7 +53,7 @@ interface MeetingLimits {         // 安全上限，触发后暂停询问召集�
 
 **预算的组成**：`maxTokens` 是会议的总额度，其中 `diagnosticReserveTokens` 预留给书记写纪要和发通知，参会者的普通运行只能用 `maxTokens - diagnosticReserveTokens`。convene 和提高上限时校验 `0 ≤ diagnosticReserveTokens ≤ maxTokens`，不满足返回 `400 invalid_params`；下面的封顶按总额度（含预留）计算。
 
-上限的默认值和未经设备签名时可设定的封顶：
+上限的默认值和主 Agent 可设定的封顶：
 
 ```ts
 // 配置，草案；默认值待试运行后校准
@@ -65,10 +65,10 @@ agentLimitCap = {
 };
 ```
 
-- **单会议封顶**：主 Agent（`agent:main`）召集会议或提高自己会议的上限时，每一项不超过 `meetingLimitDefaults × perMeetingFactor`。用户召集的会议（经 CLI 或 pi-pane，即 `host:cli`、`host:pane` 发起）不经签名时只能用 `meetingLimitDefaults` 以内的值，之后的任何提高都需要用户确认。
-- **每日封顶**：同一数据目录内，同一天（本地日历日）**所有未经设备签名**的会议创建和预算提高所授予的 `maxTokens` 之和不超过 `dailyTokens`，不区分发起方是 `agent:main`、`host:cli` 还是 `host:pane`。每次创建或提高时，daemon 在同一个事务里读当天累计、判断、写入账本（`budget_grants` 表），并发请求不会一起越过封顶。经设备签名的授予不计入。
-- **超出封顶**：超出单会议或每日封顶的部分是用户级操作，请求只生成一条待确认，在已配对浏览器中签名后生效（见 [security.md](security.md#会议)）。
-- 修改 `meetingLimitDefaults` 和 `agentLimitCap` 属于安全设置：调高需要用户确认，调低随时可以。
+- **单会议封顶**：主 Agent（`agent:main`）召集会议或提高自己会议的上限时，每一项不超过 `meetingLimitDefaults × perMeetingFactor`。
+- **每日封顶**：同一数据目录内，同一天（本地日历日）主 Agent 的会议创建和预算提高所授予的 `maxTokens` 之和不超过 `dailyTokens`。每次创建或提高时，daemon 在同一个事务里读当天累计、判断、写入账本（`budget_grants` 表），并发请求不会一起越过封顶。
+- **超出封顶**：主 Agent 超出单会议或每日封顶时被拒绝，须由用户提高。用户召集的会议和用户的提高（经 CLI 或 pi-pane，即 `host:cli`、`host:pane` 发起）以用户身份执行，不受封顶限制，也不计入每日封顶（见 [security.md](security.md#会议后续切片)）。
+- 修改 `meetingLimitDefaults` 和 `agentLimitCap` 属于安全设置，是用户级操作。
 
 同一模型可以多人参会（如 Astra 和 Sol，或两个 Claude）。同模型参会者必须给不同的 `role`，否则 convene 返回 `400 duplicate_role`，避免两份几乎相同的方案互相附和。
 
@@ -83,12 +83,12 @@ agentLimitCap = {
 | `status` | 召集人、用户 | 当前阶段、修订号、认可情况、用量、暂停原因 |
 | `interject` | 召集人、用户 | 插话，见“插话” |
 | `decide` | 召集人、用户 | 回应决策请求（继续、裁决、换人、结束、放弃）。主 Agent 召集的会议由主 Agent 自己裁决；用户召集的会议的决定是用户级操作 |
-| `limits` | 召集人、用户 | 提高预算和时长上限。主 Agent 在 `agentLimitCap` 以内直接生效，超出部分需要用户确认；用户召集的会议需要用户确认 |
+| `limits` | 召集人、用户 | 提高预算和时长上限。主 Agent 在 `agentLimitCap` 以内直接生效，超出时被拒绝；用户的提高以用户身份直接生效 |
 | `stop` | 召集人、用户 | 结束会议；默认由书记出纪要，`skipMinutes: true` 时直接结束 |
 | `result` | 召集人、用户 | 取纪要和定稿方案 |
 | `endorse` | 参会者 | 认可某版修订，见“认可与版本绑定” |
 
-用户在会议中的插话（以用户为作者的条目）、对用户召集的会议的决定，以及超过封顶的提高上限，都需要用户确认；主 Agent 对自己会议的裁决、结束和封顶以内的提高不需要。参会者和书记不能做这些操作，只能用 `agora_request ask` 提问。完整的访问控制见 [security.md](security.md#会议)。
+用户在会议中的插话（以用户为作者的条目）、对用户召集的会议的决定，以及超过封顶的提高上限，都是用户级操作，只能由 `host:cli`、`host:pane` 以用户身份执行；主 Agent 对自己会议的裁决、结束和封顶以内的提高是主 Agent 级操作。参会者和书记不能做这些操作，只能用 `agora_request ask` 提问。完整的访问控制见 [security.md](security.md#会议)。
 
 ### 合并人的选择
 
@@ -261,7 +261,7 @@ MVP 只用循环次数上限：
 | 补充信息、提问 | `question` 或 `evidence` | 在下一次投递时送达所有参会者，不中断当前阶段 |
 | 硬约束、裁决 | `decision` | 当前阶段暂停；正在运行的席位停止；调度器从合并阶段重新开始（`phaseEpoch` 加 1），之前阶段的晚到产物按“阶段 fencing”标为过时；合并稿必须回应该 decision |
 
-接口：`agora_meeting interject { meetingId, kind, body, refs? }`；用户用 CLI `agora meeting interject` 或 pi-pane 会议节点上的插话动作。用户插话以 user 为作者，是用户级操作，需要用户确认。brief 不能被无记录地修改，所有变更都以条目形式留在 board 上。
+接口：`agora_meeting interject { meetingId, kind, body, refs? }`；用户用 CLI `agora meeting interject` 或 pi-pane 会议节点上的插话动作。用户插话以 user 为作者，是用户级操作。brief 不能被无记录地修改，所有变更都以条目形式留在 board 上。
 
 ## 书记与纪要
 
@@ -347,4 +347,4 @@ convening ─► queued（等名额，可跳过）─► sealed ─► critique 
 | `meeting_endorsements` | meeting_id、revision_entry_id、seat_name、phase_epoch、verified、risks、revoked_at、created_at |
 | `meeting_objections` | meeting_id、entry_id、author_seat、target_revision、state（open / addressed / closed）、reopens、closed_by、updated_at |
 | `budget_ledger` | id、meeting_id、seat_name、run_id、kind（reserve / settle / release）、tokens、calls、created_at |
-| `budget_grants` | id、meeting_id、principal_id、kind（convene / raise）、tokens、signed（是否经设备签名）、day、created_at |
+| `budget_grants` | id、meeting_id、principal_id、kind（convene / raise）、tokens、granted_as（user / agent）、day、created_at |

@@ -479,7 +479,7 @@ test('会话席位只读，停止使用任务版本且不伪造会话控制修�
   assert.deepEqual(await h.views.sessions.send(ref, { text: '补充说明' }, req), { status: 'accepted' });
   assert.deepEqual(h.requests.at(-1).body, { message: '补充说明', interrupt: false });
   assert.equal(h.requests.at(-1).options.idempotencyKey, 'send-key');
-  assert.equal(h.requests.at(-1).options.actAsUser, undefined);
+  assert.equal("actAsUser" in h.requests.at(-1).options, false);
   steerStatus = 403;
   assert.deepEqual(await h.views.sessions.send(ref, { text: 'x' }, req), { status: 'rejected', message: 'steer denied' });
   const result = await h.views.sessions.abort(ref, { clearQueue: true, origin: {} });
@@ -636,7 +636,7 @@ test('保活拒绝停滞分页，停用阻止迟到登记', async t => {
   assert.equal(h.held.length, 0);
 });
 
-test('任务面板展示答复者与设备确认来源，提问变化刷新相关面板', async t => {
+test('任务面板展示答复者与答复来源，提问变化刷新相关面板', async t => {
   const h = setup(t, ({ path, url }) => {
     if (path === '/v1/sessions/s1') return { status: 200, body: item() };
     if (path === '/v1/tasks/t-s1') return { status: 200, body: { agoraSessionId: 's1', resultText: '结果' } };
@@ -644,11 +644,11 @@ test('任务面板展示答复者与设备确认来源，提问变化刷新相�
     if (url.pathname === '/v1/requests') {
       assert.equal(url.searchParams.get('taskId'), 't-s1');
       assert.equal(url.searchParams.get('state'), 'answered');
-      return { status: 200, body: { items: [{ id: 'rq-one', taskId: 't-s1', state: 'answered', answers: [{ id: 'q', selected: ['甲'] }], answeredBy: 'user', answeredVia: { confirmedBy: 'device', deviceId: '工作电脑' } }] } };
+      return { status: 200, body: { items: [{ id: 'rq-one', taskId: 't-s1', state: 'answered', answers: [{ id: 'q', selected: ['甲'] }], answeredBy: 'user', answeredVia: { requestedBy: 'host:pane' } }] } };
     }
   });
   const content = await h.views.panels.content('agora.task', 'agora:session:s1');
-  assert.ok(content.rows.some(row => row.value.includes('经设备 工作电脑 确认')));
+  assert.ok(content.rows.some(row => row.key === '提问 rq-one 的答复来源' && row.value === '由 user 经 host:pane 答复'), JSON.stringify(content.rows));
   const emitted = [];
   h.views.tree.subscribe(await open(h), value => emitted.push(value));
   change(h.streams[0], 11, 'request', 'rq-one');

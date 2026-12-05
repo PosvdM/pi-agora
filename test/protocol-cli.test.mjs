@@ -4,9 +4,11 @@ import { negotiateProtocol, PROTOCOL_RANGE, spawnTaskSchema, agoraTaskSchema, lo
 import { runCli } from "../packages/cli/dist/index.js";
 
 test("协议选择交集最高版本，不兼容时拒绝", () => {
-  assert.equal(negotiateProtocol({ min: 1, max: 2 }), 1);
-  assert.deepEqual(PROTOCOL_RANGE, { min: 1, max: 1 });
-  assert.throws(() => negotiateProtocol({ min: 2, max: 3 }), /协议版本不兼容/);
+  assert.equal(negotiateProtocol({ min: 1, max: 3 }), 2);
+  assert.deepEqual(PROTOCOL_RANGE, { min: 2, max: 2 });
+  // 协议 2 删除了用户确认，不再与协议 1 的 daemon 通信；报错说明哪一方过旧、该怎么做。
+  assert.throws(() => negotiateProtocol({ min: 1, max: 1 }), /后台版本过旧.*agora shutdown/);
+  assert.throws(() => negotiateProtocol({ min: 3, max: 4 }), /客户端版本过旧/);
   assert.throws(() => negotiateProtocol({ min: 1, max: Number.NaN }), /协议版本不兼容/);
   assert.deepEqual(spawnTaskSchema.required, ["model", "profile", "prompt"]);
   assert.deepEqual(agoraTaskSchema.properties.action.enum, ["spawn", "list", "status", "result", "steer", "stop", "cleanup", "recover", "limits"]);

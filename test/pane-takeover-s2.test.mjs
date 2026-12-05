@@ -1,11 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startDaemon } from '../packages/daemon/dist/index.js';
-import { signingData } from '../packages/daemon/dist/security.js';
 import { changesCursor, readChanges } from '../packages/daemon/dist/changes.js';
 import { listSessions, sessionDetail } from '../packages/daemon/dist/session-list.js';
 import { connectHost } from '../packages/protocol/dist/client.js';
@@ -15,15 +14,7 @@ const USER_ROOT = 'agora:root:user-tasks';
 const nodeId = id => `agora:session:${id}`;
 const options = { timeout: 20_000 };
 
-function deviceSigner() {
-  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
-  const deviceId = randomUUID(), spki = publicKey.export({ type: 'spki', format: 'der' }).toString('base64url');
-  return { deviceId, publicKey: spki, label: '树接管测试设备',
-    sign(challenge) { return { deviceId, publicKey: spki, alg: 'ECDSA-P256-SHA256',
-      signature: sign('sha256', signingData(challenge), { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url') }; } };
-}
-
-// 模拟模型进程；启动票据、就绪核对、ACL 和用户签名均使用生产实现。
+// 模拟模型进程；启动票据、就绪核对和 ACL 均使用生产实现。
 class Driver {
   handles = [];
   async start(spec) {
@@ -77,7 +68,7 @@ async function fixture(t) {
   const pane = await connect('host:pane'), main = await connect('agent:main');
   async function http(client, method, path, body) {
     const response = await fetch(daemon.url + path, { method,
-      headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${client.token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${client.token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
       body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000) });
     return { status: response.status, body: await response.json() };
   }
@@ -86,20 +77,15 @@ async function fixture(t) {
     assert.equal(result.status, expected, `${method} ${path}: ${JSON.stringify(result.body)}`);
     return result.body;
   }
-  const device = deviceSigner();
-  const pairing = await ok(pane, 'POST', '/v1/devices/pair', { deviceId: device.deviceId, publicKey: device.publicKey, label: device.label }, 202);
-  async function signConfirmation(cf) { return http(pane, 'POST', `/v1/confirmations/${cf.confirmationId}/sign`, device.sign(cf.challenge)); }
-  assert.equal((await signConfirmation(pairing.confirmation)).status, 200);
-  async function pending(task, action = 'takeover', body = {}) {
-    const result = await ok(pane, 'POST', `/v1/tasks/${task.taskId}/${action}`, body, 202);
-    assert.ok(result.confirmation?.challenge);
-    return result.confirmation;
-  }
-  async function confirmed(task, action, body = {}) {
-    const result = await signConfirmation(await pending(task, action, body));
-    assert.equal(result.status, 200, JSON.stringify(result.body));
+  // host:pane 以用户身份直接执行接管和恢复，没有待确认。
+  function takeover(task, body = {}) { return http(pane, 'POST', `/v1/tasks/${task.taskId}/takeover`, body); }
+  async function user(task, action, body = {}) {
+    const result = await ok(pane, 'POST', `/v1/tasks/${task.taskId}/${action}`, body);
     await daemon.tasks.flush();
-    return result.body;
+    return result;
+  }
+  function audit(action, target) {
+    return daemon.store.all('SELECT outcome,reason,requested_by FROM security_audit WHERE action=? AND target=? ORDER BY seq', action, target).map(row => ({ ...row }));
   }
   function handle(task) {
     const h = driver.handles.findLast(h => h.spec.agoraSessionId === task.agoraSessionId && !h.stopped);
@@ -121,7 +107,7 @@ async function fixture(t) {
     handle(reopened);
     return reopened;
   }
-  return { home, daemon, store: daemon.store, tasks: daemon.tasks, driver, pane, main, http, ok, spawn, handle, reopen, pending, signConfirmation, confirmed };
+  return { home, daemon, store: daemon.store, tasks: daemon.tasks, driver, pane, main, http, ok, spawn, handle, reopen, takeover, user, audit };
 }
 
 function pluginFixture(t, f) {
@@ -181,7 +167,7 @@ function usage(handle, inputTokens) {
 }
 const markersSince = (store, cursor) => readChanges(store, cursor.epoch, cursor.seq).rows.filter(row => row.object_type === 'tree' && row.object_id === 'all');
 
-test('签名接管嵌套任务移动全部历史及下属投影，保留预算链并撤销原召集人读取与管理权限', options, async t => {
+test('用户接管嵌套任务移动全部历史及下属投影，保留预算链并撤销原召集人读取与管理权限', options, async t => {
   const f = await fixture(t);
   const outer = await f.spawn(f.main, '外层任务'), outerActor = f.handle(outer).conn;
   const branch = await f.spawn(outerActor, '接管分支'), branchActor = f.handle(branch).conn;
@@ -206,22 +192,22 @@ test('签名接管嵌套任务移动全部历史及下属投影，保留预算�
   assert.ok(oldSnapshot.items.some(item => item.taskId === leaf.taskId));
   assert.equal((await f.ok(f.main, 'GET', `/v1/sessions/${leaf.agoraSessionId}`)).parentId, nodeId(branch2.agoraSessionId));
 
-  const cf = await f.pending(branch2);
-  assert.equal(f.store.task(branch.taskId).convener_id, outerActor.principalId, '仅发起待确认不能接管');
+  assert.equal(f.store.task(branch.taskId).convener_id, outerActor.principalId);
   const plugin = pluginFixture(t, f);
   await snapshotMatchesSql(plugin, f, ids);
   const cursor = changesCursor(f.store);
   await plugin.subscribe(cursor); plugin.requests.length = 0;
-  const result = await f.signConfirmation(cf);
+  const result = await f.takeover(branch2);
   assert.equal(result.status, 200, JSON.stringify(result.body));
   await f.tasks.flush();
+  assert.deepEqual(f.audit('agora.task.takeover', branch.taskId), [{ outcome: 'applied', reason: null, requested_by: 'host:pane' }]);
   const rows = await plugin.replay(cursor), markers = markersSince(f.store, cursor);
   assert.equal(markers.length, 1);
   assert.ok(rows.some(row => row.object_type === 'task' && row.object_id === branch.taskId));
   assert.equal(changesCursor(f.store).epoch, cursor.epoch);
   assert.deepEqual(plugin.events, [{ type: 'reset', epoch: plugin.epoch() }]);
   assert.equal(plugin.stopped(), 1);
-  assert.deepEqual(plugin.requests, [], 'marker 后不再处理 task 和 confirmation 事件');
+  assert.deepEqual(plugin.requests, [], 'marker 后不再处理 task 事件');
 
   const { snapshot, items } = await snapshotMatchesSql(plugin, f, ids);
   const after = new Map(items.map(item => [item.agoraSessionId, item]));
@@ -277,12 +263,11 @@ test('签名接管嵌套任务移动全部历史及下属投影，保留预算�
   assert.equal(f.store.task(leaf.taskId).status, 'running');
 });
 
-test('真实签名执行失败时 marker、归属、提问和通知同事务回滚，重试仅提交一条 marker', options, async t => {
+test('接管执行失败时 marker、归属、提问和通知同事务回滚，重试仅提交一条 marker', options, async t => {
   const f = await fixture(t);
   const outer = await f.spawn(), actor = f.handle(outer).conn;
   const branch = await f.spawn(actor), child = f.handle(branch).conn;
   const question = await f.ok(child, 'POST', '/v1/requests', { questions: [{ id: 'q', question: '是否继续？' }] }, 201);
-  const cf = await f.pending(branch);
   const beforeTask = f.store.task(branch.taskId), beforeSession = f.store.session(branch.agoraSessionId);
   const notices = f.store.all('SELECT * FROM outbox ORDER BY id');
   const beforeQuestion = await f.ok(f.pane, 'GET', `/v1/requests/${question.id}`);
@@ -298,7 +283,7 @@ test('真实签名执行失败时 marker、归属、提问和通知同事务回�
     throw new Error('接管事务故障注入');
   };
   try {
-    const failed = await f.signConfirmation(cf);
+    const failed = await f.takeover(branch);
     assert.equal(failed.status, 500, JSON.stringify(failed.body));
     assert.equal(calls, 1, '真实 takeOver 必须调用统一 helper');
     assert.deepEqual(changesCursor(f.store), cursor);
@@ -307,25 +292,26 @@ test('真实签名执行失败时 marker、归属、提问和通知同事务回�
     assert.deepEqual(f.store.all('SELECT * FROM outbox ORDER BY id'), notices);
     assert.deepEqual(await f.ok(f.pane, 'GET', `/v1/requests/${question.id}`), beforeQuestion);
     assert.equal(markersSince(f.store, cursor).length, 0);
-    const pending = f.store.get('SELECT state,consumed_at FROM pending_confirmations WHERE id=?', cf.confirmationId);
-    assert.equal(pending.state, 'pending'); assert.equal(pending.consumed_at, null);
+    assert.equal(f.audit('agora.task.takeover', branch.taskId).some(row => row.outcome === 'applied'), false);
   } finally { f.store.changeTreeStructure = helper; }
-  const succeeded = await f.signConfirmation(cf);
+  const succeeded = await f.takeover(branch);
   assert.equal(succeeded.status, 200, JSON.stringify(succeeded.body));
   assert.equal(markersSince(f.store, cursor).length, 1);
   assert.equal(f.store.task(branch.taskId).convener_id, 'user');
   const moved = await f.ok(f.pane, 'GET', `/v1/requests/${question.id}`);
   assert.equal(moved.targetId, 'user'); assert.equal(moved.state, 'escalated');
   assert.equal(f.store.get("SELECT COUNT(*) AS n FROM outbox WHERE kind='task:taken_over' AND json_extract(payload,'$.taskId')=?", branch.taskId).n, 1);
-  assert.equal((await f.signConfirmation(cf)).status, 409, '签名不可重放');
+  assert.equal(f.audit('agora.task.takeover', branch.taskId).filter(row => row.outcome === 'applied').length, 1);
+  assert.equal((await f.takeover(branch)).status, 200, '已由用户召集时再次接管不改变归属');
   assert.equal(markersSince(f.store, cursor).length, 1);
+  assert.equal(f.store.get("SELECT COUNT(*) AS n FROM outbox WHERE kind='task:taken_over' AND json_extract(payload,'$.taskId')=?", branch.taskId).n, 1);
 });
 
 test('普通用户任务及其历史会话不标接管，同归属接管不产生结构 marker', options, async t => {
   const f = await fixture(t);
   const task = await f.spawn(f.pane);
   await f.handle(task).stop(); await f.tasks.flush();
-  const reopened = await f.confirmed(task, 'recover', { mode: 'reopen' });
+  const reopened = await f.user(task, 'recover', { mode: 'reopen' });
   f.handle(reopened);
   for (const id of [task.agoraSessionId, reopened.agoraSessionId]) {
     const item = await f.ok(f.pane, 'GET', `/v1/sessions/${id}`);
@@ -334,10 +320,11 @@ test('普通用户任务及其历史会话不标接管，同归属接管不产�
     assert.deepEqual(item.parent, { kind: 'user' });
     assert.equal(item.isCurrent, id === reopened.agoraSessionId);
   }
-  const cf = await f.pending(reopened), cursor = changesCursor(f.store);
+  const cursor = changesCursor(f.store);
   const before = f.store.task(task.taskId);
-  const signed = await f.signConfirmation(cf);
-  assert.equal(signed.status, 200, JSON.stringify(signed.body));
+  const taken = await f.takeover(reopened);
+  assert.equal(taken.status, 200, JSON.stringify(taken.body));
+  assert.deepEqual(f.audit('agora.task.recover', task.taskId), [{ outcome: 'applied', reason: null, requested_by: 'host:pane' }]);
   assert.equal(markersSince(f.store, cursor).length, 0);
   assert.deepEqual(f.store.task(task.taskId), before);
   assert.equal((await f.ok(f.pane, 'GET', `/v1/sessions/${task.agoraSessionId}`)).takenOver, false);

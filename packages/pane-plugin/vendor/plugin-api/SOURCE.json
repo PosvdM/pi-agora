@@ -1,9 +1,9 @@
 {
   "repository": "https://github.com/PosvdM/pi-pane.git",
-  "commit": "dae5aaf68de453e1c2356bfe6ff647c23ba135c9",
+  "commit": "79f8f1c75a9ca214d601ed2a7309f0052ba447f8",
   "files": {
     "package.json": "e2c3b9d6b17cad871b78475f4f13df01530984c61159f92d27afc99d6cd6e393",
-    "src/index.ts": "9f79a944b16700bfdb105eb3bcbcb109efa0c6e6a1110d6b08cb696f08f85929",
+    "src/index.ts": "67ebaa9ed07e01940c5a90d61c80fca999fd2c51185b75187d16cc6f93ab9bb1",
     "tsconfig.json": "8362482b1b200dbceea41ab7d28cefcddae11f3e796d82ceb8f62a3f97a8b031"
   }
 }

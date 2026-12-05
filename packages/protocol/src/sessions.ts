@@ -67,7 +67,7 @@ export interface SessionSummary extends SessionMetadata {
   title: string;
   status: string;
   statusDetail: string | null;
-  /** 会话行修订号：存档删除的 expectedRevision、签名挑战和 agora_status 事件使用它。 */
+  /** 会话行修订号：存档删除的 expectedRevision 和 agora_status 事件使用它。 */
   revision: number;
   /** 变更流口径的树修订号，pane 插件据此换算 TreeNode.revision。 */
   treeRevision: number;

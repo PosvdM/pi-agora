@@ -36,6 +36,17 @@ function snapshot(db) {
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name<>'schema_version' ORDER BY name").all();
   return Object.fromEntries(tables.map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}"`).all()]));
 }
+// v8 删除设备与待确认表及其设置项；迁移前后比较时去掉这些已删除的数据，其余数据应原样保留。
+const removedTables = ['devices', 'pending_confirmations'];
+const removedSettings = ['userConfirmation', 'everPaired', 'reTofuArmed', 'devicesFingerprint', 'devicesObservedFingerprint'];
+function retained(snap) {
+  const copy = { ...snap };
+  for (const table of removedTables) delete copy[table];
+  if (copy.settings) copy.settings = copy.settings.filter(row => !removedSettings.includes(row.key));
+  // v8 删除审计列时重建 security_audit，空表在 sqlite_sequence 中留下 seq=0 的记录。
+  if (copy.sqlite_sequence) copy.sqlite_sequence = copy.sqlite_sequence.filter(row => row.seq !== 0);
+  return copy;
+}
 
 async function backups(home) {
   return (await readdir(join(home, 'backups'))).filter(name => name.endsWith('.db'));
@@ -49,24 +60,25 @@ function assertIndex(db) {
     ['object_type', 'object_id', 'seq']);
 }
 
-test('v7 只追加 changes 三列索引，v6 保持在 v5 之后', () => {
-  assert.equal(SCHEMA_VERSION, 7);
-  assert.equal(schemaMigrations.length, 7);
+test('v7 只追加 changes 三列索引，v6 保持在 v5 之后，v8 删除设备和待确认表', () => {
+  assert.equal(SCHEMA_VERSION, 8);
+  assert.equal(schemaMigrations.length, 8);
   assert.match(schemaMigrations[4], /CREATE TABLE pending_confirmations/);
   assert.match(schemaMigrations[5], /CREATE TABLE archive_observed_messages/);
   assert.equal(schemaMigrations[6].trim(),
     'CREATE INDEX IF NOT EXISTS changes_object ON changes(object_type,object_id,seq);');
+  for (const pattern of [/DROP TABLE pending_confirmations/, /DROP TABLE devices/, /RENAME COLUMN confirmed_by TO granted_as/, /RENAME COLUMN answer_proof TO answered_via/]) assert.match(schemaMigrations[7], pattern);
 });
 
 for (const existingIndex of [false, true]) {
-  test(`v6→v7 保留数据和 WAL 备份，重开不重复迁移（已有索引：${existingIndex}）`, async t => {
+  test(`v6→当前版本保留数据和 WAL 备份，重开不重复迁移（已有索引：${existingIndex}）`, async t => {
     const { home, db } = await fixture(t, 6);
     if (existingIndex) db.exec('CREATE INDEX changes_object ON changes(object_type,object_id,seq)');
     const before = snapshot(db);
     const store = await openStore(home);
     try {
-      assert.equal(store.get('SELECT version FROM schema_version').version, 7);
-      assert.deepEqual(snapshot(store.db), before);
+      assert.equal(store.get('SELECT version FROM schema_version').version, SCHEMA_VERSION);
+      assert.deepEqual(retained(snapshot(store.db)), retained(before));
       assertIndex(store.db);
       assert.deepEqual(store.all('PRAGMA foreign_key_check'), []);
     } finally { store.close(); }
@@ -83,7 +95,7 @@ for (const existingIndex of [false, true]) {
     } finally { copy.close(); }
     const reopened = await openStore(home);
     try {
-      assert.deepEqual(snapshot(reopened.db), before);
+      assert.deepEqual(retained(snapshot(reopened.db)), retained(before));
       assert.equal(reopened.get('SELECT COUNT(*) AS n FROM schema_version').n, 1);
       assertIndex(reopened.db);
     } finally { reopened.close(); }
@@ -91,12 +103,12 @@ for (const existingIndex of [false, true]) {
   });
 }
 
-test('v5 依次迁移 v6 和 v7，保留旧数据与 v5 备份', async t => {
+test('v5 依次迁移到当前版本，保留旧数据与 v5 备份', async t => {
   const { home, db } = await fixture(t, 5);
   const changes = db.prepare('SELECT * FROM changes').all();
   const store = await openStore(home);
   try {
-    assert.equal(store.get('SELECT version FROM schema_version').version, 7);
+    assert.equal(store.get('SELECT version FROM schema_version').version, SCHEMA_VERSION);
     assert.deepEqual(store.all('SELECT * FROM changes'), changes);
     assert.equal(store.get("SELECT archive_bytes FROM agora_sessions WHERE id='session'").archive_bytes, 0);
     assert.deepEqual(store.all('SELECT * FROM archive_observed_messages'), []);
@@ -123,7 +135,7 @@ test('v7 索引 DDL 失败回滚 v5→v6→v7 整个事务', async t => {
   assert.equal((await backups(home)).length, 1);
 });
 
-test('archive 只读打开真实 v7 且不改库，拒绝未知更高版本', async t => {
+test('archive 只读打开当前版本数据库且不改库，拒绝未知更高版本', async t => {
   const home = await mkdtemp(join(tmpdir(), 'agora-archive-schema-s2-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   const store = await openStore(home);
@@ -132,14 +144,14 @@ test('archive 只读打开真实 v7 且不改库，拒绝未知更高版本', as
   const before = await readFile(file);
   const reader = await openArchive({ home, apiVersion: 1 });
   try {
-    assert.equal(reader.schemaVersion, 7);
+    assert.equal(reader.schemaVersion, SCHEMA_VERSION);
     assert.deepEqual((await reader.listSessions()).items, []);
     assert.throws(() => reader.db.exec('DELETE FROM schema_version'), /readonly|read.only/i);
   } finally { reader.close(); }
   assert.deepEqual(await readFile(file), before);
   assert.equal((await readdir(home)).includes('backups'), false);
   const db = new DatabaseSync(file);
-  db.exec('UPDATE schema_version SET version=8');
+  db.exec(`UPDATE schema_version SET version=${SCHEMA_VERSION + 1}`);
   db.close();
   const future = await readFile(file);
   await assert.rejects(openArchive({ home, apiVersion: 1 }), { code: 'unsupported_schema' });

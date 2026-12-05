@@ -24,7 +24,7 @@ P0 验证设计依赖的 pi 行为和平台行为，目标 pi 版本为 1.5.x，
 | 13 | - [ ] | 软上限记账的准确度：两席会议跑到触及上限，对比账本的记账值与会话文件中的用量记录、模型服务返回的用量；分别统计 pi 自动重试、模型服务 SDK 内部重试、上下文压缩、停止前已发出的请求造成的差额 | 记录各类差额的实际大小，写回 meetings.md 作为“可能略超”的量级说明；记账值不少于会话文件中记录的用量 | **推迟；具体阶段待排期。** | meetings.md |
 | 14 | - [x] | launch ticket：扩展删除 `process.env.AGORA_LAUNCH_TICKET` 后，`bash` 子进程是否还能看到；implement 加载白名单扩展和 `builtin:mcp` 时，扩展工厂函数是否按 `-e` 顺序执行、MCP 服务器进程是否在删除前启动并继承该变量 | `bash` 看不到；记录其他扩展和 MCP 服务器的实际可见范围，写回 security.md | **通过**。删除扩展排首位时后续扩展、MCP 进程、bash 均看不到 ticket。依据见 [B 组 RESULTS.md](https://github.com/PosvdM/pi-pane/blob/main/experiments/p0/b-bridge/RESULTS.md)。Windows/Linux 待测移入公开发布前跨平台测试。 | security.md |
 | 15 | - [x] | daemon 存活：由终端里的 pi 扩展自动拉起（detached、`windowsHide`）的 daemon，在关闭终端窗口、SIGHUP 后是否存活 | 三个平台上关闭终端后 daemon 和子进程继续运行 | **通过**（macOS）：伪终端测试通过；在 Terminal.app 中以 TUI 模式真实关闭窗口后，daemon 和 pi 子进程都存活（iTerm2 未测）；Windows/Linux 待测移入公开发布前跨平台测试。依据见 [E 组 RESULTS.md](../experiments/p0/e-hostkit/RESULTS.md)。 | architecture.md |
-| 16 | - [x] | 设备签名：pi-pane 生成的 ECDSA P-256 签名在 daemon 中按 RFC 8785 规范 JSON 和 `dsaEncoding: "ieee-p1363"` 验证；挑战重放、过期、参数被改、公钥不符（与 pi-pane P0 共用浏览器部分） | 合法签名通过；其余全部被拒 | **通过**。合法签名通过，重放、过期、参数篡改等均被拒。依据见 [F 组 RESULTS.md](https://github.com/PosvdM/pi-pane/blob/main/experiments/p0/f-browser/RESULTS.md)。Windows/Linux 待测移入公开发布前跨平台测试。 | security.md |
+| 16 | - [x] | 设备签名：pi-pane 生成的 ECDSA P-256 签名在 daemon 中按 RFC 8785 规范 JSON 和 `dsaEncoding: "ieee-p1363"` 验证；挑战重放、过期、参数被改、公钥不符（与 pi-pane P0 共用浏览器部分） | 合法签名通过；其余全部被拒 | **通过，已不适用**。合法签名通过，重放、过期、参数篡改等均被拒，依据见 [F 组 RESULTS.md](https://github.com/PosvdM/pi-pane/blob/main/experiments/p0/f-browser/RESULTS.md)。设备签名已于 2026-12-04 删除（见 [security.md](security.md)），本项不再需要跨平台验证。 | security.md |
 | 17 | - [x] | 子会话的扩展 UI：协作会话里的扩展调用 `ctx.ui.select` 等对话框 | daemon 立即回应取消，会话不挂起；`pending` 策略下超时后取消 | **通过**。立即取消与 pending 超时取消均生效，会话不挂起。依据见 [A 组 RESULTS.md](../experiments/p0/a-rpc/RESULTS.md)。Windows/Linux 待测移入公开发布前跨平台测试。 | architecture.md |
 | 18 | - [x] | steer 送达追踪：带 `steerId` 标注的返工消息在 `queue_update`、`message_end`、`clear_queue` 返回值中都能匹配 | 四种状态判定无误 | **通过**。四种状态判定无误。依据见 [A 组 RESULTS.md](../experiments/p0/a-rpc/RESULTS.md)。Windows/Linux 待测移入公开发布前跨平台测试。 | tasks.md |
 | 19 | - [x] | `agora_git` 加固：用配置了恶意 textconv、`diff.external`、`core.fsmonitor`、`core.pager`、clean/smudge/process filter、`log.showSignature` + `gpg.program` 的测试仓库，在工作区状态信息过期时对 `status`、`diff`（工作区、`--cached`、提交之间）、`log -p`、`show` 逐一运行；在支持的最低 git 版本上核实固定 argv；尝试白名单外的参数 | 恶意程序一次都未执行（以标记文件判断）；固定 argv 都被接受；白名单外参数全部被拒 | **通过**（macOS）。最低支持版本 git 2.34（实测 2.34.1）与 2.56.0 均满足通过标准，固定 argv 被接受，恶意标记均为 0，参数全部拒绝；2.34 把 `core.fsmonitor=false` 当成名为 `false` 的 hook 执行（无害），后续评估改用 `core.fsmonitor=` 并双版本验证；Windows/Linux 待测移入公开发布前跨平台测试。依据见 [C 组 RESULTS.md](../experiments/p0/c-tools/RESULTS.md)。 | architecture.md |
@@ -48,8 +48,8 @@ pi-agora 和 pi-pane 的 MVP 按同样的三个切片推进，两仓的 roadmap 
 | --- | --- |
 | 1a：最小闭环 | 四包工程和三平台 CI；daemon 单实例、握手、主会话注册与恢复、租约、launch ticket、就绪检查、排空、版本和迁移；RPC driver、会话写锁、并发、诊断、旧进程清理、扩展 UI；explore 的 spawn / status / result / stop；outbox 可靠通知；CLI start / shutdown / status / ls / show |
 | 1b：任务补全 | 全部任务动作与状态机、generation、steer 追踪、worktree、三档与路径、agora_git、提问及逐级转交、pending / answer、空闲回收、看门狗；多层委派、子树限制与停止、等待下级；请求传输重试与 Windows 停止重试；D15 子代理标记、skill 白名单、逐请求用量及任务树汇总、额度暂停和恢复 |
-| 1c：安全 | 子 / 主 Agent 与用户级划分、预算封顶与任务树 token 软预算、已实现资源的统一访问控制、待确认、设备登记与验签、everPaired、离线命令、安全状态检查和审计；Git 布局核验后的执行根固定（#9）。可选扩展 / MCP 白名单及 saved 项目信任配置隔离推迟至 [#10](https://github.com/PosvdM/pi-agora/issues/10)：pi CLI 无独立 auth/models 路径，不能安全复制 OAuth 凭证；继续保留 `-ne --no-mcp --no-approve` 的 fail-closed 启动 |
-| 1d：存档与收尾 | 全量流片段和退出诊断、只读解析器、archive adapter、快照 / 历史 / SSE、log / tail / verify-archive / ls --tree、在线设备签名与显式离线 archive delete；创建 archive 与共享 harness-pi 包；CLI 展示会话用量和上下文。在线删除强制签名，即使保护关闭也不以主机凭证绕过；无任务关联时保守要求离线维护 |
+| 1c：安全 | 子 / 主 Agent 与用户级划分、预算封顶与任务树 token 软预算、已实现资源的统一访问控制、用户级操作、安全状态检查和审计；Git 布局核验后的执行根固定（#9）。可选扩展 / MCP 白名单及 saved 项目信任配置隔离推迟至 [#10](https://github.com/PosvdM/pi-agora/issues/10)：pi CLI 无独立 auth/models 路径，不能安全复制 OAuth 凭证；继续保留 `-ne --no-mcp --no-approve` 的 fail-closed 启动 |
+| 1d：存档与收尾 | 全量流片段和退出诊断、只读解析器、archive adapter、快照 / 历史 / SSE、log / tail / verify-archive / ls --tree、在线与显式离线 archive delete；创建 archive 与共享 harness-pi 包；CLI 展示会话用量和上下文。在线删除是用户级操作；无任务关联时保守要求离线维护 |
 | 1d 之后 | 下级上下文超过阈值时通知上级；返工时可选新会话附摘要或先压缩再返工；主会话的上下文压缩与压缩后续跑，见 [tasks.md](tasks.md#主会话的上下文压缩)；主会话的额度暂停、定时发送与续跑，见 [tasks.md](tasks.md#主会话的额度暂停定时发送与续跑)，pane 中的操作随切片 2 的 pane 插件提供 |
 
 下面列出切片 1 的完整目标，不表示这些内容均已实现。
@@ -58,16 +58,16 @@ pi-agora 和 pi-pane 的 MVP 按同样的三个切片推进，两仓的 roadmap 
 - 进程监管：`RpcSubprocessDriver`（hostkit 的 RPC 传输与进程树终止，Linux cgroup v2 默认开启支持；`StopReport` 覆盖范围标注）、会话写锁、并发上限与名额、空闲回收、崩溃诊断、无进展看门狗、重启时清理旧进程、子会话扩展 UI 的处理。
 - 任务：`agora_task` 全部动作、状态机、generation、串行控制队列与条件迁移、steer 送达追踪、outbox 与可靠通知（以会话条目确认）、worktree（仓库外）、三个权限档位（含路径校验和 `agora_git` 加固）。
 - 提问：`agora_request`、转给用户、`agora pending`。
-- 安全：子 Agent 级、主 Agent 级与用户级的划分，主 Agent 的封顶（`agentLimitCap`）、资源级访问控制、待确认、设备登记与验签、`everPaired`、离线命令、启动时的安全状态检查、`userConfirmation`、审计。浏览器侧的确认在切片 2 接入；切片 1 用测试签名器验证验签流程，只用终端时用离线命令关闭保护后验收。
+- 安全：子 Agent 级、主 Agent 级与用户级的划分，主 Agent 的封顶（`agentLimitCap`）、资源级访问控制、CLI 和 pane 插件以用户身份执行用户级操作、磁盘预算配置的安全警告、审计。
 - 存档：全量保存、流片段（带块类型）、退出诊断、继承关系、完整性校验、只读解析器、archive adapter、用户聊天视图投影。
 - 会话视图：快照、历史分页、事件流（CLI 的 `show`、`log`、`tail` 使用）；在线 / 离线 `SessionMetadata` 同形、用户接管父节点展示与原预算关系分离。统一会话 ACL、v1 raw 游标的 reader / generation 绑定、SSE 有界实时队列与背压、历史退出确认及旧 run 的片段持久化屏障。
-- 存档维护：无 ID 的 `verify-archive` 自动跟随默认每页 200 条的在线分页；`archive delete` 默认在线请求确认，支持 `--wait`，仅显式 `--offline` 才维护本地存档。
-- CLI：`agora daemon start`、`agora shutdown`、`agora status`、`agora ls [--tree]`、`agora show`、`agora log`、`agora tail`、`agora pending`、`agora answer`、`agora task stop|cleanup|recover`、`agora takeover`、`agora confirmations`、`agora pair --reset`、`agora offline pair-reset`、`agora offline set userConfirmation off`、`agora config`、`agora verify-archive`、`agora archive delete`。
+- 存档维护：无 ID 的 `verify-archive` 自动跟随默认每页 200 条的在线分页；`archive delete` 默认在线删除，仅显式 `--offline` 才维护本地存档。
+- CLI：`agora daemon start`、`agora shutdown`、`agora status`、`agora ls [--tree]`、`agora show`、`agora log`、`agora tail`、`agora pending`、`agora answer`、`agora task stop|cleanup|recover`、`agora takeover`、`agora config`、`agora alert ack`、`agora verify-archive`、`agora archive delete`。
 
 ### 切片 2：pane 插件
 
 - daemon：变更流 `/v1/changes`、按父节点分页的会话列表。
-- pane 插件：用量和上下文大小的显示；按需加载的树与同步、会话视图（快照、历史、实时流）、任务动作（`resolveForm`、幂等、结果映射）、`composer` 与 `abort`、持久表单（提问、决策、待确认、设备）、`userPresence` 确认与设备配对、安全状态横幅、通知、hold、自定义消息渲染器、离线读取。
+- pane 插件：用量和上下文大小的显示；按需加载的树与同步、会话视图（快照、历史、实时流）、任务动作（`resolveForm`、幂等、结果映射）、`composer` 与 `abort`、持久表单（提问、决策）、安全状态横幅、通知、hold、自定义消息渲染器、离线读取。
 - 以 pi-pane `docs/plugin-api.md` 的 pane 协议和本仓库 [integration.md](integration.md) 的映射为准，与 pi-pane 的 M3 联调验收。
 
 ### 切片 3：board 与会议
@@ -114,15 +114,14 @@ pi-pane 的估算见其 `docs/roadmap.md`（18–26 人日，P0 后重估）；�
 | 会话尾行不完整、数据库事务中断 | 1a 通知证据与事务原子性，1d 全量解析 | `extension.test.mjs`：未换行片段不能确认；`store.test.mjs`：通知失败事务回滚。1d 的 `archive-parser-1d.test.mjs`、`archive-parser-pi-1d.test.mjs`、`archive-daemon-1d.test.mjs` 覆盖尾部及中间截断、完整行保留和解析前后哈希不变；真实断电尚未实测 |
 | 同 key 的 spawn / steer / answer | 1a spawn，1b steer / answer | `daemon.test.mjs`：并发幂等 spawn；`task-1b.test.mjs`：返工与答复只执行一次 |
 | fork 后并发认领同 principal | 1b | `claim-fork-1b.test.mjs`：fork 新 sessionId 不继承 principal；同原 sessionId 并发仅一个租约 |
-| 读取 host.key 后冒充用户答复 | 1c | `security-http-1c.test.mjs`：磁盘凭证只生成待确认，伪造 user 字段和未配对设备签名均不能执行；合法设备签名才答复 |
-| 挑战重放、过期、参数篡改 | 1c | `security-core.test.mjs`、`security-http-1c.test.mjs`：JCS、P-256 / P1363、nonce 重放、期限、参数哈希、公钥、跨确认签名和目标 revision |
+| 读取 host.key 后冒充用户答复 | 1c | `security-http-1c.test.mjs`：主会话和子代理的 token 不能答复转给用户的提问，请求体里伪造的 user 字段无效；host 以用户身份答复并写审计。读到 `host.key` 的进程能以用户身份操作，列为剩余风险 |
 | 跨宿主写锁拒绝、强杀恢复与 gate 放行前强杀 | 1a | `driver.test.mjs`、`driver-faults.test.mjs`、`daemon-restart.test.mjs`；双向共享协议由 hostkit 的跨宿主测试覆盖 |
-| 运行中升级、备份与迁移失败 | 1a v1/v2，1b v3/v4，1c v5，1d v6 | `store.test.mjs` 的一致性备份和回滚；`task-1b.test.mjs`、`task-d15.test.mjs` 的旧版本迁移、备份及 DDL 失败回滚；`security-core.test.mjs` 的 v4 安全迁移一致性备份与失败回滚 |
+| 运行中升级、备份与迁移失败 | 1a v1/v2，1b v3/v4，1c v5，1d v6，删除防冒充 v8 | `store.test.mjs` 的一致性备份和回滚；`task-1b.test.mjs`、`task-d15.test.mjs` 的旧版本迁移、备份及 DDL 失败回滚；`security-core.test.mjs` 的 v4 安全迁移一致性备份与失败回滚；`legacy-db-upgrade.test.mjs` 用旧版本 daemon 生成的 v7 数据库验证 v8 迁移结束遗留待确认且不执行 |
 | 同项目双主会话的孙代理提问路由 | 1b D15 | `task-d15.test.mjs`：仅直接上级接收提问 |
 | 子代理标记、skill 名单和只读授权 | 1b D15 | `driver-d15.test.mjs`、`task-d15.test.mjs`、`d15-e2e.test.mjs`：空默认值、子集继承、名单外及项目 skill 不自动加载、文件工具只读 |
 | 用量汇总、额度暂停与恢复 | 1b D15 | 上述 D15 测试覆盖请求去重、任务 / 代 / 树汇总、429 暂停、到期通知、可选自动恢复和父任务恢复不隐式恢复下级 |
 
-1d 的归档故障由 `archive-e2e-1d.test.mjs` 验证真实 pi 强杀时保留 thinking / text / toolCall、退出诊断和原文件；`session-views-1d.test.mjs` 覆盖停止未确认时的迟到流、闭片段双证据、快照切点、游标重同步、SSE 背压与排空、历史全部 run 的退出确认和旧 pending 持久化屏障。`archive-verification-1d.test.mjs` 验证重复校验不能覆盖可信前缀基线，在线和离线使用同一证据；`archive-security-1d.test.mjs` 覆盖强制签名在线删除、会话 ACL 与 verify 分页，`cli-archive-1d.test.mjs` 覆盖 CLI 确认、tail 续期及显式离线删除的锁与路径拒绝。上述条目列出验收入口，不表示本轮全量或三平台测试已通过。
+1d 的归档故障由 `archive-e2e-1d.test.mjs` 验证真实 pi 强杀时保留 thinking / text / toolCall、退出诊断和原文件；`session-views-1d.test.mjs` 覆盖停止未确认时的迟到流、闭片段双证据、快照切点、游标重同步、SSE 背压与排空、历史全部 run 的退出确认和旧 pending 持久化屏障。`archive-verification-1d.test.mjs` 验证重复校验不能覆盖可信前缀基线，在线和离线使用同一证据；`archive-security-1d.test.mjs` 覆盖用户级在线删除、会话 ACL 与 verify 分页，`cli-archive-1d.test.mjs` 覆盖 CLI 在线删除、tail 续期及显式离线删除的锁与路径拒绝。上述条目列出验收入口，不表示本轮全量或三平台测试已通过。
 
 1b 的多层委派另须通过：父任务等待下级不提前完成；回收父进程后重拉并投递通知；子树各层 StopReport；层数、下级数、档位和限制拒绝；单名额多层调度不死锁；提问逐级上交与原提问者收到答案；禁止管理别人的任务，主代理不能跳级返工但能停止。自动化入口为 `task-1b.test.mjs` 与 `tree-e2e.test.mjs`。
 
@@ -146,7 +145,6 @@ pi-pane 的估算见其 `docs/roadmap.md`（18–26 人日，P0 后重估）；�
 - 定时项到期时会话正在运行或正在压缩：等会话空闲后注入，不进入 pi 的 followUp 队列；
 - daemon、扩展或 pi 在到期、注入、确认之间的任一时点退出或重启：同一定时项在会话中最多一条消息；
 - 主会话关闭期间到期：记为错过并进入“待处理”，重新打开会话后不自动执行；
-- 伪造或改动定时发送的来源标签、pi 进程重启后密钥变化：到时都不注入，进入“待处理”；
 - pi-pane 中有定时项或额度暂停的主会话不被空闲回收。
 
 切片 2：
@@ -154,10 +152,9 @@ pi-pane 的估算见其 `docs/roadmap.md`（18–26 人日，P0 后重估）；�
 - daemon 重启、变更流过期时 pi-pane 树 `reset` 后与 daemon 一致；
 - 浏览器在子会话流式输出中断网再恢复：不重复、不遗漏；
 - 两个标签页同时提交同一持久表单，只有一个生效；
-- 用户在确认框点拒绝、确认超时、没有已配对设备；
-- 首台设备配对（新设备自签）、新设备待批准、在线重置需要已配对设备签名、撤销最后一台设备后只能离线重置；离线重置后下一台设备直接配对并消费 `reTofuArmed`，两台浏览器同时配对时只有一台成功；
-- 离线重置、离线关闭保护、手动删除设备记录后启动 daemon：所有标签页出现不能关闭的持久横幅，审计里有记录；设备横幅在签名确认知悉后消失，保护横幅只在重新开启保护后消失；
-- 确认知悉期间又发生一次离线修改（警告 `revision` 变化）：旧的确认被拒，横幅保留并显示新内容；
+- 转给用户的提问在待处理区提交后直接生效，没有确认框；超封顶的增额由 CLI 直接生效；
+- 磁盘上放宽预算配置后启动 daemon：所有标签页出现不能关闭的持久横幅，审计里有记录；在横幅上确认知悉后消失；
+- 确认知悉期间又发生一次放宽（警告 `revision` 变化）：旧的知悉被拒，横幅保留并显示新内容；
 - 横幅不静默消失：pi-pane 单独重启、daemon 单独重启、两者同时重启、agora 插件加载失败、插件被停用时，安全横幅都保留（插件不可用时附“来源不可用”）；daemon 不可达期间插件不清除横幅。
 
 切片 3：
@@ -201,5 +198,5 @@ pi-pane 的估算见其 `docs/roadmap.md`（18–26 人日，P0 后重估）；�
 | 各模型的 prompt cache 行为不同 | 会议成本高于预期 | 待 #12 prompt cache 实测（已推迟，具体阶段待排期）后调整；预算上限兜底 |
 | 存档量增长 | 磁盘占用 | `agora status` 显示占用；显式删除命令 |
 | pane 协议升级后插件未跟上 | pi-pane 拒绝加载插件或显示错误 | pane 协议由 pi-pane 的 plugin-api.md 定义并做版本协商；只有 `pane-plugin` 依赖它；契约测试 |
-| 子代理冒充用户 | 自己答复自己转交的提问、超过封顶加预算、关闭保护 | 磁盘凭证只有主 Agent 级权限；用户级操作需浏览器设备签名；重置和关闭保护只能签名或离线，并触发常驻横幅；剩余风险（系统自动化操作终端和浏览器、停 daemon 改数据、浏览器密钥可从磁盘挖出、抢先配对）见 [security.md](security.md#剩余风险) |
+| 子代理冒充用户 | 用 `bash` 运行 `agora` 命令或读 `host.key`，答复自己转交的提问、超过封顶加预算 | 明确不防，与同类工具一致：子代理和主代理自己的 token 不能做用户级操作，但能运行 `agora` 命令或读到 `host.key` 的进程都能以用户身份操作；审计记录实际发起的 principal。见 [security.md](security.md#剩余风险) |
 | 同用户恶意程序 | 读取密钥、操纵浏览器 | 明确不防；真正隔离需另一系统用户、沙箱或虚拟机，不在计划内 |

@@ -1,4 +1,4 @@
-import type { PanePlugin, PaneHostContext, TreeChange, SessionStreamEvent, ActionResult, FormSpec, RequestOrigin } from "@pi-pane/plugin-api";
+import type { PanePlugin, PaneHostContext, TreeChange, SessionStreamEvent, ActionResult, FormSpec } from "@pi-pane/plugin-api";
 import { AgoraConnectionError } from "@pi-agora/protocol";
 import { connectDaemonApi } from "./transport.js";
 import { createViews } from "./views.js";
@@ -248,22 +248,21 @@ export default function createPlugin(options: PluginOptions = {}): PanePlugin {
     }
     return archived(await offline());
   }
-  function securityAction(actionId: string): string | undefined {
-    return actionId === "agora.security.acknowledge" ? "devices-reset" : actionId === "agora.security.acknowledge-budget" ? "budget-config-changed" : undefined;
-  }
-  function acknowledgeForm(actionId: string): FormSpec | null {
-    const kind = securityAction(actionId), alert = kind ? security.displayedAlert(kind) : undefined;
+  const ACKNOWLEDGE_BUDGET = "agora.security.acknowledge-budget";
+  function acknowledgeForm(): FormSpec | null {
+    const alert = security.displayedAlert("budget-config-changed");
     return alert ? { id: `agora:ack:${encodeURIComponent(alert.alertId)}:${alert.revision}`, source: "agora", title: "确认知悉安全警告", revision: alert.revision,
       description: `警告类型：${alert.kind}\n\n警告版本：${alert.revision}\n\n${JSON.stringify(alert.details ?? {})}`, createdAt: alert.createdAt ?? new Date(0).toISOString(), submitLabel: "我已知悉" } : null;
   }
   const plugin: PanePlugin = {
-    id: "agora", displayName: "pi-agora", paneProtocol: [1, 1],
+    id: "agora", displayName: "pi-agora", paneProtocol: [2, 2],
     async activate(ctx) {
       if (activated) throw new Error("agora 插件已经启用");
       context = ctx; activated = true; generation++;
       try {
         await identities.open(ctx.dataDir);
-        views = createViews(runtime); security = createSecurity(runtime); forms = createForms(runtime, security); actions = createActions(runtime, security.execute);
+        views = createViews(runtime); security = createSecurity(runtime); forms = createForms(runtime);
+        actions = createActions(runtime, (method, path, body, request) => runtime.api.request(method, path, body, { idempotencyKey: request.idempotencyKey }));
         plugin.renderers = views.renderers;
         await probe();
         if (!activated) return;
@@ -335,23 +334,18 @@ export default function createPlugin(options: PluginOptions = {}): PanePlugin {
       }),
     },
     actions: {
-      list: () => online ? [...actions.list(), { id: "agora.device.pair", source: "agora", title: "配对当前浏览器", scope: ["global"], timeoutMs: 60_000 },
-        ...["devices-reset", "budget-config-changed"].map(kind => ({ id: kind === "devices-reset" ? "agora.security.acknowledge" : "agora.security.acknowledge-budget", source: "agora", title: "我已知悉", scope: ["global" as const], hasForm: true, timeoutMs: 60_000 }))] : [],
-      async resolveForm(actionId, target) { active(); if (!online) return null; return securityAction(actionId) ? acknowledgeForm(actionId) : actionId === "agora.device.pair" ? null : actions.resolveForm!(actionId, target); },
+      list: () => online ? [...actions.list(), { id: ACKNOWLEDGE_BUDGET, source: "agora", title: "我已知悉", scope: ["global" as const], hasForm: true, timeoutMs: 60_000 }] : [],
+      async resolveForm(actionId, target) { active(); if (!online) return null; return actionId === ACKNOWLEDGE_BUDGET ? acknowledgeForm() : actions.resolveForm!(actionId, target); },
       async invoke(inv, origin) {
         active(); if (!online) return { status: "failed", message: offlineMessage };
         return guarded(inv.idempotencyKey, { type: "action", ...inv }, async (): Promise<ActionResult> => {
-          let response;
-          if (inv.actionId === "agora.device.pair") response = await security.pair(origin, inv.idempotencyKey);
-          else if (securityAction(inv.actionId)) {
-            const match = /^agora:ack:([^:]+):(\d+)$/.exec(inv.formId ?? "");
-            if (!match || Number(match[2]) !== inv.formRevision) return { status: "failed", message: "请先读取当前安全警告再确认知悉" };
-            response = await security.acknowledge(decodeURIComponent(match[1]!), Number(match[2]), inv.idempotencyKey, origin);
-          } else return actions.invoke(inv, origin);
+          if (inv.actionId !== ACKNOWLEDGE_BUDGET) return actions.invoke(inv, origin);
+          const match = /^agora:ack:([^:]+):(\d+)$/.exec(inv.formId ?? "");
+          if (!match || Number(match[2]) !== inv.formRevision) return { status: "failed", message: "请先读取当前安全警告再确认知悉" };
+          const response = await security.acknowledge(decodeURIComponent(match[1]!), Number(match[2]), inv.idempotencyKey);
           if (response.status === 202) return { status: "pending" };
           if (response.body?.error?.code === "idempotency_mismatch") return { status: "idempotencyConflict", message: "幂等键对应了不同操作" };
-          // 已有设备配对后，新设备的自签只登记为待批准，不能提示为已配对。
-          if (inv.actionId === "agora.device.pair" && response.status < 300 && response.body?.state === "pending") return { status: "ok", message: "已提交配对请求，请在已配对的设备上批准" };
+          if (response.status < 300) void refreshDomains();
           return response.status < 300 ? { status: "ok" } : { status: "failed", message: response.body?.error?.message ?? "操作未执行" };
         });
       },

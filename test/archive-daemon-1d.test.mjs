@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { request as httpRequest } from 'node:http';
-import { startDaemon, offline } from '../packages/daemon/dist/index.js';
+import { startDaemon } from '../packages/daemon/dist/index.js';
 import { connectHost } from '../packages/protocol/dist/client.js';
 import { runArchiveCli, readSse } from '../packages/cli/dist/archive.js';
 import { SessionViews } from '../packages/daemon/dist/sessions.js';
@@ -19,7 +19,7 @@ async function until(read, timeout = 5000) {
   assert.fail('等待存档状态超时');
 }
 async function http(url, token, method, route, body) {
-  const response = await fetch(url + route, { method, headers: { 'Agora-Protocol': '1', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000) });
+  const response = await fetch(url + route, { method, headers: { 'Agora-Protocol': '2', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000) });
   return { status: response.status, body: await response.json() };
 }
 class ArchiveDriver {
@@ -87,7 +87,6 @@ async function setup(t) {
     } finally { for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } }
   });
   await assertIsolatedTestHome(home);
-  await offline(home, ['set', 'userConfirmation', 'off']);
   const driver = new ArchiveDriver();
   daemon = await startDaemon({ home, driver, readyTimeoutMs: 3000, idleReclaimMs: 60_000 });
   client = await connectHost({ home, as: 'host:cli', autoStart: false });
@@ -152,7 +151,7 @@ test('daemon 重启后的历史终态快照能够订阅并完成 SSE，旧水位
     assert.deepEqual(snapshot.entries.map(value => value.id), ['persisted']);
     assert.equal(snapshot.inFlight.phase, 'idle');
     const replay = await fetch(restarted.url + f.base + `/stream?epoch=${encodeURIComponent(snapshot.cursor.epoch)}&afterSeq=0`, {
-      headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${client.token}` }, signal: AbortSignal.timeout(2000),
+      headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${client.token}` }, signal: AbortSignal.timeout(2000),
     });
     const text = await replay.text();
     assert.match(text, /agora_entries/); assert.doesNotMatch(text, /resync/);
@@ -225,7 +224,7 @@ test('真实 HTTP 正常消费 128KiB message_end，write(false) 后继续送达
   const controller = new AbortController();
   t.after(() => controller.abort());
   const pending = fetch(f.daemon.url + f.base + `/stream?epoch=${encodeURIComponent(snapshot.cursor.epoch)}&afterSeq=${snapshot.cursor.seq}`, {
-    headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${f.client.token}` }, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
+    headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${f.client.token}` }, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
   });
   f.handle.emit({ type: 'thinking_level_changed', level: 'high' });
   const response = await pending;
@@ -264,7 +263,7 @@ test('真实 HTTP 多 MiB 历史终态回放按序排空，所有大帧之后返
   await f.client.request('POST', `/v1/tasks/${f.task.taskId}/stop`, {}, { idempotencyKey: randomUUID() });
   await f.daemon.tasks.flush();
   const response = await fetch(f.daemon.url + f.base + `/stream?epoch=${encodeURIComponent(snapshot.cursor.epoch)}&afterSeq=${snapshot.cursor.seq}`, {
-    headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${f.client.token}` }, signal: AbortSignal.timeout(5000),
+    headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${f.client.token}` }, signal: AbortSignal.timeout(5000),
   });
   const events = [];
   for await (const event of readSse(response.body)) events.push(event.data);
@@ -284,7 +283,7 @@ test('真实 HTTP 暂停读者的实时队列有界，主动取消移除 drain �
     let request;
     const pending = new Promise((resolve, reject) => {
       request = httpRequest(f.daemon.url + f.base + `/stream?epoch=${encodeURIComponent(snapshot.cursor.epoch)}&afterSeq=${snapshot.cursor.seq}`, {
-        headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${f.client.token}` },
+        headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${f.client.token}` },
       }, response => { response.pause(); response.on('error', () => {}); resolve(response); });
       request.on('error', reject);
       request.end();
@@ -351,7 +350,7 @@ test('会话尾行截断的全量校验只读，并保留完整行', { timeout: 
 test('会话 SSE 过期或未来游标返回 resync，不接受未授权连接', { timeout: 20_000 }, async t => {
   const f = await setup(t);
   const snapshot = await f.client.request('GET', f.base + '/snapshot');
-  const response = await fetch(f.daemon.url + f.base + `/stream?epoch=${encodeURIComponent(snapshot.cursor.epoch)}&afterSeq=${snapshot.cursor.seq + 1}`, { headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${f.client.token}` }, signal: AbortSignal.timeout(3000) });
+  const response = await fetch(f.daemon.url + f.base + `/stream?epoch=${encodeURIComponent(snapshot.cursor.epoch)}&afterSeq=${snapshot.cursor.seq + 1}`, { headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${f.client.token}` }, signal: AbortSignal.timeout(3000) });
   assert.equal(response.status, 200);
   const text = await response.text();
   assert.match(text, /event: resync/);

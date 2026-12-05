@@ -714,10 +714,10 @@ export function createViews(runtime: PluginRuntime): {
           for (const request of page.items) {
             if (request.taskId !== item.taskId || request.state !== "answered") continue;
             add(`提问 ${request.id} 的答复`, request.answers);
-            const proof = request.answeredVia;
-            add(`提问 ${request.id} 的确认来源`, proof?.confirmedBy === "device"
-              ? `由 ${request.answeredBy ?? "用户"} 答复，经设备 ${proof.deviceId ?? "未知"} 确认`
-              : `由 ${request.answeredBy ?? "未知"} 答复，未经设备确认`);
+            const via = request.answeredVia?.requestedBy;
+            add(`提问 ${request.id} 的答复来源`, typeof via === "string"
+              ? `由 ${request.answeredBy ?? "用户"} 经 ${via} 答复`
+              : `由 ${request.answeredBy ?? "未知"} 答复`);
           }
           cursor = page.nextCursor ?? undefined;
           if (cursor && seen.has(cursor)) throw new Error("提问记录分页游标未前进");

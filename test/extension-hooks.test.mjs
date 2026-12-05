@@ -97,6 +97,19 @@ test('主会话初始化幂等，任务 schema 与控制动作共用清单，预
   await assert.rejects(tool.execute('bad', { action: 'spawn', profile: 'invalid', model: 'fake/model', prompt: '越权' }, undefined, undefined, f.ctx), /有效权限档位/);
 });
 
+test('主会话初始化：后台协议过旧时把原因报给用户，其他连接失败仍用统一提示', async t => {
+  const old = await setup(t);
+  old.wire.state.transformResponse = (path, result) => path === '/v1/health' ? { ...result, protocol: { min: 1, max: 1 } } : result;
+  await assert.rejects(old.handlers.get('session_start')({}, old.ctx), /主会话初始化失败：agora 后台版本过旧.*agora shutdown/);
+  assert.equal(old.errors.length, 1);
+  assert.match(old.errors[0], /^agora 后台版本过旧（后台支持协议 1–1，客户端支持 2–2），请运行 agora shutdown/);
+  assert.ok(old.wire.calls.every(call => call.path === '/v1/health'), '不兼容时不发送凭证');
+  const forged = await setup(t);
+  forged.wire.state.invalidProof = true;
+  await assert.rejects(forged.handlers.get('session_start')({}, forged.ctx), /^Error: agora 主会话初始化失败$/);
+  assert.deepEqual(forged.errors, ['agora 连接失败，请检查后台进程或会话控制租约']);
+});
+
 test('agora_task：名单内的错误（harness_refused）把 daemon 的说明交给模型，名单外的错误不带说明', async t => {
   const f = await setup(t);
   await f.handlers.get('session_start')({}, f.ctx);

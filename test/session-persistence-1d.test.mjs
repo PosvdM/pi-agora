@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { startDaemon, offline } from '../packages/daemon/dist/index.js';
+import { startDaemon } from '../packages/daemon/dist/index.js';
 import { connectHost } from '../packages/protocol/dist/index.js';
 import { openArchive, projectPartials } from '../packages/archive/dist/index.js';
 import { runArchiveCli } from '../packages/cli/dist/archive.js';
@@ -57,7 +57,7 @@ class QueueDriver {
     handle.boot = (async () => {
       const post = async (route, body, token) => {
         const response = await fetch(spec.env.AGORA_URL + route, {
-          method: 'POST', headers: { 'Agora-Protocol': '1', 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          method: 'POST', headers: { 'Agora-Protocol': '2', 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
           body: JSON.stringify(body), signal: AbortSignal.timeout(3000),
         });
         assert.equal(response.status, 200);
@@ -86,7 +86,6 @@ async function setup(t) {
     }
   });
   await assertIsolatedTestHome(home);
-  await offline(home, ['set', 'userConfirmation', 'off']);
   const driver = new QueueDriver();
   daemon = await startDaemon({ home, driver, maxConcurrentRuns: 1, readyTimeoutMs: 3000, idleReclaimMs: 60_000 });
   client = await connectHost({ home, as: 'host:cli', autoStart: false });
