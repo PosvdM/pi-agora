@@ -126,7 +126,7 @@ daemon 从 RPC 事件流里收到 `message_update` 增量（依据：`docs/json.
 ## 保留策略
 
 - daemon 从不自动删除会话目录或会话文件。
-- `agora archive delete <sessionId>` 默认在线删除：CLI 以 `host:cli` 身份调用 daemon，删除是用户级操作，直接执行并写审计；主 Agent 调用返回 `403 user_required`。
+- `agora archive delete <sessionId>` 默认在线删除：CLI 以 `host:cli` 身份调用 daemon，删除是用户级操作，直接执行并写审计；主 Agent 调用通常返回 `403 user_required`，其他拒绝码见 [security.md](security.md#agent-的拒绝码)。
 - 在线端点为 `POST /v1/sessions/:id/archive/delete`，只接受可选 `expectedRevision`；省略时绑定当前会话 revision。审计动作为 `agora.archive.delete`：删除任何文件之前先写一条 `executing`，执行结束后再写 `applied` 或 `rejected`。删除与任务控制串行，排空校验及归档工作、设置删除屏障并清除视图缓存，防止旁车文件被重新创建；执行前复查 ACL、版本、终态和全部 run 的退出与 cleanup 证据。没有任务关联时返回 `archive_offline_required`，保守要求离线维护。
 - 仅显式执行 `agora archive delete <sessionId> --offline` 才进入离线维护；在线连接或鉴权失败不会自动转入该通路。离线维护同时持有 daemon 实例锁与会话写锁。在线与离线均要求终态、全部 run 明确退出、旧写者已释放，以及真实目录和普通文件检查全部通过；不会停止未知写者，也不使用 `assumeNoWriter`。
 - 删除后 `archive_state = missing`，SQLite 元数据保留，树节点仍然列出，`availability` 为 `missing`，发布 `upsert`，不是 tombstone。文件缺失、锁证明不足或状态不明时保守拒绝删除。会话文件本身、实际会话目录及受保护的锁和数据库路径必须为普通路径，目录内部不能含链接或特殊文件；数据根目录的系统别名在检查前规范化。用户级操作见 [security.md](security.md#用户级操作的执行)，树映射见 [integration.md](integration.md#同步与按需加载)。

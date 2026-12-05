@@ -21,7 +21,7 @@
 | 主 Agent 级 | `agent:main`（主代理，用户的代理人） | 磁盘凭证（`secret/` 下的文件） | 派任务、召开会议、返工、停止、读取、转发；答复发给自己的提问，在预算封顶内管理自己召集的任务；会议裁决和会议上限随会议切片提供 |
 | 用户级 | `user`，由 `host:cli`、`host:pane` 代表 | 磁盘上的 `host.key` | 主 Agent 级的操作，加上下表的用户级操作 |
 
-`host:cli`（`agora` CLI）和 `host:pane`（pi-pane 里的 agora 插件）是用户操作 agora 的界面。它们发起的用户级操作由 daemon 以 `user` 身份直接执行，返回原操作的结果，审计记录实际发起的 principal（见[用户级操作的执行](#用户级操作的执行)）。`agent:main` 和 `agent:child` 不能做用户级操作，拒绝码因入口而异（`forbidden`、`user_required` 或 `budget_cap_exceeded`），见[Agent 的拒绝码](#agent-的拒绝码)。
+`host:cli`（`agora` CLI）和 `host:pane`（pi-pane 里的 agora 插件）是用户操作 agora 的界面。它们发起的用户级操作由 daemon 以 `user` 身份直接执行，返回原操作的结果，审计记录实际发起的 principal（见[用户级操作的执行](#用户级操作的执行)）。`agent:main` 和 `agent:child` 不能做用户级操作，拒绝码因入口和资源状态而异（`forbidden`、`task_taken_over`、`user_required` 或 `budget_cap_exceeded`），见[Agent 的拒绝码](#agent-的拒绝码)。
 
 用户级操作：
 
@@ -179,14 +179,26 @@ implement 档位可以用 shell 运行 skill 附带的脚本。shell 不做路�
 
 ### Agent 的拒绝码
 
-Agent 连接调用用户级操作时，先做身份、租约和资源访问控制的检查，所以拒绝码因入口而异。未持有租约的 `agent:main` 在这些入口上先得到 `409 lease_required`。
+Agent 连接调用用户级操作时，daemon 按下面的顺序检查，先命中的先返回，所以拒绝码因入口和资源状态而异（`packages/daemon/src/server.ts` 的路由，`packages/daemon/src/acl.ts` 的 `task`、`question`、`session`）：
+
+1. 身份与租约：只对 host 或主会话开放的入口对 `agent:child` 返回 `403 forbidden`；未持有租约的 `agent:main` 得到 `409 lease_required`；未通过最终就绪核对的 `agent:child` 得到 `403 run_not_ready`。修改设置、确认知悉警告和两种接管只对 host 开放，在这一步就对所有 Agent 返回 `403 forbidden`。
+2. 接管边界：目标任务或它的任一祖先已被用户接管、而调用方自己的会话不在被接管的子树内时，返回 `403 task_taken_over`。目标任务在在线删除存档时是会话所属的任务，在提问入口是提问方所属的任务。用户接管后，原召集人按旧的任务 ID、会话 ID 或提问 ID 操作，得到的是这个错误码。limits 调低预算时还检查整个子树里被接管的任务。
+3. 资源访问控制：不属于调用方的任务、会话或提问，返回 `403 forbidden`。
+4. 业务检查，如 `expectedRevision` 不符时返回 `409 conflict`。
+5. 用户级判定：在线删除存档返回 `403 user_required`；根任务的 spawn、limits 超过封顶返回 `403 budget_cap_exceeded`。
+
+各入口在身份和租约检查通过后的拒绝码：
 
 | 入口 | `agent:main` | `agent:child` | 审计 |
 | --- | --- | --- | --- |
-| 根任务的 spawn、limits 超过单树或每日封顶 | `403 budget_cap_exceeded` | 不适用：子代理派出的都是下级任务，超过祖先预算时为 `403 budget_limit_exceeded`（不写审计） | `agora.task.spawn`（`target` 为 `new`）或 `agora.task.limits`，`rejected`，`reason` 为 `budget_cap_exceeded`，`details` 为 `{ maxTokens, cap, dailyRemaining }` |
-| 在线删除存档 | `403 user_required` | `403 forbidden` | `agora.archive.delete`，`rejected` |
+| 根任务的 spawn 超过单树或每日封顶 | `403 budget_cap_exceeded` | 不适用：子代理派出的都是下级任务，超过祖先预算时为 `403 budget_limit_exceeded`（不写审计） | `agora.task.spawn`，`target` 为 `new`，`rejected`，`reason` 为 `budget_cap_exceeded`，`details` 为 `{ maxTokens, cap, dailyRemaining }` |
+| 根任务的 limits 超过单树或每日封顶 | 任务已被用户接管时 `403 task_taken_over`；不是自己召集的任务时 `403 forbidden`；`expectedRevision` 不符时 `409 conflict`；否则 `403 budget_cap_exceeded` | 不适用，理由同上 | 只在 `budget_cap_exceeded` 时写：`agora.task.limits`，`target` 为任务 ID，其余同上 |
+| 在线删除存档 | 会话所属的任务在已被接管的子树里时 `403 task_taken_over`；不是自己的会话或自己召集的任务树里的会话时 `403 forbidden`；`expectedRevision` 不符时 `409 conflict`；否则 `403 user_required` | `403 forbidden` | `agora.archive.delete`，`rejected`，`reason` 为返回的错误码 |
 | 修改设置、确认知悉警告、接管主会话租约、接管任务 | `403 forbidden` | `403 forbidden` | 对应动作名，`rejected`，`reason` 为 `forbidden` |
-| 答复、取消转给用户的提问；recover、limits 召集人不是自己的任务 | `403 forbidden` | `403 forbidden` | 不写，与其他资源访问控制的拒绝相同 |
+| 答复、取消转给用户的提问 | 提问方所属的任务在已被接管的子树里时 `403 task_taken_over`；否则 `403 forbidden` | 同 `agent:main` | 不写，与其他资源访问控制的拒绝相同 |
+| recover、limits 召集人不是自己的任务，包括已被用户接管的任务 | 任务在已被接管的子树里时 `403 task_taken_over`；否则 `403 forbidden` | 同 `agent:main` | 不写，理由同上 |
+
+表中“在已被接管的子树里”指该任务或它的任一祖先已被接管，而调用方的会话不在被接管的子树内（见上面第 2 步）。
 
 提问由用户答复后，`answeredBy` 为 `user`，`answeredVia` 为 `{ requestedBy: "host:cli" | "host:pane" }`，保存在 `requests.answered_via`，不接受调用方提供。
 
@@ -277,7 +289,7 @@ daemon 在 `security_alerts` 表里保存安全警告。唯一的警告是 `budg
 | 操作 | host:* | agent:main | agent:child |
 | --- | --- | --- | --- |
 | 列表、详情、快照、历史、诊断、SSE、verify | ✔ 全部 | 自己的会话及自己召集的任务树，不跨接管边界 | ✘，包括自己的全量会话视图 |
-| 在线删除存档 | 用户 | ✘（`403 user_required`） | ✘ |
+| 在线删除存档 | 用户 | ✘（通常为 `403 user_required`，见[Agent 的拒绝码](#agent-的拒绝码)） | ✘ |
 
 在线删除仅接受 `expectedRevision`，绑定会话和版本；执行前重新检查 ACL 与删除条件。删除与任务控制队列串行，无任务关联时返回 `archive_offline_required`，不绕过控制边界。锁、全部 run 退出、cleanup 与路径条件见 [archive.md](archive.md#保留策略)。daemon 停止时的离线维护必须显式 `--offline`。
 
