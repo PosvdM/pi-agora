@@ -21,7 +21,7 @@
 | 主 Agent 级 | `agent:main`（主代理，用户的代理人） | 磁盘凭证（`secret/` 下的文件） | 派任务、召开会议、返工、停止、读取、转发；答复发给自己的提问，在预算封顶内管理自己召集的任务；会议裁决和会议上限随会议切片提供 |
 | 用户级 | `user`，由 `host:cli`、`host:pane` 代表 | 磁盘上的 `host.key` | 主 Agent 级的操作，加上下表的用户级操作 |
 
-`host:cli`（`agora` CLI）和 `host:pane`（pi-pane 里的 agora 插件）是用户操作 agora 的界面。它们发起的用户级操作由 daemon 以 `user` 身份直接执行，返回原操作的结果，审计记录实际发起的 principal（见[用户级操作的执行](#用户级操作的执行)）。`agent:main` 和 `agent:child` 碰到用户级操作时得到 `403 user_required`。
+`host:cli`（`agora` CLI）和 `host:pane`（pi-pane 里的 agora 插件）是用户操作 agora 的界面。它们发起的用户级操作由 daemon 以 `user` 身份直接执行，返回原操作的结果，审计记录实际发起的 principal（见[用户级操作的执行](#用户级操作的执行)）。`agent:main` 和 `agent:child` 不能做用户级操作，拒绝码因入口而异（`forbidden`、`user_required` 或 `budget_cap_exceeded`），见[Agent 的拒绝码](#agent-的拒绝码)。
 
 用户级操作：
 
@@ -177,6 +177,17 @@ implement 档位可以用 shell 运行 skill 附带的脚本。shell 不做路�
 - 业务层的状态检查照常进行：提问已不是 `open`、`escalated` 时返回 `409 already_handled`，`expectedRevision` 不符时返回 `409 conflict`。
 - 幂等键照常生效：同一 `Idempotency-Key` 的重试返回第一次的结果，不重复执行。
 
+### Agent 的拒绝码
+
+Agent 连接调用用户级操作时，先做身份、租约和资源访问控制的检查，所以拒绝码因入口而异。未持有租约的 `agent:main` 在这些入口上先得到 `409 lease_required`。
+
+| 入口 | `agent:main` | `agent:child` | 审计 |
+| --- | --- | --- | --- |
+| 根任务的 spawn、limits 超过单树或每日封顶 | `403 budget_cap_exceeded` | 不适用：子代理派出的都是下级任务，超过祖先预算时为 `403 budget_limit_exceeded`（不写审计） | `agora.task.spawn`（`target` 为 `new`）或 `agora.task.limits`，`rejected`，`reason` 为 `budget_cap_exceeded`，`details` 为 `{ maxTokens, cap, dailyRemaining }` |
+| 在线删除存档 | `403 user_required` | `403 forbidden` | `agora.archive.delete`，`rejected` |
+| 修改设置、确认知悉警告、接管主会话租约、接管任务 | `403 forbidden` | `403 forbidden` | 对应动作名，`rejected`，`reason` 为 `forbidden` |
+| 答复、取消转给用户的提问；recover、limits 召集人不是自己的任务 | `403 forbidden` | `403 forbidden` | 不写，与其他资源访问控制的拒绝相同 |
+
 提问由用户答复后，`answeredBy` 为 `user`，`answeredVia` 为 `{ requestedBy: "host:cli" | "host:pane" }`，保存在 `requests.answered_via`，不接受调用方提供。
 
 ## 安全警告
@@ -287,7 +298,7 @@ daemon 在 `security_alerts` 表里保存安全警告。唯一的警告是 `budg
 
 预算封顶只约束 `agent:main` 和 `agent:child` 的授予与增额，检查在 `packages/daemon/src/budgets.ts` 的 `checkGrant`，对象是根任务；下级任务受祖先预算约束：
 
-- **单树封顶**：`taskLimitDefaults.maxTokens × agentLimitCap.perTaskFactor`，出厂为 100,000,000 token。根任务的 spawn 或 limits 使预算超过它时返回 `403 budget_cap_exceeded`，`details` 为 `{ maxTokens, cap, dailyRemaining }`，任务预算不变。
+- **单树封顶**：`taskLimitDefaults.maxTokens × agentLimitCap.perTaskFactor`，出厂为 100,000,000 token。根任务的 spawn 或 limits 使预算超过它时返回 `403 budget_cap_exceeded`，`details` 为 `{ maxTokens, cap, dailyRemaining }`，任务预算不变，并写一条 `rejected` 审计（见[Agent 的拒绝码](#agent-的拒绝码)）。
 - **每日封顶**：`agentLimitCap.dailyTokens`，出厂为 2,500,000,000 token。只统计当天 Agent 的授予（`budget_grants.granted_as = 'agent'`），按数据目录统一计账，不因 principal 数量而放宽。本次授予超过当日剩余额度时同样返回 `403 budget_cap_exceeded`。
 - `host:cli`、`host:pane` 的授予以 `user` 身份记账（`granted_as = 'user'`），不受两项封顶限制，也不占每日封顶；超过单树封顶的授予是用户级操作，写 `agora.task.spawn` 或 `agora.task.limits` 审计。
 - 下级任务的预算不得超过任何祖先（`403 budget_limit_exceeded`），这条规则对所有身份相同。
@@ -318,7 +329,7 @@ daemon 在 `security_alerts` 表里保存安全警告。唯一的警告是 `budg
 
 ## 审计
 
-用户级操作的执行与拒绝、HTTP 任务预算调整、安全设置修改、确认知悉、磁盘预算配置的导入及安全警告写入 `security_audit`。实际字段如下：
+用户级操作的执行与拒绝（含 Agent 超过预算封顶被拒）、HTTP 任务预算调整、安全设置修改、确认知悉、磁盘预算配置的导入及安全警告写入 `security_audit`。实际字段如下：
 
 | 字段 | 说明 |
 | --- | --- |

@@ -122,6 +122,12 @@ test('agent:main 根任务 spawn、limits 超过单树封顶及每日封顶用�
   assert.deepEqual(grants(f, root.taskId).map(row => row.tokens), [100, 50]);
   const second = await f.http(f.main, 'POST', '/v1/tasks', f.spawnBody({ maxTokens: 1 }));
   assert.equal(second.status, 403); assert.equal(second.body.error.code, 'budget_cap_exceeded');
+  // 每次超封顶被拒都留一条 rejected 审计，记录发起的 Agent 和封顶数据。
+  const rejected = [f.mainId, 'rejected', 'budget_cap_exceeded'];
+  assert.deepEqual(await f.audit('new', 'agora.task.spawn'), [['agora.task.spawn', ...rejected], ['agora.task.spawn', ...rejected]]);
+  assert.deepEqual((await f.audit(root.taskId, 'agora.task.limits')).filter(row => row[2] === 'rejected'), [['agora.task.limits', ...rejected], ['agora.task.limits', ...rejected]]);
+  assert.deepEqual(f.daemon.store.all("SELECT details FROM security_audit WHERE action='agora.task.spawn' ORDER BY seq").map(row => JSON.parse(row.details)),
+    [{ maxTokens: 201, cap: 200, dailyRemaining: 150 }, { maxTokens: 1, cap: 200, dailyRemaining: 0 }]);
   // 用户调高 agentLimitCap 后立即生效，agent 可在新封顶内授予。
   const raised = await f.http(f.pane, 'POST', '/v1/settings/agentLimitCap', { value: { perTaskFactor: 5, dailyTokens: 1000 } });
   assert.equal(raised.status, 200);

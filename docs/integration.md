@@ -58,7 +58,7 @@ pi-hostkit        ◄── daemon、extension（pi-pane 服务端也依赖它�
 
 - 地址：`http://127.0.0.1:<port>/v1/...`，端口从 `AGORA_HOME/run/daemon.json` 读取。
 - 鉴权：除 `GET /v1/health` 和 `/v1/auth/*` 外，所有请求带 `Authorization: Bearer <连接 token>`。身份只由 token 决定，请求体里的身份字段一律忽略。
-- **以用户身份执行**：`host:cli`、`host:pane` 调用用户级操作时，daemon 以 `user` 身份直接执行，返回原操作的结果并写审计；不需要额外的请求头。Agent 连接调用时返回 `403 user_required`。范围和审计见 [security.md](security.md#用户级操作的执行)。
+- **以用户身份执行**：`host:cli`、`host:pane` 调用用户级操作时，daemon 以 `user` 身份直接执行，返回原操作的结果并写审计；不需要额外的请求头。Agent 连接调用时被拒：在线删除存档对 `agent:main` 返回 `403 user_required`；根任务 spawn、limits 超过封顶返回 `403 budget_cap_exceeded`；修改设置、确认知悉、两种接管，以及 `agent:child` 删除存档，返回 `403 forbidden`。逐项对照和审计见 [security.md](security.md#agent-的拒绝码)。范围和审计见 [security.md](security.md#用户级操作的执行)。
 - 协议版本：每个请求带 `Agora-Protocol: 2`，见“版本协商”。
 - 请求和响应都是 JSON（UTF-8）。时间用 ISO 8601 UTC 字符串。
 - **幂等**：有副作用的 `POST` 支持 `Idempotency-Key` 头，见下文“幂等”。
@@ -74,7 +74,7 @@ pi-hostkit        ◄── daemon、extension（pi-pane 服务端也依赖它�
   | 202 | 不是错误：同一幂等键的操作仍在进行中，带 `operation`（见“幂等”） |
   | 400 | `invalid_params`、`invalid_ref`、`duplicate_role`、`unanswered_objections`、`exceeds_concurrency` |
   | 401 | `unauthenticated`、`token_expired` |
-  | 403 | `forbidden`（权限档位、角色或 ACL 不允许）、`user_required`（用户级操作，只接受 host）、`budget_cap_exceeded`、`budget_limit_exceeded` |
+  | 403 | `forbidden`（权限档位、角色或 ACL 不允许，包括只对 host 开放的入口）、`user_required`（业务层判断出的用户级操作，目前只有 `agent:main` 在线删除存档会收到）、`budget_cap_exceeded`（Agent 超过单树或每日封顶）、`budget_limit_exceeded`（下级预算超过祖先） |
   | 404 | `not_found` |
   | 409 | `lease_held`、`conflict`（条件迁移失败）、`invalid_state`、`already_handled`、`idempotency_mismatch`、`harness_refused`（Harness 拒绝运行，见“任务预算、额度与用量字段”中的 skills） |
   | 410 | `cursor_expired` |

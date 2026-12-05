@@ -79,6 +79,13 @@ function userOperation(pathname: string, method: string, conn: Connection): { ac
     if (match) return { action: action === "agora.request" || action === "agora.task" ? `${action}.${match[2]}` : action, target: match[1]! };
   }
 }
+/** Agent 的根任务授予或增额超过封顶时要留审计：这是 Agent 试图拿到只有用户能给的预算。 */
+function budgetOperation(pathname: string, method: string): { action: string; target: string } | undefined {
+  if (method !== "POST") return;
+  if (pathname === "/v1/tasks") return { action: "agora.task.spawn", target: "new" };
+  const limits = pathname.match(/^\/v1\/tasks\/([^/]+)\/limits$/);
+  if (limits) return { action: "agora.task.limits", target: limits[1]! };
+}
 const failureReason = (error: unknown) => error instanceof AgoraError ? error.code : "execution_failed";
 /** executeUser 已为这些错误写过 rejected 审计；路由内直接调用 executeUser 的动作失败时，外层不再按路径重复记录。 */
 const audited = new WeakSet<object>();
@@ -144,8 +151,9 @@ export function createHttpServer(context: ServerContext) {
         try { return await route(context, method, url, conn, body, request, response); }
         catch (error) {
           if (!(error instanceof AgoraError) || error.code !== "user_required" || !conn) {
-            const operation = conn ? userOperation(url.pathname, method, conn) : undefined;
-            if (operation && !audited.has(error as object)) context.security.record(operation.action, operation.target, conn!.principalId ?? conn!.type, "rejected", failureReason(error));
+            const capped = error instanceof AgoraError && error.code === "budget_cap_exceeded";
+            const operation = conn ? (capped ? budgetOperation(url.pathname, method) : userOperation(url.pathname, method, conn)) : undefined;
+            if (operation && !audited.has(error as object)) context.security.record(operation.action, operation.target, conn!.principalId ?? conn!.type, "rejected", failureReason(error), capped ? error.details : undefined);
             throw error;
           }
           const pending = object(error.details);
