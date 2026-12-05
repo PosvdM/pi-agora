@@ -179,26 +179,26 @@ implement 档位可以用 shell 运行 skill 附带的脚本。shell 不做路�
 
 ### Agent 的拒绝码
 
-Agent 连接调用用户级操作时，daemon 按下面的顺序检查，先命中的先返回，所以拒绝码因入口和资源状态而异（`packages/daemon/src/server.ts` 的路由，`packages/daemon/src/acl.ts` 的 `task`、`question`、`session`）：
+Agent 连接调用用户级操作时被拒绝，拒绝码取决于入口和资源状态。
 
-1. 身份与租约：只对 host 或主会话开放的入口对 `agent:child` 返回 `403 forbidden`；未持有租约的 `agent:main` 得到 `409 lease_required`；未通过最终就绪核对的 `agent:child` 得到 `403 run_not_ready`。修改设置、确认知悉警告和两种接管只对 host 开放，在这一步就对所有 Agent 返回 `403 forbidden`。
-2. 接管边界：目标任务或它的任一祖先已被用户接管、而调用方自己的会话不在被接管的子树内时，返回 `403 task_taken_over`。目标任务在在线删除存档时是会话所属的任务，在提问入口是提问方所属的任务。用户接管后，原召集人按旧的任务 ID、会话 ID 或提问 ID 操作，得到的是这个错误码。limits 调低预算时还检查整个子树里被接管的任务。
-3. 资源访问控制：不属于调用方的任务、会话或提问，返回 `403 forbidden`。
-4. 业务检查，如 `expectedRevision` 不符时返回 `409 conflict`。
-5. 用户级判定：在线删除存档返回 `403 user_required`；根任务的 spawn、limits 超过封顶返回 `403 budget_cap_exceeded`。
+所有入口都先认证连接，再检查身份与租约：未持有租约的 `agent:main` 得到 `409 lease_required`，未通过最终就绪核对的 `agent:child` 得到 `403 run_not_ready`，只对 host 或主会话开放的入口对其他角色返回 `403 forbidden`。这些检查都在下表各项之前；spawn 在异步检查工作目录之后和落库之前还会再检查一次租约。之后的检查顺序因入口而异，不同入口之间没有统一的先后，以下表为准。
 
-各入口在身份和租约检查通过后的拒绝码：
+下表按判定先后列出各入口的拒绝码（`→` 表示先后），只列与接管、资源访问控制、预算封顶和用户级判定有关的错误，以及夹在它们之间、会改变结果的业务检查。参数格式错误（`400`）和目标不存在（`404 not_found`）不逐项列出，它们在各入口中的位置不固定。
 
 | 入口 | `agent:main` | `agent:child` | 审计 |
 | --- | --- | --- | --- |
-| 根任务的 spawn 超过单树或每日封顶 | `403 budget_cap_exceeded` | 不适用：子代理派出的都是下级任务，超过祖先预算时为 `403 budget_limit_exceeded`（不写审计） | `agora.task.spawn`，`target` 为 `new`，`rejected`，`reason` 为 `budget_cap_exceeded`，`details` 为 `{ maxTokens, cap, dailyRemaining }` |
-| 根任务的 limits 超过单树或每日封顶 | 任务已被用户接管时 `403 task_taken_over`；不是自己召集的任务时 `403 forbidden`；`expectedRevision` 不符时 `409 conflict`；否则 `403 budget_cap_exceeded` | 不适用，理由同上 | 只在 `budget_cap_exceeded` 时写：`agora.task.limits`，`target` 为任务 ID，其余同上 |
-| 在线删除存档 | 会话所属的任务在已被接管的子树里时 `403 task_taken_over`；不是自己的会话或自己召集的任务树里的会话时 `403 forbidden`；`expectedRevision` 不符时 `409 conflict`；否则 `403 user_required` | `403 forbidden` | `agora.archive.delete`，`rejected`，`reason` 为返回的错误码 |
-| 修改设置、确认知悉警告、接管主会话租约、接管任务 | `403 forbidden` | `403 forbidden` | 对应动作名，`rejected`，`reason` 为 `forbidden` |
-| 答复、取消转给用户的提问 | 提问方所属的任务在已被接管的子树里时 `403 task_taken_over`；否则 `403 forbidden` | 同 `agent:main` | 不写，与其他资源访问控制的拒绝相同 |
-| recover、limits 召集人不是自己的任务，包括已被用户接管的任务 | 任务在已被接管的子树里时 `403 task_taken_over`；否则 `403 forbidden` | 同 `agent:main` | 不写，理由同上 |
+| 根任务的 spawn | 参数与派出条件检查（如 `503 draining`、`403 depth_limit_exceeded`、`403 child_limit_exceeded`、skill 解析失败）→ `403 budget_cap_exceeded`（超过单树或每日封顶）→ `409 implement_conflict`（同一目录已有无隔离的 implement 任务）；落库时在同一事务里再核对一次封顶 | 不适用：子代理派出的都是下级任务，超过祖先预算时为 `403 budget_limit_exceeded`（不写审计） | 只在 `budget_cap_exceeded` 时写：`agora.task.spawn`，`target` 为 `new`，`rejected`，`reason` 为 `budget_cap_exceeded`，`details` 为 `{ maxTokens, cap, dailyRemaining }` |
+| 根任务的 limits 增额 | `403 task_taken_over`（任务已被用户接管）→ `403 forbidden`（不是自己召集的任务）→ `409 conflict`（`expectedRevision` 不符）→ `403 budget_cap_exceeded`（超过单树或每日封顶） | 不适用，理由同上 | 只在 `budget_cap_exceeded` 时写：`agora.task.limits`，`target` 为任务 ID，其余同上 |
+| 在线删除存档 | `403 task_taken_over`（会话所属的任务在已被接管的子树里）→ `403 forbidden`（不是自己的会话，也不是自己召集的任务树里的会话）→ `409 conflict`（`expectedRevision` 不符）→ `403 user_required` | `403 forbidden`（身份检查时拒绝） | `agora.archive.delete`，`rejected`，`reason` 为返回的错误码 |
+| 修改设置、确认知悉警告、接管主会话租约、接管任务 | `403 forbidden`（只对 host 开放，身份检查时拒绝） | `403 forbidden`（同左） | 对应动作名，`rejected`，`reason` 为返回的错误码（通常为 `forbidden`） |
+| 答复、取消转给用户的提问 | `403 task_taken_over`（提问方所属的任务在已被接管的子树里）→ `403 forbidden` | 同 `agent:main` | 不写，与其他资源访问控制的拒绝相同 |
+| recover 召集人不是自己的任务（含 `mode: "abandon"`） | `403 task_taken_over`（任务在已被接管的子树里）→ `403 forbidden` | 同 `agent:main` | 不写，理由同上 |
+| limits 召集人不是自己的任务 | `403 task_taken_over`（任务在已被接管的子树里）→ 调低预算时 `403 task_taken_over`（目标子树里有已被接管的任务）→ `403 forbidden` | 同 `agent:main` | 不写，理由同上 |
 
-表中“在已被接管的子树里”指该任务或它的任一祖先已被接管，而调用方的会话不在被接管的子树内（见上面第 2 步）。
+表中用语：
+
+- **在已被接管的子树里**：从目标任务逐级向上，查到调用方自己的任务为止（不含调用方自己的任务；主 Agent 没有自己的任务，一直查到根任务），途中有任务已被用户接管。用户接管后，原召集人按旧的任务 ID、会话 ID 或提问 ID 操作，属于这种情况。
+- **调低预算**：请求的 `maxTokens` 是数字且小于任务当前的预算。这时还检查目标子树里每个已被接管的任务，只要有一个不是调用方自己的任务，就返回 `task_taken_over`。这项检查在核对召集人之前，所以 Agent 调低自己召集的任务的预算时同样适用。
 
 提问由用户答复后，`answeredBy` 为 `user`，`answeredVia` 为 `{ requestedBy: "host:cli" | "host:pane" }`，保存在 `requests.answered_via`，不接受调用方提供。
 
