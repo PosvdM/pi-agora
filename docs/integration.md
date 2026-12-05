@@ -99,7 +99,7 @@ cleanup 在有未提交改动且未指定 `discard` 时返回 `409 worktree_dirt
 
 提问返回 targetId（当前接收方）、route（逐级转交链）和 revision；答复始终送给 askerId。主代理也能 ask，直接面向 user。host 答复或取消必须通过用户确认；直接接收方 Agent 可答复发给自己的提问。已转交给 user 的提问不能由原提问者或原接收方 Agent 答复、取消。answeredVia 返回实际确认方式、发起方和设备信息，保护关闭时 CLI 答复的 confirmedBy 为 none。
 
-子会话 inbox 只向最终就绪、未停止的 run 返回通知。run 未持有推理名额时只返回静默通知；需要推理的通知必须等 run 获得名额后领取。父任务处于 waiting_children 时，下级终态通知不受 notify: silent 限制：daemon 为其排队或重新拉起，并在通知 payload 中设置 triggerTurn: true，扩展据此真正启动回合。静默投递不领取名额，启动恢复扫描也不因纯静默 outbox 唤醒任务。
+子会话 inbox 只向最终就绪、未停止的 run 返回通知。run 未持有推理名额时只返回静默通知；需要推理的通知必须等 run 获得名额后领取。父任务处于 waiting_children 时，下级终态通知不受 notify: silent 限制：daemon 为其排队或重新拉起，并在通知 payload 中设置 triggerTurn: true，扩展据此真正启动回合。静默投递不领取名额，启动恢复扫描也不因纯静默或只有警告类的 outbox 唤醒任务。子会话还有未确认的唤醒类通知时，它的 `agent_settled` 不结算任务，见 [tasks.md](tasks.md#状态机)。
 
 ### 安全查询与确认执行
 

@@ -365,6 +365,12 @@ test('真实 pi：没有任何模型时就绪前退出，任务说明、结果�
     assert.match((await world.client.request('GET', `/v1/tasks/${task.taskId}/result`)).resultText, expected);
     const notice = world.daemon.store.get("SELECT payload FROM outbox WHERE kind='task:failed' AND dedupe_key LIKE ?", `task:${task.taskId}:%`);
     assert.match(JSON.parse(notice.payload).summary ?? JSON.parse(notice.payload).content, expected);
+    // 状态说明也带上原因：pane 的树节点来自会话列表，会话视图的状态来自快照和 agora_status，都只读状态说明。
+    assert.match(world.daemon.store.task(task.taskId).status_detail, expected);
+    assert.match((await world.client.request('GET', `/v1/tasks/${task.taskId}`)).statusDetail, expected);
+    const listed = (await world.client.request('GET', '/v1/sessions')).items.find(item => item.agoraSessionId === task.agoraSessionId);
+    assert.match(listed.statusDetail, expected);
+    assert.match((await world.daemon.tasks.sessions.snapshot(task.agoraSessionId)).statusDetail, expected);
     // 从未就绪的运行不报存档缺失。
     await world.daemon.tasks.flush();
     assert.equal(world.daemon.store.get("SELECT COUNT(*) AS n FROM outbox WHERE kind='archive:warning'").n, 0);

@@ -19,6 +19,11 @@ export type { UserExecutionProof } from "./budgets.js";
 
 const TOOLS = ["read", "grep", "find", "ls", "agora_task", "agora_request"];
 const TERMINAL = ["completed", "failed", "stopped", "interrupted"];
+/**
+ * 收件人尚未确认、扩展会为它启动回合的通知（outbox 别名 `o`）。与扩展的 `noticeWakes` 一致：业务已处理的和警告类不算，
+ * 其余带 `triggerTurn` 或不是 silent 的算。重启后调度等待中的子任务、结算受管任务时都用它判断。
+ */
+const WAKING_NOTICE = "o.acked_at IS NULL AND o.processed_at IS NULL AND o.kind NOT LIKE '%:warning' AND (json_extract(o.payload,'$.triggerTurn')=1 OR (COALESCE(json_extract(o.payload,'$.notify'),'wake')<>'silent' AND COALESCE(json_extract(o.payload,'$.silent'),0)<>1))";
 function rank(profile: string): number { return ["explore", "review", "implement"].indexOf(profile); }
 function bounded(value: unknown, fallback: number | null, name: string, nullable = false): number | null {
   if (value === undefined) return fallback;
@@ -32,6 +37,8 @@ interface Runtime {
   stopped: boolean; accepted: boolean; active: boolean; ready: boolean;
   terminal?: "stopped" | "interrupted" | "failed"; assistantError?: boolean;
   archiveStopReason?: string;
+  /** 收到 `agent_settled` 时还有未确认的唤醒类通知，结算推迟；保存那次事件，等通知确认或下一次 `agent_settled` 时重新结算。 */
+  deferredSettle?: Record<string, unknown>;
   quota?: { resumeAt: string | null; reason: string };
   resolveReady(): void; rejectReady(error: Error): void; readyPromise: Promise<void>;
   handlePromise: Promise<DriverHandle>; resolveHandle(handle: DriverHandle): void;
@@ -330,16 +337,7 @@ export class TaskManager {
           if (message?.role === "assistant") runtime.assistantError = message.stopReason === "error" || !!message.errorMessage;
         }
         if (event.type === "agent_settled" && runtime.accepted && !runtime.stopped) {
-          void this.control(taskId, async () => {
-            try { await this.settle(runtime, event); }
-            catch {
-              runtime.stopped = true;
-              runtime.terminal = "interrupted";
-              const latest = this.store.task(taskId);
-              if (latest.status === "running") this.transition(latest, "interrupted", "结果读取失败，任务不会自动重放", runId);
-              try { await handle.stop(); } finally { this.auth.revokeRun(runId); this.releaseSlot(runtime); }
-            }
-          }).catch(() => {});
+          void this.control(taskId, () => this.settleOrInterrupt(runtime, event)).catch(() => {});
         }
       });
       handle.onExit(exit => {
@@ -415,7 +413,8 @@ export class TaskManager {
       }
       const message = runtime.stopped && failureCode !== "permission_check_failed" ? "运行已停止，任务不会自动重放" : `任务启动失败：${reason}`;
       const latest = this.store.task(taskId);
-      if (["created", "running", "waiting_decision", "waiting_children"].includes(latest.status)) this.transition(latest, runtime.terminal ?? (task.status === "created" ? "failed" : "interrupted"), message, runId);
+      // 原因同时写进状态说明，pane 的状态投影只读它，不读结果正文。
+      if (["created", "running", "waiting_decision", "waiting_children"].includes(latest.status)) this.transition(latest, runtime.terminal ?? (task.status === "created" ? "failed" : "interrupted"), message, runId, undefined, undefined, message);
       this.releaseSlot(runtime);
     } finally { if (runtime.timer) clearTimeout(runtime.timer); }
   }
@@ -458,11 +457,49 @@ export class TaskManager {
     }).catch(() => {});
     return { stopped: true };
   }
+  private async settleOrInterrupt(runtime: Runtime, event: Record<string, unknown>): Promise<void> {
+    try { await this.settle(runtime, event); }
+    catch {
+      runtime.stopped = true;
+      runtime.terminal = "interrupted";
+      const latest = this.store.task(runtime.taskId);
+      if (latest.status === "running") this.transition(latest, "interrupted", "结果读取失败，任务不会自动重放", runtime.runId);
+      try { await runtime.handle?.stop(); } finally { this.auth.revokeRun(runtime.runId); this.releaseSlot(runtime); }
+    }
+  }
+  /**
+   * 受管子会话确认了一条通知。结算因待投递的唤醒类通知推迟时，在 pi 没有回合进行的情况下重新结算：
+   * 扩展可能只把通知写进会话而不启动回合（它取到的是更早的副本），这时不会再有 `agent_settled`。
+   * 回合进行中时不动，由它的 `agent_settled` 结算。
+   */
+  noticeAcked(conn: Connection): void {
+    if (conn.type !== "agent:child") return;
+    const runtime = [...this.runtimes.values()].find(value => value.runId === conn.runId);
+    if (!runtime?.deferredSettle || runtime.stopped) return;
+    void this.control(runtime.taskId, async () => {
+      const event = runtime.deferredSettle;
+      if (!event || runtime.stopped) return;
+      try {
+        const state = data(await runtime.handle!.send({ type: "get_state" }, { timeoutMs: 10_000 }));
+        if (state.isStreaming === true) return;
+      } catch { /* 读不到状态时按结算路径处理，结果读取失败会转为 interrupted。 */ }
+      await this.settleOrInterrupt(runtime, event);
+    }).catch(() => {});
+  }
+  /** 任务的会话是否还有未确认、会启动回合的通知。 */
+  private pendingWake(task: TaskRow): boolean {
+    const principal = this.store.session(task.agora_session_id).principal_id;
+    return !!this.store.get(`SELECT 1 FROM outbox o WHERE o.recipient_id=? AND ${WAKING_NOTICE} LIMIT 1`, principal);
+  }
   private async settle(runtime: Runtime, event: Record<string, unknown>): Promise<void> {
     const task = this.store.task(runtime.taskId);
+    runtime.deferredSettle = undefined;
     if (task.status !== "running" || runtime.stopped) return;
     const handle = runtime.handle!;
     if (runtime.quota) { await this.pauseQuota(runtime); return; }
+    // 扩展会把忙时到达的通知留到 agent_settled 之后一起投递并启动新回合，这时按旧答复结算会丢掉新回合的结果。
+    // 保持 running 和推理名额，等下一次 agent_settled 或这些通知确认后再结算；中止时不等。
+    if (!event.aborted && this.pendingWake(task)) { runtime.deferredSettle = event; return; }
     const last = data(await handle.send({ type: "get_last_assistant_text" }, { timeoutMs: 10_000 }));
     const usage = data(await handle.send({ type: "get_session_stats" }, { timeoutMs: 10_000 }));
     const lastError = runtime.assistantError;
@@ -1115,7 +1152,7 @@ export class TaskManager {
     }
     let cursor = "";
     while (true) {
-      const rows = this.store.all<{ id: string }>("SELECT p.id FROM principals p WHERE p.type='agent:child' AND p.id>? AND EXISTS(SELECT 1 FROM outbox o WHERE o.recipient_id=p.id AND o.acked_at IS NULL AND o.processed_at IS NULL AND (json_extract(o.payload,'$.triggerTurn')=1 OR (COALESCE(json_extract(o.payload,'$.notify'),'wake')<>'silent' AND COALESCE(json_extract(o.payload,'$.silent'),0)<>1))) ORDER BY p.id LIMIT 200", cursor);
+      const rows = this.store.all<{ id: string }>(`SELECT p.id FROM principals p WHERE p.type='agent:child' AND p.id>? AND EXISTS(SELECT 1 FROM outbox o WHERE o.recipient_id=p.id AND ${WAKING_NOTICE}) ORDER BY p.id LIMIT 200`, cursor);
       if (!rows.length) break;
       for (const row of rows) { cursor = row.id; this.wake(row.id); }
     }

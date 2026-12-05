@@ -43,7 +43,7 @@ class Driver {
         if (cmd.type === 'abort') queueMicrotask(() => this.emit({ type: 'agent_settled', aborted: true }));
         if (cmd.type === 'clear_queue') return { success: true, data: { steering: this.commands.filter(c => c.type === 'steer').map(c => c.message) } };
         const data = cmd.type === 'get_available_models' ? { models: [{ provider: 'test', id: 'model' }] }
-          : cmd.type === 'get_state' ? { model: { provider: 'test', id: 'model' }, thinkingLevel: spec.thinking, sessionFile: spec.sessionFile }
+          : cmd.type === 'get_state' ? { model: { provider: 'test', id: 'model' }, thinkingLevel: spec.thinking, sessionFile: spec.sessionFile, ...this.state }
           : cmd.type === 'get_last_assistant_text' ? { text: this.result } : {};
         return { success: true, data };
       },
@@ -97,8 +97,10 @@ async function setup(t, options = {}) {
       throw new Error(`模拟启动失败：${JSON.stringify({ task: daemon.store.task(task.taskId), generation, boot: boot ? { code: boot.code, message: boot.message } : undefined })}`, { cause });
     }
   }
-  async function settled(task, result) { const h = await handle(task); if (result) h.result = result; h.emit({ type: 'agent_settled', aborted: false }); await daemon.tasks.flush(); return daemon.store.task(task.taskId); }
-  return { home, driver, daemon, main, spawn, handle, settled };
+  // 真实扩展在 agent_settled 之前把取到的通知写进会话并确认；daemon 遇到未确认的唤醒类通知会推迟结算。
+  function ackAll(h) { daemon.store.run("UPDATE outbox SET acked_at=? WHERE acked_at IS NULL AND recipient_id=(SELECT principal_id FROM agora_sessions WHERE id=?)", new Date().toISOString(), h.spec.agoraSessionId); }
+  async function settled(task, result) { const h = await handle(task); if (result) h.result = result; ackAll(h); h.emit({ type: 'agent_settled', aborted: false }); await daemon.tasks.flush(); return daemon.store.task(task.taskId); }
+  return { home, driver, daemon, main, spawn, handle, settled, ackAll };
 }
 
 test('模拟启动延迟超过旧 500ms 故障窗口时仍在正常就绪预算内完成', async t => {
@@ -146,9 +148,46 @@ test('D14：父任务 settled 等待下级不完成且不占名额；回收父�
   assert.equal(f.daemon.store.task(parent.taskId).status, 'running');
   const inbox = await p2.client.request('GET', '/v1/inbox');
   assert.equal(inbox.items.length, 1); assert.equal(inbox.items[0].payload.taskId, child.taskId);
-  p2.result = '核对下级后的最终结果'; p2.emit({ type: 'agent_settled', aborted: false }); await f.daemon.tasks.flush();
+  p2.result = '核对下级后的最终结果'; f.ackAll(p2); p2.emit({ type: 'agent_settled', aborted: false }); await f.daemon.tasks.flush();
   assert.equal(f.daemon.store.task(parent.taskId).status, 'completed');
   assert.equal((await main.request('GET', `/v1/tasks/${parent.taskId}/result`)).resultText, p2.result);
+});
+
+// 扩展把忙时到达的通知留到 agent_settled 之后投递；pi 先发出 RPC agent_settled，再启动延后的新回合。
+test('受管父任务 settled 时还有未确认的唤醒类通知：不按旧答复结算，等新回合的 agent_settled', async t => {
+  const f = await setup(t, { maxConcurrentRuns: 2 }), main = await f.main(), parent = await f.spawn(main), p = await f.handle(parent);
+  const child = await f.spawn(p.client, { notify: 'wake' });
+  await f.settled(child, '下级完成');
+  // 父任务忙时取到了下级的终态通知，还没有投递和确认。
+  const taken = (await p.client.request('GET', '/v1/inbox')).items.filter(item => item.payload.taskId === child.taskId);
+  assert.deepEqual(taken.map(item => item.kind), ['task:completed']);
+  p.result = '旧答复'; p.emit({ type: 'agent_settled', aborted: false }); await f.daemon.tasks.flush();
+  assert.equal(f.daemon.store.task(parent.taskId).status, 'running', '不能按旧答复结算');
+  assert.equal(f.daemon.tasks.activeCount(), 1, '等待新回合时保留推理名额');
+  // 延后的新回合把通知写进会话并确认，结束时再发 agent_settled。
+  p.result = '处理下级结果后的答复'; f.ackAll(p); p.emit({ type: 'agent_settled', aborted: false }); await f.daemon.tasks.flush();
+  assert.equal(f.daemon.store.task(parent.taskId).status, 'completed');
+  assert.equal((await main.request('GET', `/v1/tasks/${parent.taskId}/result`)).resultText, '处理下级结果后的答复');
+  assert.equal(f.daemon.tasks.activeCount(), 0);
+});
+
+test('推迟的结算：通知确认时 pi 没有回合进行就重新结算，回合进行中则等它的 agent_settled', async t => {
+  const f = await setup(t, { maxConcurrentRuns: 2 }), main = await f.main(), parent = await f.spawn(main), p = await f.handle(parent);
+  const children = [await f.spawn(p.client, { notify: 'wake' }), await f.spawn(p.client, { notify: 'wake' })];
+  for (const child of children) await f.settled(child, '下级完成');
+  const taken = (await p.client.request('GET', '/v1/inbox')).items.filter(item => item.kind === 'task:completed');
+  assert.equal(taken.length, 2);
+  p.result = '旧答复'; p.emit({ type: 'agent_settled', aborted: false }); await f.daemon.tasks.flush();
+  assert.equal(f.daemon.store.task(parent.taskId).status, 'running');
+  const ack = item => p.client.request('POST', '/v1/inbox/ack', { noticeId: item.noticeId, entryId: `entry-${item.noticeId}`, persisted: true });
+  // 新回合进行中确认的通知不触发结算。
+  p.state = { isStreaming: true }; await ack(taken[0]); await f.daemon.tasks.flush();
+  assert.equal(f.daemon.store.task(parent.taskId).status, 'running');
+  // 扩展只把另一条通知写进会话、没有启动回合：确认后按当前答复结算，不会一直占着名额。
+  p.state = { isStreaming: false }; p.result = '最终答复'; await ack(taken[1]); await f.daemon.tasks.flush();
+  assert.equal(f.daemon.store.task(parent.taskId).status, 'completed');
+  assert.equal((await main.request('GET', `/v1/tasks/${parent.taskId}/result`)).resultText, '最终答复');
+  assert.equal(f.daemon.tasks.activeCount(), 0);
 });
 
 async function injectNotices(client, items) {

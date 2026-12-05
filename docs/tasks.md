@@ -153,6 +153,13 @@ created ──► running ──► completed ───────────�
 
 判定完成只看 `agent_settled`，不看 `agent_end`：`agent_end` 之后 pi 仍可能重试、压缩或处理排队消息（依据：`docs/json.md`、`docs/extensions.md` 的 Agent Events 一节）。settled 只是判定的输入，还要结合提问状态和 `aborted` 标志，不能“一空闲就完成”。
 
+**有待投递的唤醒类通知时推迟结算**（`packages/daemon/src/tasks.ts` 的 `settle`、`noticeAcked`）：扩展把忙时到达的通知留到 `agent_settled` 之后合并投递（见[投递](#投递)），而 pi 先发出 RPC `agent_settled`，再启动扩展以 `triggerTurn` 注入的新回合（依据：`_emitAgentSettled` 与 `_deferredSettledActions`）。daemon 收到受管子会话的 `agent_settled` 时，如果这个会话还有未确认的唤醒类通知，就不结算：任务保持 `running`，保留推理名额，不装空闲回收定时器。之后有两种情况：
+
+- 扩展启动了新回合：由新回合的 `agent_settled` 重新结算，结果是处理通知之后的答复。
+- 扩展只把通知写进会话、没有启动回合（例如它取到的是更早的副本）：子会话每确认一条通知，daemon 就用 RPC `get_state` 看 pi 是否有回合进行（`isStreaming`），没有就重新结算。
+
+重新结算仍按同一规则，还有未确认的唤醒类通知就继续推迟。`aborted` 为真时不推迟。“唤醒类”与扩展的 `noticeWakes` 一致：未确认、未标 processed、`kind` 不以 `:warning` 结尾，并且带 `triggerTurn` 或不是 silent。daemon 重启时按同一条件决定要不要调度等待中的子任务（`WAKING_NOTICE`），只有警告类通知时不拉起。主会话不由 daemon 结算，不受影响。
+
 所有状态迁移都经过该任务的串行控制队列，并带 `expectedGeneration`、`expectedRevision` 做条件更新（见 [architecture.md](architecture.md#控制队列与并发)）。停止进行中时，通知投递和 board 投递不会唤醒该会话。
 
 ## 返工 generation
