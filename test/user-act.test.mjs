@@ -100,6 +100,24 @@ for (const as of ['host:cli', 'host:pane']) test(`${as} 超过单树封顶的 sp
   assert.deepEqual(grants(f, agentTask.taskId), [{ tokens: 150, granted_as: 'agent', principal_id: f.mainId }]);
 });
 
+test('host spawn 创建 worktree 期间单树封顶被调低，不以用户身份重跑，只创建一个 worktree 和一个任务', async t => {
+  const f = await setup(t);
+  // 封顶先放宽到 500，用户的 300 在封顶内；创建 worktree 期间调回 200。
+  await f.cli.request('POST', '/v1/settings/agentLimitCap', { value: { perTaskFactor: 5, dailyTokens: 150 } });
+  const created = [];
+  f.daemon.tasks.worktrees.create = async (_cwd, taskId) => {
+    created.push(taskId);
+    f.daemon.store.run("UPDATE settings SET value=? WHERE key='agentLimitCap'", JSON.stringify({ perTaskFactor: 2, dailyTokens: 150 }));
+    return { worktree: { task_id: taskId, repo_root: f.home, base_commit: '0'.repeat(40), branch: `agora/${taskId}`, path: f.home, owner_id: 'user', state: 'active' }, warnings: [] };
+  };
+  const tasks = f.daemon.store.get('SELECT COUNT(*) AS n FROM tasks').n;
+  const spawned = await f.http(f.cli, 'POST', '/v1/tasks', f.spawnBody({ maxTokens: 300, isolation: 'worktree' }));
+  assert.equal(spawned.status, 201, JSON.stringify(spawned.body));
+  assert.deepEqual(created, [spawned.body.taskId]);
+  assert.equal(f.daemon.store.get('SELECT COUNT(*) AS n FROM tasks').n, tasks + 1);
+  assert.deepEqual(grants(f, spawned.body.taskId), [{ tokens: 300, granted_as: 'user', principal_id: 'host:cli' }]);
+});
+
 test('agent:main 根任务 spawn、limits 超过单树封顶及每日封顶用完后的增额均为 403 budget_cap_exceeded，预算不变', async t => {
   const f = await setup(t);
   const tasks = f.daemon.store.get('SELECT COUNT(*) AS n FROM tasks').n;

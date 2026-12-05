@@ -67,11 +67,13 @@ export class Budgets {
   // 调用方必须将检查、授予与任务写入放在同一个 BEGIN IMMEDIATE 事务中。
   // 单树封顶和每日封顶只约束 agent:main 与 agent:child 的授予与增额。host 连接的授予都以用户身份记账，不受封顶限制，
   // 也不占用每日封顶；超过单树封顶的授予是用户级操作，交给 server 以用户身份执行并写审计。
-  checkGrant(conn: Connection, taskId: string, maxTokens: number, delta: number, body: Record<string, unknown>, action: 'spawn' | 'limits', user?: UserAct) {
+  // hostDecided：host 的用户级判定已在产生副作用（如创建 worktree）之前做过，落库时不再按当时的封顶重新判定，
+  // 否则封顶在中途被调低会让 server 以用户身份重跑整个 spawn，留下第二个 worktree。
+  checkGrant(conn: Connection, taskId: string, maxTokens: number, delta: number, body: Record<string, unknown>, action: 'spawn' | 'limits', user?: UserAct, hostDecided = false) {
     const config = budgetConfig(this.store, this.options);
     const day = localBudgetDay(), cap = config.defaults.maxTokens * config.cap.perTaskFactor;
     if (isHost(conn)) {
-      if (!user && maxTokens > cap) userRequired(`agora.task.${action}`, action === 'spawn' ? 'new' : taskId, body);
+      if (!user && !hostDecided && maxTokens > cap) userRequired(`agora.task.${action}`, action === 'spawn' ? 'new' : taskId, body);
       return { grantedAs: 'user' as const, day };
     }
     const daily = this.store.get<{ tokens: number }>("SELECT COALESCE(SUM(tokens),0) AS tokens FROM budget_grants WHERE day=? AND granted_as='agent'", day)!.tokens;
@@ -80,8 +82,8 @@ export class Budgets {
     }
     return { grantedAs: 'agent' as const, day };
   }
-  grant(conn: Connection, taskId: string, maxTokens: number, delta: number, body: Record<string, unknown>, action: 'spawn' | 'limits', user?: UserAct): void {
-    const { grantedAs, day } = this.checkGrant(conn, taskId, maxTokens, delta, body, action, user);
+  grant(conn: Connection, taskId: string, maxTokens: number, delta: number, body: Record<string, unknown>, action: 'spawn' | 'limits', user?: UserAct, hostDecided = false): void {
+    const { grantedAs, day } = this.checkGrant(conn, taskId, maxTokens, delta, body, action, user, hostDecided);
     this.store.run('INSERT INTO budget_grants(id,resource_id,principal_id,day,tokens,granted_as,created_at) VALUES(?,?,?,?,?,?,?)', id('bg'), taskId, conn.principalId!, day, delta, grantedAs, now());
   }
 }

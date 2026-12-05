@@ -200,7 +200,7 @@ export class TaskManager {
         const latestParent = this.store.task(parent.id);
         this.budgets.requireAvailable(latestParent);
         this.budgets.checkChild(latestParent, maxTokens);
-      } else this.budgets.grant(conn, taskId, maxTokens, maxTokens, body, "spawn", user);
+      } else this.budgets.grant(conn, taskId, maxTokens, maxTokens, body, "spawn", user, true);
       this.store.run("INSERT INTO principals(id,type,label,cwd,created_at) VALUES(?,?,?,?,?)", principalId, "agent:child", title, cwd, at);
       this.store.run("INSERT INTO agora_sessions(id,task_id,principal_id,convener_id,parent_principal_id,session_file,profile,model,thinking,cwd,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", sessionId, taskId, principalId, convenerId, conn.principalId!, sessionFile, profile, model, thinking, cwd, "created", at);
       this.store.run("INSERT INTO tasks(id,agora_session_id,convener_id,requested_by,title,prompt,model,thinking,profile,cwd,notify,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", taskId, sessionId, convenerId, conn.principalId!, title, prompt, model, thinking, profile, cwd, notify, "created", at, at);

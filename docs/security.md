@@ -300,7 +300,7 @@ daemon 在 `security_alerts` 表里保存安全警告。唯一的警告是 `budg
 
 - **单树封顶**：`taskLimitDefaults.maxTokens × agentLimitCap.perTaskFactor`，出厂为 100,000,000 token。根任务的 spawn 或 limits 使预算超过它时返回 `403 budget_cap_exceeded`，`details` 为 `{ maxTokens, cap, dailyRemaining }`，任务预算不变，并写一条 `rejected` 审计（见[Agent 的拒绝码](#agent-的拒绝码)）。
 - **每日封顶**：`agentLimitCap.dailyTokens`，出厂为 2,500,000,000 token。只统计当天 Agent 的授予（`budget_grants.granted_as = 'agent'`），按数据目录统一计账，不因 principal 数量而放宽。本次授予超过当日剩余额度时同样返回 `403 budget_cap_exceeded`。
-- `host:cli`、`host:pane` 的授予以 `user` 身份记账（`granted_as = 'user'`），不受两项封顶限制，也不占每日封顶；超过单树封顶的授予是用户级操作，写 `agora.task.spawn` 或 `agora.task.limits` 审计。
+- `host:cli`、`host:pane` 的授予以 `user` 身份记账（`granted_as = 'user'`），不受两项封顶限制，也不占每日封顶；超过单树封顶的授予是用户级操作，写 `agora.task.spawn` 或 `agora.task.limits` 审计。spawn 只在创建 worktree 之前判定一次是否超过封顶，之后封顶被调低也按原判定落库，不重跑 spawn。
 - 下级任务的预算不得超过任何祖先（`403 budget_limit_exceeded`），这条规则对所有身份相同。
 
 有效安全设置保存在数据库 `settings`；在线修改不回写 `config.json`。`GET /v1/settings` 返回扁平的有效配置，`agora config get` 查询同一结果；通过 `POST /v1/settings/:key`（或 `PUT`）及 `agora config set` 写入，只接受 host，调高调低都直接生效并写审计。字段严格按下表校验，不接受未知字段或不完整对象，未知配置键返回 `400 invalid_params`：
