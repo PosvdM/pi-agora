@@ -17,7 +17,7 @@ async function setup(t, options = {}) {
   await main.request('POST', '/v1/principals/register', { sessionId: randomUUID(), ephemeral: true, cwd: home });
   t.after(async () => { cli.close(); pane.close(); main.close(); await daemon.close({ force: true, timeoutMs: 1000 }); await rm(home, { recursive: true, force: true }); });
   const http = async (client, method, route, body, extra = {}) => {
-    const response = await fetch(daemon.url + route, { method, headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${client.token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...extra }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000) });
+    const response = await fetch(daemon.url + route, { method, headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${client.token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...extra }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000) });
     return { status: response.status, body: await response.json() };
   };
   const audit = async target => (await cli.request('GET', `/v1/audit?target=${encodeURIComponent(target)}`)).items.map(row => [row.action, row.requested_by, row.outcome, row.reason]);

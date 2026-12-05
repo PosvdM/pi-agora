@@ -10,6 +10,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { AgoraHttpError, connectHost, connectLaunch, loopbackUrl } from '../packages/protocol/dist/client.js';
 import { PROTOCOL_RANGE, negotiateProtocol } from '../packages/protocol/dist/index.js';
 import { extensionWire } from './fixtures/extension-client-wire.mjs';
+import { runCli } from '../packages/cli/dist/index.js';
+import { connectDaemonApi } from '../packages/pane-plugin/dist/transport.js';
 
 async function fixture(t) {
   const home = await mkdtemp(join(tmpdir(), 'agora-extension-client-'));
@@ -57,7 +59,7 @@ test('主机双向握手、请求凭证、幂等键与refresh续期', async t =>
   const call = f.wire.calls.find(c => c.path === '/v1/tasks');
   assert.equal(call.authorization, `Bearer ${client.token}`);
   assert.equal(call.idempotencyKey, 'once');
-  assert.equal(call.protocol, '1');
+  assert.equal(call.protocol, '2');
   assert.deepEqual(f.wire.calls.slice(0, 3).map(call => call.path), ['/v1/health', '/v1/auth/challenge', '/v1/auth/token']);
   assert.equal(f.wire.calls[0].authorization, undefined);
   assert.equal(f.wire.calls[0].protocol, undefined);
@@ -99,14 +101,34 @@ test('远端范围兼容时选择本地支持版本，不兼容时不发 proof/t
   f.wire.state.protocol = { min: 1, max: 4 };
   const client = await f.connect();
   await client.request('GET', '/v1/tasks');
-  assert.ok(f.wire.calls.filter(call => call.path !== '/v1/health').every(call => call.protocol === '1'));
+  assert.ok(f.wire.calls.filter(call => call.path !== '/v1/health').every(call => call.protocol === '2'));
   f.wire.calls.length = 0;
-  f.wire.state.protocol = { min: 2, max: 4 };
-  await assert.rejects(connectHost({ home: f.home, as: 'host:cli' }), /协议版本不兼容/);
-  await assert.rejects(connectLaunch(f.wire.url, 'secret-ticket'), /协议版本不兼容/);
+  f.wire.state.protocol = { min: 3, max: 4 };
+  await assert.rejects(connectHost({ home: f.home, as: 'host:cli' }), /客户端版本过旧/);
+  await assert.rejects(connectLaunch(f.wire.url, 'secret-ticket'), /客户端版本过旧/);
   assert.deepEqual(f.wire.calls.map(call => call.path), ['/v1/health', '/v1/health']);
   assert.ok(f.wire.calls.every(call => call.body === undefined && call.authorization === undefined));
   await assert.rejects(access(join(f.home, 'logs')));
+});
+
+test('协议 1 的旧 daemon：CLI、pane 插件和子会话在发送凭证前明确报错，CLI 非零退出；agora shutdown 仍能停止旧 daemon', async t => {
+  const f = await fixture(t);
+  f.wire.state.protocol = { min: 1, max: 1 };
+  const run = async args => { const out = [], error = []; const code = await runCli([...args, '--home', f.home], { out: text => out.push(text), error: text => error.push(text) }); return { code, out: out.join('\n'), error: error.join('\n') }; };
+  // 旧 daemon 返回 202 待确认、实际未删除时，新 CLI 不能以 0 退出；现在连不上就报错。
+  for (const args of [['status'], ['archive', 'delete', 'as_old'], ['config', 'set', 'agentLimitCap', '{"perTaskFactor":3,"dailyTokens":10}'], ['answer', 'rq_old', '--answers', '[]']]) {
+    const result = await run(args);
+    assert.equal(result.code, 1, args.join(' '));
+    assert.match(result.error, /后台版本过旧.*agora shutdown/, args.join(' '));
+    assert.equal(result.out, '', args.join(' '));
+  }
+  await assert.rejects(connectDaemonApi(f.home), /后台版本过旧/);
+  await assert.rejects(connectLaunch(f.wire.url, 'one-use-ticket'), /后台版本过旧/);
+  assert.ok(f.wire.calls.every(call => call.path === '/v1/health'), JSON.stringify(f.wire.calls.map(call => call.path)));
+  const shutdown = await run(['shutdown']);
+  assert.equal(shutdown.code, 0, shutdown.error);
+  assert.deepEqual(f.wire.calls.filter(call => call.path !== '/v1/health').map(call => [call.path, call.protocol]),
+    [['/v1/auth/challenge', '1'], ['/v1/auth/token', '1'], ['/v1/admin/shutdown', '1']]);
 });
 
 test('health 畸形范围和实例不匹配拒绝登录，challenge 不能替换已核验实例', async t => {
@@ -181,7 +203,7 @@ test('登录响应的额外字段不能改写已核验地址或协议并转发 t
   assert.equal(client.url, f.wire.url);
   assert.equal(client.instanceId, 'instance-one');
   await client.request('GET', '/v1/tasks');
-  assert.equal(f.wire.calls.at(-1).protocol, '1');
+  assert.equal(f.wire.calls.at(-1).protocol, '2');
   assert.equal(target.wire.calls.length, 0);
 });
 

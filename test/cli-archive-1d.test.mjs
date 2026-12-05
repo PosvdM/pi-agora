@@ -315,9 +315,9 @@ test("健康检查只在缺少发现或传输不可达时返回离线", async ()
     await mkdir(path.join(home, "run"));
     await writeFile(path.join(home, "run/daemon.json"), JSON.stringify({ port: server.address().port, instanceId: "in_test" }));
     await assert.rejects(daemonAvailable(home), error => error.status === 403);
-    status = 200; protocol = { min: 2, max: 2 };
-    await assert.rejects(daemonAvailable(home), /协议版本/);
-    protocol = { min: 1, max: 1 }; assert.equal(await daemonAvailable(home), true);
+    status = 200; protocol = { min: 1, max: 1 };
+    await assert.rejects(daemonAvailable(home), /后台版本过旧.*agora shutdown/);
+    protocol = { min: 2, max: 2 }; assert.equal(await daemonAvailable(home), true);
     await new Promise(resolve => server.close(resolve));
     assert.equal(await daemonAvailable(home), false);
   } finally { server.closeAllConnections(); if (server.listening) await new Promise(resolve => server.close(resolve)); await rm(home, { recursive: true, force: true }); }

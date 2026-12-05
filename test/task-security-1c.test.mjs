@@ -388,7 +388,7 @@ test('1c 接管使接管前的提问 revision 失效，CLI 以用户身份直接
   });
   await main.request('POST', '/v1/principals/register', { sessionId: randomUUID(), ephemeral: true, cwd: home });
   const http = async (conn, method, route, body) => {
-    const response = await fetch(daemon.url + route, { method, headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${conn.token}`, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000) });
+    const response = await fetch(daemon.url + route, { method, headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${conn.token}`, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000) });
     return { status: response.status, body: await response.json() };
   };
   const root = await main.request('POST', '/v1/tasks', { model: 'test/model', profile: 'explore', prompt: '待提问任务', cwd: home });

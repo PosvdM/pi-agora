@@ -68,7 +68,7 @@ async function fixture(t) {
   const pane = await connect('host:pane'), main = await connect('agent:main');
   async function http(client, method, path, body) {
     const response = await fetch(daemon.url + path, { method,
-      headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${client.token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${client.token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
       body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000) });
     return { status: response.status, body: await response.json() };
   }

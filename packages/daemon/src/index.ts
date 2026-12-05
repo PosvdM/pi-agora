@@ -38,7 +38,8 @@ async function existingDaemon(home: string): Promise<never> {
     const key = await readFile(path.join(home, "secret", "host.key"));
     const clientNonce = randomBytes(32).toString("base64url");
     const url = `http://127.0.0.1:${discovered.port}`;
-    const response = await fetch(`${url}/v1/auth/challenge`, { method: "POST", redirect: "error", headers: { "Content-Type": "application/json", "Agora-Protocol": "1" }, body: JSON.stringify({ clientNonce }), signal: AbortSignal.timeout(3000) });
+    const response = await fetch(`${url}/v1/auth/challenge`, { method: "POST", redirect: "error", headers: { "Content-Type": "application/json", "Agora-Protocol": String(PROTOCOL_RANGE.max) }, body: JSON.stringify({ clientNonce }), signal: AbortSignal.timeout(3000) });
+    if (response.status === 426) throw new AgoraError(409, "daemon_incompatible", "已有协议不兼容的 daemon 在运行，请先运行 agora shutdown 停止它", { url, instanceId: discovered.instanceId });
     const challenge = await response.json() as { instanceId: string; serverProof: string };
     const expected = Buffer.from(proof(key, ["server", clientNonce, discovered.instanceId]));
     const actual = Buffer.from(challenge.serverProof ?? "");

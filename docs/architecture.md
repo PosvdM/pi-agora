@@ -270,7 +270,7 @@ pi 专有的 skill 解析与启动参数位于 `packages/daemon/src/harness/pi/d
 
 旧库启动时依次迁移到当前版本，已有任务的历史关系不重建。迁移前在 `backups/` 下做一致性备份（文件名以 `agora-<旧版本>-` 开头），保留数据、显式索引和触发器，DDL 在同一事务内执行，提交前执行 `foreign_key_check`；失败回滚原库。迁移 SQL 在 `packages/daemon/src/store.ts`。
 
-v8 删除设备配对与用户确认留下的数据，daemon 启动时自动完成，不需要用户操作：
+v8 删除设备配对与用户确认留下的数据，daemon 启动时自动完成，不需要用户操作。同一版本的 daemon 协议升到 2，不再接受协议 1 的客户端，升级时要先用新 CLI 运行 `agora shutdown` 停止旧 daemon（见 [integration.md](integration.md#版本协商)）。迁移内容：
 
 - 仍为 `pending` 的待确认结束为 `cancelled`、`confirmation_removed`，正在执行的（`executing`）结束为 `failed`、`operation_interrupted`，各写一条 `via: "offline"` 的审计，`details` 记录原待确认编号。这些操作都不执行。
 - 等待确认的幂等操作记录：对应的确认已执行的，取其结果；其余结束为 `409 confirmation_removed`，用同一幂等键重放不会执行。

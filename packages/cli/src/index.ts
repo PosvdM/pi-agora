@@ -1,7 +1,7 @@
 import path from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { connectHost } from "@pi-agora/protocol";
+import { connectHost, PROTOCOL_RANGE } from "@pi-agora/protocol";
 import { runArchiveCli, type ArchiveCliDependencies } from "./archive.js";
 
 export const HELP = `agora：pi 协作引擎
@@ -71,7 +71,8 @@ export async function runCli(argv: string[], io: CliIo = { out: console.log, err
     if (options.has("--tree") && command !== "ls") throw new Error("--tree 仅用于 ls");
     if (options.has("--offline") && !["archive", "verify-archive"].includes(command!)) throw new Error("--offline 仅用于 archive delete 或 verify-archive");
     if (["ls", "show", "log", "tail", "verify-archive", "archive"].includes(command!) && await runArchiveCli({ command: command!, operand, rest, options, home, io }, archiveDependencies)) return 0;
-    client = await connectHost({ home, as: "host:cli", autoStart: start });
+    // agora shutdown 的含义在协议 1、2 间没有变化，允许连到协议 1 的旧 daemon，升级时才能停止旧进程。
+    client = await connectHost({ home, as: "host:cli", autoStart: start, ...(command === "shutdown" ? { protocolRange: { min: 1, max: PROTOCOL_RANGE.max } } : {}) });
     const post = (route: string, body: unknown) => client!.request("POST", route, body, { idempotencyKey: randomUUID() });
     const encode = (value: string) => encodeURIComponent(value);
     let result: unknown;

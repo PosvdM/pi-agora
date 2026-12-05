@@ -62,7 +62,7 @@ async function setup(t) {
   const cli = await connect('host:cli'), pane = await connect('host:pane'), main = await connect('agent:main');
   t.after(async () => { clients.forEach(client => client.close()); await daemon.close({ force: true, timeoutMs: 1000 }); await rm(home, { recursive: true, force: true }); });
   const http = async (client, method, route, body) => {
-    const response = await fetch(daemon.url + route, { method, headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${client.token}`, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000) });
+    const response = await fetch(daemon.url + route, { method, headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${client.token}`, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000) });
     return { status: response.status, body: await response.json() };
   };
   const audit = async (target, action) => (await cli.request('GET', `/v1/audit?target=${encodeURIComponent(target)}&limit=200`)).items

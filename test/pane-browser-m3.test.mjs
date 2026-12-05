@@ -116,7 +116,7 @@ test('超过单树封顶的增额由 agora CLI 直接生效，浏览器待处理
   const cli = await connectHost({ home: w.home, as: 'host:cli', autoStart: false });
   t.after(() => cli.close());
   const response = await fetch(`${w.daemon.url}/v1/tasks/${task.taskId}/limits`, { method: 'POST',
-    headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${cli.token}`, 'Content-Type': 'application/json' },
+    headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${cli.token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ maxTokens: 5_000 }), signal: AbortSignal.timeout(10_000) });
   assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
   assert.ok(5_000 > cap, '增额超过单树封顶');

@@ -57,7 +57,7 @@ class QueueDriver {
     handle.boot = (async () => {
       const post = async (route, body, token) => {
         const response = await fetch(spec.env.AGORA_URL + route, {
-          method: 'POST', headers: { 'Agora-Protocol': '1', 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          method: 'POST', headers: { 'Agora-Protocol': '2', 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
           body: JSON.stringify(body), signal: AbortSignal.timeout(3000),
         });
         assert.equal(response.status, 200);

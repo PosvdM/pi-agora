@@ -59,7 +59,7 @@ pi-hostkit        ◄── daemon、extension（pi-pane 服务端也依赖它�
 - 地址：`http://127.0.0.1:<port>/v1/...`，端口从 `AGORA_HOME/run/daemon.json` 读取。
 - 鉴权：除 `GET /v1/health` 和 `/v1/auth/*` 外，所有请求带 `Authorization: Bearer <连接 token>`。身份只由 token 决定，请求体里的身份字段一律忽略。
 - **以用户身份执行**：`host:cli`、`host:pane` 调用用户级操作时，daemon 以 `user` 身份直接执行，返回原操作的结果并写审计；不需要额外的请求头。Agent 连接调用时返回 `403 user_required`。范围和审计见 [security.md](security.md#用户级操作的执行)。
-- 协议版本：每个请求带 `Agora-Protocol: 1`，见“版本协商”。
+- 协议版本：每个请求带 `Agora-Protocol: 2`，见“版本协商”。
 - 请求和响应都是 JSON（UTF-8）。时间用 ISO 8601 UTC 字符串。
 - **幂等**：有副作用的 `POST` 支持 `Idempotency-Key` 头，见下文“幂等”。
 - 列表分页：`?limit=&cursor=`，响应 `{ "items": [...], "nextCursor": "..." }`。`limit` 默认 50，最大 200。
@@ -141,7 +141,7 @@ cleanup 在有未提交改动且未指定 `discard` 时返回 `409 worktree_dirt
 - `revision`：会话行修订号，不受其他会话影响。以下变化使它递增：任务状态迁移写入会话状态（包括预算暂停）、用户接管改写任务当前会话的召集人、存档状态或校验结果更新。返工开始新一代时会话状态改回 `running`，以及停止中标记、pi 会话 ID、结束时间的变化，都不递增；因此它不能用来判断会话状态是否变过，只用于存档删除的版本核对。列表、详情、快照响应和 `agora_status` 事件返回的 `revision` 都是它，存档删除的 `expectedRevision` 也与它比较；客户端回填刚读到的值即可。
 - `treeRevision`：列表和详情返回的树修订号，取该会话及其任务最近一次变更的 `seq` 与最近 `tree/all` 结构标记 `seq` 的较大值，与变更流同一口径。pane 插件按[修订号的换算](#同步与按需加载)用它填 `TreeNode.revision`。它会随其他任务的结构迁移变化，不能用作删除等条件操作的版本。
 
-`packages/protocol` 的 `SessionSummary`（列表项和详情）声明这两个字段，`SessionSnapshot` 声明 `revision`。daemon 协议版本仍为 1，`treeRevision` 不另行协商：pane 插件读到缺少 `treeRevision` 的列表项或详情时，判定对方是旧版 daemon，树快照、子节点分页和树订阅都报错，提示运行 `agora shutdown` 后重新启动后台，不用会话行 `revision` 顶替。
+`packages/protocol` 的 `SessionSummary`（列表项和详情）声明这两个字段，`SessionSnapshot` 声明 `revision`。`treeRevision` 是在协议 1 内增加的字段，不另行协商：pane 插件读到缺少 `treeRevision` 的列表项或详情时，判定对方是旧版 daemon，树快照、子节点分页和树订阅都报错，提示运行 `agora shutdown` 后重新启动后台，不用会话行 `revision` 顶替。
 
 列表、详情、快照、历史、事件流、诊断及完整性校验统一使用会话 ACL：host 全读；主 Agent 只读自己的会话及自己召集的任务树，拒绝跨越接管边界；协作子代理没有全量会话视图权限。异步读取返回前复查 ACL。SSE 每次写出事件前同步复查身份和权限，用户接管等权限变化提交后产生的事件不会发给已失去权限的连接，连接随即关闭；空闲连接每秒复查一次。
 
@@ -576,7 +576,7 @@ pane 插件与 pi-pane 服务端在同一进程里运行，pi-pane 对插件调�
 
 | 层 | 归属 | 标识 | 当前 |
 | --- | --- | --- | --- |
-| daemon HTTP API | pi-agora（本文） | `Agora-Protocol` 请求头；`/v1/health` 返回 `protocol: { min, max }` | 1 |
+| daemon HTTP API | pi-agora（本文） | `Agora-Protocol` 请求头；`/v1/health` 返回 `protocol: { min, max }` | 2 |
 | archive adapter | pi-agora（[archive.md](archive.md)） | `openArchive({ apiVersion })` | 1 |
 | pane 协议 | pi-pane（`docs/plugin-api.md`） | 插件声明 `paneProtocol: [min, max]`，pi-pane 协商 | 2（插件声明 `[2, 2]`） |
 
@@ -586,13 +586,22 @@ daemon HTTP API：
 
 ```json
 GET /v1/health
-{ "daemonVersion": "0.1.0", "instanceId": "in_5f2c", "protocol": { "min": 1, "max": 1 } }
+{ "daemonVersion": "0.1.0", "instanceId": "in_5f2c", "protocol": { "min": 2, "max": 2 } }
 ```
 
 - 主机与 launch 连接都先读取 `/v1/health`，校验协议范围并选择双方区间交集中的最大值，固定为该连接之后每个请求（包括认证、业务和续期）的 `Agora-Protocol` 头。主机连接还核对 health、发现记录与握手中的 instanceId 一致，并按 host.key 验证 serverProof；health 不能替代身份认证。
-- 没有交集时，在发送 clientProof 或 launch ticket 前拒绝连接，明确提示协议不兼容；不会因版本不兼容而自动启动另一个 daemon。
-- 没有交集：daemon 返回 `426 protocol_unsupported`，`details` 里带 daemon 的区间；主会话扩展提示用户升级哪一方，CLI 提示运行 `agora shutdown` 后用新版本启动。
-- 增加可选字段、增加端点不升版本；删除或改变字段语义才升版本。daemon 至少同时支持当前和上一个版本。
+- 没有交集时，在发送 clientProof 或 launch ticket 前拒绝连接，报错说明哪一方过旧：daemon 过旧时提示运行 `agora shutdown` 停止旧 daemon 后用新版本启动，客户端过旧时提示升级 agora CLI、扩展和 pane 插件。CLI 以非零状态退出，pane 插件激活失败并显示这条错误。不会因版本不兼容而自动启动另一个 daemon。
+- 请求头里的版本不在 daemon 的区间内时，daemon 返回 `426 protocol_unsupported`，`details` 里带 daemon 的区间。
+- `agora shutdown` 例外：它的含义在协议 1、2 之间没有变化，CLI 只为这条命令接受协议 1–2，升级后仍能用新 CLI 停止旧 daemon。
+- 增加可选字段、增加端点不升版本；删除或改变字段语义才升版本。daemon 通常同时支持当前和上一个版本。
+
+协议 2 是例外，daemon 只支持协议 2，不再接受协议 1。协议 2 删除了用户确认（见 [security.md](security.md)），同一个请求在两个版本里含义不同：协议 1 的 daemon 对用户级操作只创建待确认、返回 `202 confirmation_required`，协议 2 的 daemon 直接执行。新旧版本混用时，任何一方都不能把对方的回应当成自己理解的结果。各种混用的结果：
+
+| 客户端 | daemon | 结果 |
+| --- | --- | --- |
+| 新（协议 2） | 旧（协议 1） | 客户端读 `/v1/health` 后发现没有交集，不发送凭证，报错“agora 后台版本过旧……请运行 agora shutdown 停止旧后台，再用新版本启动”。即使绕过协商直接发送 `Agora-Protocol: 2`，旧 daemon 也返回 `426 protocol_unsupported` |
+| 旧（协议 1） | 新（协议 2） | 旧客户端自己的协商失败，提示“协议版本不兼容，请运行 agora shutdown 后启动兼容版本”；直接发送 `Agora-Protocol: 1` 的请求（包括握手）一律返回 `426 protocol_unsupported`，不会执行 |
+| 新 `agora shutdown` | 旧（协议 1） | 以协议 1 连接并停止旧 daemon |
 
 archive adapter：`apiVersion` 只在返回结构不兼容时递增，旧版本保留至少一个大版本。
 

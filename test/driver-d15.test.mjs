@@ -278,7 +278,7 @@ test("R3：真实驱动未确认停止后的 message_end 记入数据库原代�
           : command.type === "get_state" ? { model: { provider: "test", id: "model" }, thinkingLevel: spec.thinking, sessionFile: spec.sessionFile, sessionId: `pi-${spec.agoraSessionId}` }
           : command.type === "get_commands" ? { commands: [] } : {} });
       const launch = await fetch(spec.env.AGORA_URL + "/v1/auth/launch", { method: "POST",
-        headers: { "Agora-Protocol": "1", "Content-Type": "application/json" }, body: JSON.stringify({ ticket: spec.env.AGORA_LAUNCH_TICKET }) }).then(response => response.json());
+        headers: { "Agora-Protocol": "2", "Content-Type": "application/json" }, body: JSON.stringify({ ticket: spec.env.AGORA_LAUNCH_TICKET }) }).then(response => response.json());
       childClient = createClient({ url: spec.env.AGORA_URL, token: launch.token });
       void childClient.request("POST", `/v1/runs/${spec.runId}/ready`, { ...launch.policy, tools: spec.tools }).catch(() => {});
       return handle;
@@ -343,7 +343,7 @@ test("N2：真实驱动未知额度停止未确认时，silent 子任务唤醒�
           : command.type === "get_commands" ? { commands: [] }
           : command.type === "get_last_assistant_text" ? { text: "等待下级" } : {} });
       const launch = await fetch(spec.env.AGORA_URL + "/v1/auth/launch", { method: "POST",
-        headers: { "Agora-Protocol": "1", "Content-Type": "application/json" }, body: JSON.stringify({ ticket: spec.env.AGORA_LAUNCH_TICKET }) }).then(response => response.json());
+        headers: { "Agora-Protocol": "2", "Content-Type": "application/json" }, body: JSON.stringify({ ticket: spec.env.AGORA_LAUNCH_TICKET }) }).then(response => response.json());
       run.client = createClient({ url: spec.env.AGORA_URL, token: launch.token });
       void run.client.request("POST", `/v1/runs/${spec.runId}/ready`, { ...launch.policy, tools: spec.tools }).catch(() => {});
       return handle;

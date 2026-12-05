@@ -80,7 +80,7 @@ async function setup(t) {
   };
   const host = await connect('host:cli'), pane = await connect('host:pane'), main = await connect('agent:main');
   const http = async (client, method, route, body, extra = {}) => {
-    const response = await fetch(daemon.url + route, { method, headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${client.token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...extra }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(8000) });
+    const response = await fetch(daemon.url + route, { method, headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${client.token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...extra }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(8000) });
     return { status: response.status, body: await response.json() };
   };
   const spawn = async (owner = main) => {
@@ -185,7 +185,7 @@ test('主树、外树、child 与接管边界统一覆盖元数据/快照/历史
   const outside = await other.request('GET', '/v1/sessions'); assert.equal(outside.items.length, 0);
   assert.equal((await other.request('POST', '/v1/archive/verify', {})).items.length, 0);
   const snap = await f.main.request('GET', child.base + '/snapshot');
-  const stream = await fetch(f.daemon.url + child.base + `/stream?epoch=${encodeURIComponent(snap.cursor.epoch)}&afterSeq=0`, { headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${f.main.token}` }, signal: AbortSignal.timeout(6000) });
+  const stream = await fetch(f.daemon.url + child.base + `/stream?epoch=${encodeURIComponent(snap.cursor.epoch)}&afterSeq=0`, { headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${f.main.token}` }, signal: AbortSignal.timeout(6000) });
   assert.equal(stream.status, 200);
   const reader = stream.body.getReader();
   assert.equal((await f.http(f.host, 'POST', `/v1/tasks/${root.task.taskId}/takeover`, {})).status, 200);
@@ -258,7 +258,7 @@ test('接管提交后产生的会话事件不发给原召集人已打开的 SSE'
   const snap = await f.main.request('GET', root.base + '/snapshot');
   assert.ok(snap.cursor.seq >= 1);
   // 回放最后一个已有事件，使响应头立即送达。
-  const stream = await fetch(f.daemon.url + root.base + `/stream?epoch=${encodeURIComponent(snap.cursor.epoch)}&afterSeq=${snap.cursor.seq - 1}`, { headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${f.main.token}` }, signal: AbortSignal.timeout(8000) });
+  const stream = await fetch(f.daemon.url + root.base + `/stream?epoch=${encodeURIComponent(snap.cursor.epoch)}&afterSeq=${snap.cursor.seq - 1}`, { headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${f.main.token}` }, signal: AbortSignal.timeout(8000) });
   assert.equal(stream.status, 200);
   const reader = stream.body.getReader(), decoder = new TextDecoder();
   let received = '', done = false;
@@ -305,7 +305,7 @@ test('SSE 在初始快照期间断开时不创建鉴权定时器', { timeout: 20
   acl.session = function (conn, row) { if (counting && row.id === root.task.agoraSessionId) checks++; return session.call(this, conn, row); };
   t.after(() => { sessions.snapshot = snapshot; acl.session = session; });
   const controller = new AbortController();
-  const request = fetch(f.daemon.url + root.base + `/stream?epoch=${encodeURIComponent(snap.cursor.epoch)}&afterSeq=${snap.cursor.seq}`, { headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${f.main.token}` }, signal: controller.signal }).catch(error => error);
+  const request = fetch(f.daemon.url + root.base + `/stream?epoch=${encodeURIComponent(snap.cursor.epoch)}&afterSeq=${snap.cursor.seq}`, { headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${f.main.token}` }, signal: controller.signal }).catch(error => error);
   await waiting;
   controller.abort();
   await request;

@@ -16,7 +16,8 @@ import { Security } from "./security.js";
 import type { UserAct } from "./budgets.js";
 
 export const VERSION = "0.1.0";
-export const PROTOCOL_RANGE = { min: 1, max: 1 };
+// 协议 2：删除用户确认后用户级操作由 host 直接执行，同一请求的含义与协议 1 不同，不再接受协议 1 的客户端。
+export const PROTOCOL_RANGE = { min: 2, max: 2 };
 export interface ServerContext {
   store: Store; auth: Auth; tasks: TaskManager; requests: Requests; security: Security; instanceId: string;
   close(options?: { force?: boolean; timeoutMs?: number }): Promise<void>;
@@ -133,7 +134,8 @@ export function createHttpServer(context: ServerContext) {
         reply(response, 200, { daemonVersion: VERSION, instanceId: context.instanceId, protocol: PROTOCOL_RANGE });
         return;
       }
-      if (request.headers["agora-protocol"] !== "1") throw new AgoraError(426, "protocol_unsupported", "协议版本不兼容，请升级客户端或重启 daemon", { protocol: PROTOCOL_RANGE });
+      const protocol = request.headers["agora-protocol"];
+      if (typeof protocol !== "string" || !/^\d{1,6}$/.test(protocol) || Number(protocol) < PROTOCOL_RANGE.min || Number(protocol) > PROTOCOL_RANGE.max) throw new AgoraError(426, "protocol_unsupported", "协议版本不兼容，请升级客户端或重启 daemon", { protocol: PROTOCOL_RANGE });
       const authRoute = url.pathname.startsWith("/v1/auth/");
       let conn: Connection | undefined;
       if (!authRoute || url.pathname === "/v1/auth/refresh") conn = context.auth.authenticate(request.headers.authorization);

@@ -31,7 +31,7 @@ export function createDaemonApi(client: AgoraClient, fetcher: typeof fetch = fet
   const streams = new Set<AbortController>();
   const refresh = setInterval(() => { void client.refresh().catch(() => {}); }, 30 * 60_000);
   refresh.unref();
-  const headers = () => ({ Authorization: `Bearer ${client.token}`, "Agora-Protocol": "1" });
+  const headers = () => ({ Authorization: `Bearer ${client.token}`, "Agora-Protocol": String(client.protocolVersion) });
   return {
     async request<T>(method: string, relative: string, body?: unknown, options: ApiOptions = {}): Promise<ApiReply<T>> {
       const url = target(client, relative);

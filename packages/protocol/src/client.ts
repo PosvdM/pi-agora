@@ -7,15 +7,17 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isFetchForbiddenPort } from './ports.js';
 
-export const PROTOCOL_VERSION = 1;
-export const PROTOCOL_RANGE = { min: 1, max: 1 } as const;
+// 协议 2：删除用户确认后，用户级操作由 host 直接执行，同一请求的含义与协议 1 不同，所以不再接受协议 1。
+export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_RANGE = { min: 2, max: 2 } as const;
 export interface ProtocolRange { min: number; max: number }
 
 export function negotiateProtocol(remote: ProtocolRange, local: ProtocolRange = PROTOCOL_RANGE): number {
   const valid = (range: ProtocolRange) => Number.isSafeInteger(range.min) && Number.isSafeInteger(range.max) && range.min >= 1 && range.min <= range.max;
-  if (!valid(remote) || !valid(local) || Math.max(local.min, remote.min) > Math.min(local.max, remote.max)) {
-    throw new Error('协议版本不兼容，请运行 agora shutdown 后启动兼容版本');
-  }
+  if (!valid(remote) || !valid(local)) throw new Error('协议版本不兼容，请运行 agora shutdown 后启动兼容版本');
+  const versions = `后台支持协议 ${remote.min}–${remote.max}，客户端支持 ${local.min}–${local.max}`;
+  if (remote.max < local.min) throw new Error(`agora 后台版本过旧（${versions}），请运行 agora shutdown 停止旧后台，再用新版本启动`);
+  if (remote.min > local.max) throw new Error(`agora 客户端版本过旧（${versions}），请升级 agora CLI、扩展和 pane 插件`);
   return Math.min(local.max, remote.max);
 }
 
@@ -27,6 +29,8 @@ export interface AgoraClient {
   readonly connectionId: string;
   readonly instanceId: string;
   readonly expiresAt: string;
+  /** 连接时协商出的协议版本，之后每个请求的 `Agora-Protocol` 头都用它。 */
+  readonly protocolVersion: number;
   request<T = unknown>(method: string, path: string, body?: unknown, options?: RequestOptions): Promise<T>;
   refresh(): Promise<void>;
   close(): void;
@@ -178,14 +182,14 @@ async function jsonRequest<T>(url: string, method: string, path: string, body: u
   }
 }
 
-async function connectionProtocol(url: string, options: RequestOptions, expectedInstanceId?: string): Promise<{ protocolVersion: number; instanceId: string }> {
+async function connectionProtocol(url: string, options: RequestOptions, expectedInstanceId?: string, local: ProtocolRange = PROTOCOL_RANGE): Promise<{ protocolVersion: number; instanceId: string }> {
   const health = await jsonRequest<unknown>(url, 'GET', '/v1/health', undefined, undefined, options, undefined, null);
   if (!record(health) || !nonempty(health.daemonVersion) || !nonempty(health.instanceId) || !record(health.protocol) ||
       typeof health.protocol.min !== 'number' || typeof health.protocol.max !== 'number') throw new Error('agora 健康检查响应无效');
   if (expectedInstanceId !== undefined && health.instanceId !== expectedInstanceId) {
     throw new Error('agora 后台身份核验失败，已拒绝发送凭证');
   }
-  return { protocolVersion: negotiateProtocol({ min: health.protocol.min, max: health.protocol.max }), instanceId: health.instanceId };
+  return { protocolVersion: negotiateProtocol({ min: health.protocol.min, max: health.protocol.max }, local), instanceId: health.instanceId };
 }
 
 export function createClient(options: { url: string; token: string; connectionId?: string; instanceId?: string; expiresAt?: string; protocolVersion?: number }): AgoraClient {
@@ -195,7 +199,7 @@ export function createClient(options: { url: string; token: string; connectionId
   let token = options.token;
   let expiresAt = options.expiresAt ?? '';
   return {
-    url, get token() { return token; }, connectionId: options.connectionId ?? '',
+    url, protocolVersion, get token() { return token; }, connectionId: options.connectionId ?? '',
     instanceId: options.instanceId ?? '', get expiresAt() { return expiresAt; },
     request: (method, path, body, requestOptions = {}) => jsonRequest(url, method, path, body, token, requestOptions, closed.signal, protocolVersion),
     async refresh() {
@@ -250,6 +254,8 @@ export interface ConnectHostOptions {
   autoStart?: boolean;
   daemonEntry?: string;
   startupTimeoutMs?: number;
+  /** 本次连接接受的协议范围，默认 PROTOCOL_RANGE。只有含义在各版本间不变的命令（如 agora shutdown）才放宽。 */
+  protocolRange?: ProtocolRange;
 }
 export async function connectHost(options: ConnectHostOptions): Promise<AgoraClient> {
   assertActive(options.signal);
@@ -281,7 +287,7 @@ async function authenticateHost(home: string, discovery: Discovery, options: Con
   if (key.length !== 32) throw new Error('agora 主机凭证无效');
   const clientNonce = randomBytes(32).toString('base64url');
   const requestOptions = { signal: options.signal, timeoutMs: Math.max(1, Math.min(5000, (deadline ?? Date.now() + 5000) - Date.now())) };
-  const { protocolVersion } = await connectionProtocol(url, requestOptions, discovery.instanceId);
+  const { protocolVersion } = await connectionProtocol(url, requestOptions, discovery.instanceId, options.protocolRange);
   const challenge = await jsonRequest<{ challengeId: string; serverNonce: string; instanceId: string; serverProof: string }>(
     url, 'POST', '/v1/auth/challenge', { clientNonce }, undefined, requestOptions, undefined, protocolVersion);
   if (!record(challenge) || !nonempty(challenge.challengeId) || !nonempty(challenge.serverNonce) ||

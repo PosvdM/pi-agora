@@ -57,7 +57,7 @@ async function httpFixture(t) {
   }
   const pane = connection('host:pane');
   async function get(path, conn = pane) {
-    return fetch(url + path, { headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${conn.token}` }, signal: AbortSignal.timeout(5000) });
+    return fetch(url + path, { headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${conn.token}` }, signal: AbortSignal.timeout(5000) });
   }
   return { store, auth, closing, pane, connection, get };
 }

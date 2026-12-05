@@ -17,7 +17,7 @@ async function until(fn, timeout = 4000) {
   assert.fail('等待测试状态超时');
 }
 async function http(url, token, method, route, body, headers = {}) {
-  const response = await fetch(url + route, { method, headers: { 'Agora-Protocol': '1', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000) });
+  const response = await fetch(url + route, { method, headers: { 'Agora-Protocol': '2', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000) });
   return { status: response.status, body: await response.json() };
 }
 class MockDriver {
@@ -223,6 +223,15 @@ test('HTTP 边界拒绝 Origin、错误协议、匿名、未实现权限，Agora
   assert.equal((await http(f.daemon.url, undefined, 'GET', '/v1/health')).status, 200);
   assert.equal((await http(f.daemon.url, undefined, 'GET', '/v1/status')).status, 401);
   assert.equal((await http(f.daemon.url, cli.token, 'GET', '/v1/status', undefined, { 'Agora-Protocol': '999' })).status, 426);
+  // 协议 2 删除了用户确认，协议 1 的客户端（包括握手和用户级写入）一律被拒。
+  assert.deepEqual((await http(f.daemon.url, undefined, 'GET', '/v1/health')).body.protocol, { min: 2, max: 2 });
+  for (const [method, route, body] of [['GET', '/v1/status'], ['POST', '/v1/auth/challenge', { clientNonce: 'x'.repeat(43) }], ['POST', '/v1/settings/agentLimitCap', { value: { perTaskFactor: 9, dailyTokens: 9 } }]]) {
+    const old = await http(f.daemon.url, cli.token, method, route, body, { 'Agora-Protocol': '1' });
+    assert.equal(old.status, 426, route);
+    assert.equal(old.body.error.code, 'protocol_unsupported');
+    assert.deepEqual(old.body.error.details, { protocol: { min: 2, max: 2 } });
+  }
+  assert.notEqual((await http(f.daemon.url, cli.token, 'GET', '/v1/settings')).body.agentLimitCap.perTaskFactor, 9);
   // daemon 不读取 Agora-Act-As，请求按实际连接身份处理。
   assert.equal((await http(f.daemon.url, cli.token, 'GET', '/v1/status', undefined, { 'Agora-Act-As': 'user' })).status, 200);
   assert.equal((await http(f.daemon.url, cli.token, 'POST', '/v1/tasks', { ...spawnBody, profile: 'invalid', cwd: f.home })).status, 400);
