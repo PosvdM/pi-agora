@@ -122,7 +122,7 @@ export class Security {
     if (conn.expiresAt <= Date.now()) fail("token_expired", "连接已过期", 401);
     return conn.type;
   }
-  record(action: string, target: string, requestedBy: string, outcome: "applied" | "rejected", reason?: string, details?: unknown): void {
+  record(action: string, target: string, requestedBy: string, outcome: "executing" | "applied" | "rejected", reason?: string, details?: unknown): void {
     this.log(action, target, requestedBy, outcome, { reason, details });
   }
   private log(action: string, target: string, requestedBy: string, outcome: string,

@@ -94,12 +94,14 @@ function rejectUser(context: ServerContext, action: string, target: string, user
   if (typeof error === "object" && error !== null) audited.add(error);
   throw error;
 }
-/** host 连接以用户身份执行用户级操作；同步动作的业务写入和审计在同一事务内提交，异步动作结束后写审计。 */
+/** host 连接以用户身份执行用户级操作；同步动作的业务写入和审计在同一事务内提交，异步动作结束后写审计（删除存档另在开始前写 executing）。 */
 async function executeUser(context: ServerContext, conn: Connection, action: string, target: string, params: Record<string, unknown>): Promise<unknown> {
   if (conn.type !== "host:cli" && conn.type !== "host:pane") throw new AgoraError(403, "user_required", "此操作只能由用户在 pi-pane 或 agora CLI 中执行");
   const user: UserAct = { requestedBy: conn.type };
   const execute = () => executeUserAction(context, conn, action, target, params, user);
   if (["agora.task.spawn", "agora.task.recover", "agora.archive.delete"].includes(action)) {
+    // 删除存档会删除文件，结束后才写审计的话，daemon 中途退出就不留痕迹；所以先持久地写一条 executing。
+    if (action === "agora.archive.delete") context.security.record(action, target, user.requestedBy, "executing");
     try {
       const value = await execute();
       context.security.record(action, target, user.requestedBy, "applied");

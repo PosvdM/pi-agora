@@ -172,7 +172,7 @@ implement 档位可以用 shell 运行 skill 附带的脚本。shell 不做路�
 - 业务层判断出一个操作是用户级操作时抛出 `user_required` 信号（`packages/daemon/src/acl.ts` 的 `userRequired`），带上动作名、目标和请求参数。`packages/daemon/src/server.ts` 捕获它：host 连接以 `user` 身份重新执行，并写 `applied` 审计；Agent 连接返回 `403 user_required`，写 `rejected` 审计，`requested_by` 为该 Agent 的 principalId。
 - 接管任务、接管主会话租约和在线删除存档只对 host 开放，路由直接以 `user` 身份执行。
 - 同步动作（提问答复与取消、任务 limits 与接管、租约接管）的业务写入和审计在同一事务内提交；执行失败时业务写入回滚，另写一条 `rejected` 审计，`reason` 为错误码。接管通知也在事务内写 outbox，提交后才唤醒。
-- spawn、recover 和在线删除存档涉及异步的文件或进程操作，执行结束后再写 `applied` 或 `rejected` 审计。
+- spawn、recover 和在线删除存档涉及异步的文件或进程操作，执行结束后再写 `applied` 或 `rejected` 审计。在线删除存档另在删除任何文件之前写一条 `executing` 审计；只有 `executing`、没有后续结果的记录，表示 daemon 在删除过程中退出，存档可能已部分删除。
 - 设置修改和确认知悉由 `packages/daemon/src/security.ts` 直接执行，在同一事务里写审计。
 - 业务层的状态检查照常进行：提问已不是 `open`、`escalated` 时返回 `409 already_handled`，`expectedRevision` 不符时返回 `409 conflict`。
 - 幂等键照常生效：同一 `Idempotency-Key` 的重试返回第一次的结果，不重复执行。
@@ -336,7 +336,7 @@ daemon 在 `security_alerts` 表里保存安全警告。唯一的警告是 `budg
 | `seq` | 自增序号，供分页查询使用 |
 | `action`、`target` | 操作和目标，动作名见下文 |
 | `requested_by` | 实际发起请求的 principal，如 `host:cli`、`host:pane` 或主 Agent ID；系统和离线记录使用 `system`、`offline` |
-| `outcome`、`reason` | 处理结果与受控原因码。结果有 `applied`（已执行）、`rejected`（被拒绝或执行失败，`reason` 为错误码）、`alert`（产生或更新警告）、`cleared`（警告被清除）；数据库升级时结束的旧记录为 `cancelled` 或 `failed` |
+| `outcome`、`reason` | 处理结果与受控原因码。结果有 `executing`（在线删除存档开始执行）、`applied`（已执行）、`rejected`（被拒绝或执行失败，`reason` 为错误码）、`alert`（产生或更新警告）、`cleared`（警告被清除）；数据库升级时结束的旧记录为 `cancelled` 或 `failed` |
 | `via` | `online` 或 `offline` |
 | `details` | 可空的规范 JSON，保存设置值、警告差异等附加信息 |
 | `created_at` | 创建时间 |

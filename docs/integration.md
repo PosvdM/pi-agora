@@ -97,7 +97,7 @@ cleanup 在有未提交改动且未指定 `discard` 时返回 `409 worktree_dirt
 
 `GET /v1/settings` 返回扁平的有效配置 `{ agentLimitCap, taskLimitDefaults, tokenAccounting, meetingLimitDefaults }`，不返回整个安全状态；安全状态通过 `GET /v1/security/state` 查询，返回 `{ alerts, config }`。`GET /v1/audit` 返回 `{ items, nextCursor }`，支持 `target`、`limit`、`cursor`，默认 50 条，最多 200 条，游标为 `seq` 水位，`nextCursor` 为 null 表示已到末尾。
 
-用户级的同步动作（包括 task takeover、limits、租约接管、提问答复与取消）与审计共用事务；spawn、recover 和 archive delete 执行结束后再写审计。执行失败时写 `rejected` 审计并返回原错误。规则见 [security.md](security.md#用户级操作的执行)。
+用户级的同步动作（包括 task takeover、limits、租约接管、提问答复与取消）与审计共用事务；spawn、recover 和 archive delete 执行结束后再写审计，archive delete 另在删除文件前写一条 `executing`。执行失败时写 `rejected` 审计并返回原错误。规则见 [security.md](security.md#用户级操作的执行)。
 
 ### 主会话重连
 

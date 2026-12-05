@@ -111,8 +111,17 @@ test('host 直接在线删除存档并写审计，agent:main 得 403 user_requir
   const key = randomUUID();
   const transactionSamples = [];
   const sampling = setInterval(() => transactionSamples.push(f.daemon.store.db.isTransaction), 1);
+  // 删除文件之前，executing 审计已经持久写入；daemon 中途退出也留下删除的痕迹。
+  const archives = f.daemon.tasks.archives, flush = archives.flush;
+  let beforeDelete;
+  archives.flush = async (...args) => {
+    beforeDelete ??= f.daemon.store.all("SELECT requested_by,outcome FROM security_audit WHERE action='agora.archive.delete' AND target=? ORDER BY seq DESC LIMIT 1", item.task.agoraSessionId).map(row => ({ ...row }));
+    await access(item.handle.spec.sessionFile);
+    return flush.apply(archives, args);
+  };
   let result;
-  try { result = await f.remove(item, f.pane, { 'Idempotency-Key': key }); } finally { clearInterval(sampling); }
+  try { result = await f.remove(item, f.pane, { 'Idempotency-Key': key }); } finally { clearInterval(sampling); archives.flush = flush; }
+  assert.deepEqual(beforeDelete, [{ requested_by: 'host:pane', outcome: 'executing' }]);
   assert.ok(transactionSamples.length > 0); assert.equal(transactionSamples.some(Boolean), false);
   assert.equal(result.status, 200, JSON.stringify(result.body));
   assert.equal(result.body.archiveState, 'missing'); await assert.rejects(access(item.handle.spec.sessionFile));
@@ -122,7 +131,7 @@ test('host 直接在线删除存档并写审计，agent:main 得 403 user_requir
   assert.equal(f.daemon.store.get("SELECT tombstone FROM changes WHERE object_type='session' AND object_id=? ORDER BY seq DESC LIMIT 1", item.task.agoraSessionId).tombstone, 0);
   assert.equal(f.daemon.store.db.isTransaction, false);
   await f.daemon.tasks.sessions.flush(); await assert.rejects(access(path.dirname(item.handle.spec.sessionFile)));
-  assert.deepEqual((await f.audit(item.task.agoraSessionId)).filter(row => row[1] === 'applied'), [['host:pane', 'applied', null]]);
+  assert.deepEqual((await f.audit(item.task.agoraSessionId)).filter(row => row[0] === 'host:pane'), [['host:pane', 'executing', null], ['host:pane', 'applied', null]]);
 });
 
 test('删除按 expectedRevision 核对目标，旧版本返回 409 且不删除', { timeout: 20000 }, async t => {
@@ -238,7 +247,7 @@ test('CLI 在线删除直接执行；401/403/业务错误不能降级离线', { 
   assert.equal(await runCli(['archive', 'delete', item.task.agoraSessionId, '--home', f.home], { out: value => output.push(JSON.parse(value)), error: value => errors.push(value) }), 0, errors.join('\n'));
   assert.equal(output.at(-1).archiveState, 'missing');
   await assert.rejects(access(item.handle.spec.sessionFile));
-  assert.deepEqual(await f.audit(item.task.agoraSessionId), [['host:cli', 'applied', null]]);
+  assert.deepEqual(await f.audit(item.task.agoraSessionId), [['host:cli', 'executing', null], ['host:cli', 'applied', null]]);
   assert.equal(await runCli(['archive', 'delete', item.task.agoraSessionId, '--wait', '--home', f.home], { out() {}, error() {} }), 1);
   let offline = 0;
   const denied = await runCli(['archive', 'delete', 'as_missing', '--home', f.home], { out() {}, error() {} }, { deleteOffline: async () => { offline++; } });
