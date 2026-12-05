@@ -48,7 +48,7 @@ class MockDriver {
         for (const fn of exits) fn(exit);
         resolveExit(exit);
       },
-      markReady() { this.ready = true; },
+      markReady() { this.ready = true; }, async turnInProgress() { return false; },
       respondUi() {}, diagnostics() { return {}; },
       async send(command) {
         this.commands.push(command.type);

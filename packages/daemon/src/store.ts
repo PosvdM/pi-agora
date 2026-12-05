@@ -180,7 +180,7 @@ export interface RunRow {
 }
 export interface NoticeRow {
   id: string; recipient_id: string; dedupe_key: string; kind: string; payload: string;
-  created_at: string; visible_after: number; acked_at: string | null;
+  created_at: string; visible_after: number; acked_at: string | null; processed_at: string | null;
 }
 
 export interface UsageSummary {
@@ -258,10 +258,11 @@ export class Store {
     if (!this.db.isTransaction) throw new Error("树结构失效必须与迁移处于同一事务");
     this.change("tree", "all");
   }
-  transition(task: TaskRow, status: string, resultText?: string, runId?: string, usage?: unknown, quota?: { resumeAt: string | null }): TaskRow {
+  /** `detail` 写进任务的状态说明（`status_detail`），省略时清空。 */
+  transition(task: TaskRow, status: string, resultText?: string, runId?: string, usage?: unknown, quota?: { resumeAt: string | null }, detail?: string): TaskRow {
     return this.transaction(() => {
       const at = now();
-      const changed = this.run("UPDATE tasks SET status=?,revision=revision+1,status_detail=NULL,updated_at=? WHERE id=? AND generation=? AND revision=?", status, at, task.id, task.generation, task.revision);
+      const changed = this.run("UPDATE tasks SET status=?,revision=revision+1,status_detail=?,updated_at=? WHERE id=? AND generation=? AND revision=?", status, detail ?? null, at, task.id, task.generation, task.revision);
       if (!changed.changes) throw new AgoraError(409, "conflict", "任务状态已变化，请重新读取");
       if (quota) {
         this.run("UPDATE tasks SET quota_resume_at=?,quota_notified_at=NULL WHERE id=?", quota.resumeAt, task.id);

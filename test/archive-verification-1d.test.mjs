@@ -130,3 +130,26 @@ test('存档占用统计时一个条目消失不影响同目录其他文件', as
   finally { fsp.readdir = readdir; syncBuiltinESMExports(); }
   assert.equal(bytes, 5);
 });
+
+test('从未就绪的运行没有会话文件时不报存档缺失；就绪过的会话缺失时警告带任务 ID 和使用该会话的 generation', async t => {
+  const f = await setup(t);
+  // 会话文件不存在，pi 会话 ID 为空：没有一次运行通过就绪核对。
+  assert.equal((await f.verifier.verify('as_test')).state, 'missing');
+  assert.equal(f.store.all("SELECT id FROM outbox WHERE kind='archive:warning'").length, 0);
+  f.store.run("UPDATE agora_sessions SET pi_session_id='pi_test' WHERE id='as_test'");
+  // 第 1 代用 as_test；任务经 replace 进入第 2 代，换用新会话 as_new。as_test 的警告要指向第 1 代。
+  const at = new Date().toISOString();
+  f.store.run("INSERT INTO principals(id,type,label,created_at) VALUES('child2','agent:child','新会话',?)", at);
+  f.store.run("INSERT INTO agora_sessions(id,task_id,principal_id,convener_id,session_file,profile,model,thinking,cwd,status,created_at) VALUES('as_new','tk_test','child2','main',?,'explore','test/model','high',?,'running',?)", path.join(f.home, 'sessions', 'as_new', 'session.jsonl'), f.home, at);
+  f.store.run("INSERT INTO task_generations(task_id,generation,status,agora_session_id) VALUES('tk_test',1,'interrupted','as_test'),('tk_test',2,'running','as_new')");
+  f.store.run("UPDATE tasks SET generation=2,agora_session_id='as_new' WHERE id='tk_test'");
+  assert.equal((await f.verifier.verify('as_test')).state, 'missing');
+  const warnings = f.store.all("SELECT recipient_id,payload FROM outbox WHERE kind='archive:warning'");
+  assert.deepEqual(new Set(warnings.map(row => row.recipient_id)), new Set(['main', 'user']));
+  for (const row of warnings) {
+    const payload = JSON.parse(row.payload);
+    assert.equal(payload.taskId, 'tk_test');
+    assert.equal(payload.generation, 1, '历史会话的警告指向使用它的那一代');
+    assert.equal(payload.summary, '会话存档缺失，请核对存储目录');
+  }
+});

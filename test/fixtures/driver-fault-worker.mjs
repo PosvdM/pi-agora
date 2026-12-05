@@ -4,8 +4,11 @@ import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, beforeEach, mock, test } from "node:test";
+import { fakeExtensionResolver } from "./fake-extension-resolver.mjs";
 
 const root = await mkdtemp(path.join(tmpdir(), "agora-driver-faults-"));
+// 驱动拉起前在子进程里用 pi 包的解析器取用户扩展；假 pi 包目录就是 root。
+await fakeExtensionResolver(root);
 for (const key of ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]) process.env[key] = path.join(root, key);
 const hostkit = await import("pi-hostkit");
 const identity = { pid: 12345, startTime: "测试创建时间", runId: "run", instanceId: "instance" };

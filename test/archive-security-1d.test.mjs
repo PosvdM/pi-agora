@@ -44,7 +44,7 @@ class Driver {
       identity: { pid: 88000 + this.handles.length, startTime: 'fake', runId: spec.runId, instanceId: spec.instanceId },
       exited: new Promise(resolve => { finish = resolve; }),
       onEvent(fn) { events.add(fn); return () => events.delete(fn); }, onExit(fn) { exits.add(fn); return () => exits.delete(fn); },
-      emit(event) { for (const fn of events) fn(event); }, markReady() { this.ready = true; }, diagnostics() { return {}; }, respondUi() {},
+      emit(event) { for (const fn of events) fn(event); }, markReady() { this.ready = true; }, async turnInProgress() { return false; }, diagnostics() { return {}; }, respondUi() {},
       async send(command) {
         const data = command.type === 'get_available_models' ? { models: [{ provider: 'test', id: 'model' }] }
           : command.type === 'get_state' ? { model: spec.model, thinkingLevel: spec.thinking, sessionFile: spec.sessionFile }

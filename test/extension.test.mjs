@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile, appendFile, rm, symlink } from 'node:fs/prom
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { AgoraHttpError } from '../packages/protocol/dist/index.js';
-import { NoticeDelivery, persistedNotices } from '../packages/extension/dist/notifications.js';
+import { NoticeDelivery, noticeWakes, persistedNotices } from '../packages/extension/dist/notifications.js';
 import { checkToolPath, validatePolicy, verifyRuntime } from '../packages/extension/dist/permissions.js';
 
 async function fixture(t, { ephemeral = false, disk = true, queued = false } = {}) {
@@ -191,4 +191,62 @@ test('允许根、secret及其搜索祖先和symlink的路径检查', async t =>
   assert.match(await checkToolPath({ toolName: 'read', input: { path: join(link, 'host.key') } }, ctx, policy), /受保护/);
   assert.throws(() => verifyRuntime({ getActiveTools: () => [...policy.tools, 'bash'], getThinkingLevel: () => 'off' }, ctx, policy), /不符/);
   assert.throws(() => validatePolicy({ ...policy, protectedPaths: [] }), /无效/);
+});
+
+// 通知合并投递（docs/integration.md 的“通知”）：agent 忙时排队，空闲后一起投递，一批最多唤醒一次。
+const wakeNotice = (id, extra = {}) => ({ noticeId: `nt_${id}`, dedupeKey: `task:${id}:1:completed`, kind: 'task:completed',
+  payload: { taskId: `tk_${id}`, generation: 1, content: `任务${id}完成`, notify: 'wake', triggerTurn: true }, ...extra });
+function busyFixture(f) {
+  let idle = false;
+  f.ctx.isIdle = () => idle;
+  return value => { idle = value; };
+}
+
+test('agent 忙时通知留在队列，空闲后一起投递，只有最后一条唤醒', async t => {
+  const f = await fixture(t);
+  const setIdle = busyFixture(f);
+  await f.delivery.accept([wakeNotice('a')]);
+  await f.delivery.accept([wakeNotice('b'), { ...f.notice }]);
+  assert.equal(f.sends.length, 0, '忙时不写进会话');
+  setIdle(true);
+  await f.delivery.deliverQueued();
+  assert.deepEqual(f.sends.map(send => send.message.details.dedupeKey), ['task:a:1:completed', 'task:b:1:completed', f.notice.dedupeKey]);
+  assert.deepEqual(f.sends.map(send => send.options.triggerTurn), [false, false, true]);
+  await f.delivery.deliverQueued();
+  assert.equal(f.sends.length, 3, '队列已清空');
+});
+
+test('只有警告、静默或已处理的通知时不唤醒；警告带任务定位信息', async t => {
+  const f = await fixture(t);
+  const warning = { noticeId: 'nt_warn', dedupeKey: 'archive:as_1:missing:missing:main', kind: 'archive:warning',
+    payload: { agoraSessionId: 'as_1', taskId: 'tk_warn', generation: 2, archiveState: 'missing', summary: '会话存档缺失，请核对存储目录' } };
+  await f.delivery.accept([warning, f.notice, wakeNotice('done', { processed: true })]);
+  assert.equal(f.sends.length, 3);
+  assert.equal(f.sends.some(send => send.options.triggerTurn), false);
+  assert.match(f.sends[0].message.content, /任务：tk_warn；generation：2；.*状态：missing/);
+  assert.equal(noticeWakes(warning), false);
+  assert.equal(noticeWakes({ ...warning, payload: { ...warning.payload, triggerTurn: true } }), false, '警告带了 triggerTurn 也不单独唤醒');
+  assert.equal(noticeWakes(wakeNotice('x')), true);
+  assert.equal(noticeWakes(wakeNotice('x', { processed: true })), false, 'daemon 设了 triggerTurn，召集人已看到结果时也不唤醒');
+  assert.equal(noticeWakes(f.notice), false);
+});
+
+test('排队中的通知重新取到时用新内容：召集人已查到结果后不再唤醒', async t => {
+  const f = await fixture(t);
+  const setIdle = busyFixture(f);
+  await f.delivery.accept([wakeNotice('c')]);
+  await f.delivery.accept([wakeNotice('c', { processed: true })]);
+  setIdle(true);
+  await f.delivery.deliverQueued();
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.sends[0].options.triggerTurn, false);
+});
+
+test('跨页收取时先只入队，取完后一起投递，只唤醒一次', async t => {
+  const f = await fixture(t);
+  await f.delivery.accept([wakeNotice('p1')], { defer: true });
+  await f.delivery.accept([wakeNotice('p2')], { defer: true });
+  assert.equal(f.sends.length, 0, '空闲时也等取完再投递');
+  await f.delivery.deliverPending();
+  assert.deepEqual(f.sends.map(send => send.options.triggerTurn), [false, true]);
 });
