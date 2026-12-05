@@ -36,7 +36,7 @@ test('两个标签页同时提交子代理转给用户的同一提问：只有�
   const w = await createWorld(t, pane, { allowedErrors: [/status of 409/],
     childScript: { turns: [ask('plan', '选择方案甲还是乙？', ['甲', '乙'])], fallback: { segments: [{ type: 'text', text: '收到答复，继续执行' }] } } }); if (!w) return;
   await w.startDaemon(); await w.startPane();
-  const a = await w.device();
+  const a = await w.open();
   await byId(a.page, 'plugin-roots').filter({ hasText: 'pi-agora' }).waitFor();
   const task = await spawnTask(w, '需要用户决定的任务');
   const [request] = await until(async () => { const items = await openRequests(w); return items.length === 1 && items; }, 30_000);
@@ -71,7 +71,7 @@ test('两个标签页同时提交子代理转给用户的同一提问：只有�
 test('转给用户的提问出现在待处理区，用户在浏览器里提交后直接生效，没有确认框', { timeout: 150_000, skip }, async t => {
   const w = await createWorld(t, pane, { childScript: { turns: [ask('go', '是否继续部署？', ['继续', '暂停'])], fallback: { segments: [{ type: 'text', text: '收到答复，继续部署' }] } } }); if (!w) return;
   await w.startDaemon(); await w.startPane();
-  const { page } = await w.device();
+  const { page } = await w.open();
   await byId(page, 'plugin-roots').filter({ hasText: 'pi-agora' }).waitFor();
   const task = await spawnTask(w, '部署任务');
   const [request] = await until(async () => { const items = await openRequests(w); return items.length === 1 && items; }, 30_000);
@@ -99,7 +99,7 @@ test('转给用户的提问出现在待处理区，用户在浏览器里提交�
 test('超过单树封顶的增额由 agora CLI 直接生效，浏览器待处理区不出现任何表单', { timeout: 150_000, skip }, async t => {
   const w = await createWorld(t, pane, { childScript: { fallback: { segments: [{ type: 'text', text: '长时间运行' }, { type: 'hang' }] } } }); if (!w) return;
   await w.startDaemon(); await w.startPane();
-  const { page } = await w.device();
+  const { page } = await w.open();
   await byId(page, 'plugin-roots').filter({ hasText: 'pi-agora' }).waitFor();
   // 把默认预算调小，单树封顶随之变为 1,000 × 2 = 2,000。
   const lowered = await w.api.request('POST', '/v1/settings/taskLimitDefaults', { value: { maxTokens: 1_000 } });
@@ -155,7 +155,7 @@ test('子会话流式输出时浏览器断网再恢复：只显示一份与 daem
   const w = await createWorld(t, pane, { allowedErrors: [/net::ERR_INTERNET_DISCONNECTED/],
     childScript: { fallback: { segments: [{ type: 'text', chunks: [...reply].map(text => ({ text, delayMs: 80 })) }] } } }); if (!w) return;
   await w.startDaemon(); await w.startPane();
-  const { page, context } = await w.device();
+  const { page, context } = await w.open();
   await byId(page, 'plugin-roots').filter({ hasText: 'pi-agora' }).waitFor();
   const id = await spawnFromForm(w, page, '流式输出任务', '请慢慢输出');
   await page.waitForFunction(() => document.querySelector('[data-testid="plugin-session"] [data-testid="streaming"]')?.textContent.includes('断网验收'));
@@ -218,7 +218,7 @@ test('预算配置警告横幅：所有标签页可见、不能关闭，跨 pi-p
   // pi-pane 停止期间页面的请求连接被拒；旧 revision 的知悉返回 409。
   const w = await createWorld(t, pane, { allowedErrors: [/status of 50[234]/, /status of 409/, /net::ERR_CONNECTION_REFUSED/] }); if (!w) return;
   await w.startDaemon(); await w.startPane();
-  const { page, context } = await w.device();
+  const { page, context } = await w.open();
   await byId(page, 'plugin-roots').filter({ hasText: 'pi-agora' }).waitFor();
   const tabs = [page, await w.tab(context)];
   // 停止 daemon，在 config.json 中放宽预算后启动。
@@ -304,7 +304,7 @@ test('daemon 重启和变更流过期后，侧栏树 reset 并与 daemon 一致'
   const w = await createWorld(t, pane, { allowedErrors: [/status of 50[234]/, /net::ERR_INTERNET_DISCONNECTED/],
     childScript: { turns: [done, done, { segments: [{ type: 'text', text: '长时间运行' }, { type: 'hang' }] }], fallback: done } }); if (!w) return;
   await w.startDaemon(); await w.startPane();
-  const { page, context } = await w.device();
+  const { page, context } = await w.open();
   const finished = [];
   for (const title of ['已完成任务一', '已完成任务二']) {
     const task = await spawnTask(w, title); finished.push(task);
@@ -354,7 +354,7 @@ test('主会话派出的子任务：树、工具卡片链接、通知卡片、�
     mainScript: { turns: [mainSpawn('call-quick', '快速子任务'), say('已派出快速子任务'), say('收到完成通知'), mainSpawn('call-long', '长时间子任务'), say('已派出长时间子任务')], fallback: say('好的') },
     childScript: { turns: [say('快速完成'), { segments: [{ type: 'text', text: '长时间处理中' }, { type: 'hang' }] }], fallback: say('返工完成') } }); if (!w) return;
   await w.startDaemon(); await w.startPane();
-  const { page } = await w.device();
+  const { page } = await w.open();
   await byId(page, 'plugin-roots').filter({ hasText: 'pi-agora' }).waitFor();
 
   // 主会话经 agora_task 派出子任务，完成通知以 agora:notice 卡片注入主会话。
@@ -465,7 +465,7 @@ test('排队中的任务：没有运行进程时会话视图仍有停止入口�
   const w = await createWorld(t, pane, { childScript: { turns: [{ segments: [{ type: 'text', text: '占用唯一的运行名额' }, { type: 'hang' }] }], fallback: say('完成') } }); if (!w) return;
   // 只允许一个运行中的任务：第二个任务停在 created，界面显示为“等待中”，节点只声明 abort。
   await w.startDaemon({ maxConcurrentRuns: 1 }); await w.startPane();
-  const { page } = await w.device();
+  const { page } = await w.open();
   const busy = await spawnTask(w, '占用名额的任务');
   await until(async () => (await w.get(`/v1/tasks/${busy.taskId}`)).status === 'running', 30_000);
   const queued = await spawnTask(w, '排队中的任务');

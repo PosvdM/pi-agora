@@ -92,7 +92,7 @@ export async function createWorld(t, pane, options = {}) {
       return world.browser;
     },
     /** 新的浏览器上下文（独立的本地存储），打开即进入 pi-pane 主界面。 */
-    async device(opts = {}) {
+    async open(opts = {}) {
       await world.launch();
       const { context, page } = await pane.browser.open(world.browser, world.server, opts);
       world.contexts.push(context); world.track(page);
