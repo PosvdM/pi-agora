@@ -79,7 +79,7 @@ export interface RequestOrigin {
   receivedAt: string;
 }
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface SessionRef { source: string; id: string }   // 主会话：{ source: "pane", id: <piSessionId> }
 
 export type NodeStatus =
@@ -92,7 +92,7 @@ export interface StreamCursor {
   seq: number;     // 同一 epoch 内从 1 递增；0 表示该 epoch 还没有事件
 }
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface TreeNode {
   id: string;                  // 全局唯一，约定以来源为前缀，如 "agora:session:as_c21e"
   source: string;              // 提供该节点的插件 id；pi-pane 自己的节点为 "pane"
@@ -116,7 +116,7 @@ export interface TreeNode {
   originToolCall?: { sessionRef: SessionRef; toolCallId: string };         // 见“工具卡片链接”
 }
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface TreeSnapshotRequest {
   openNodeIds: string[];
   recentSince: string;         // 默认 7 天前
@@ -142,13 +142,13 @@ export type TreeChildrenPage =
       nextCursor?: string }
   | { reset: true; epoch: string };   // 请求的 epoch 已失效
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export type TreeChange =
   | { type: "upsert"; revision: number; node: TreeNode }
   | { type: "remove"; revision: number; id: string }      // tombstone
   | { type: "reset"; epoch: string };                     // 丢弃该来源的全部节点，重新取快照
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface SessionSnapshot {
   ref: SessionRef;
   cursor: StreamCursor;           // 快照对应的切点
@@ -199,7 +199,7 @@ export type InFlightBlock =
 /** 进程中断时没写完的内容，块类型与 InFlightBlock 相同 */
 export interface UnfinishedPartial { runId: string; at: string; blocks: InFlightBlock[] }
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface SessionStreamEvent {
   ref: SessionRef;
   cursor: StreamCursor;
@@ -217,7 +217,7 @@ export interface PaneStatusEvent {
   readonly?: boolean;
 }
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface SessionInput {
   text: string;
   images?: { mimeType: string; data: string }[];   // base64，按出现顺序
@@ -236,11 +236,11 @@ export type AbortResult =
   | { status: "nothingToStop" }
   | { status: "conflict"; controlRevision: number };
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface SessionSendRequest { idempotencyKey: string; origin: RequestOrigin; expectedRevision?: number }
 export interface SessionAbortRequest { clearQueue: boolean; origin: RequestOrigin; expectedRevision?: number }
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface CustomMessageRenderer {
   customType: string;              // 完全匹配，约定以插件 id 为前缀，如 "agora:notice"
   label: string;                   // 卡片标题
@@ -250,7 +250,7 @@ export interface CustomMessageRenderer {
   nodeIdPath?: string;             // details 中节点 id 的路径；有值时卡片可点击打开该节点
 }
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface PanelSpec {
   id: string;                          // 建议以插件 id 为前缀，如 "agora.board"
   source: string;
@@ -309,7 +309,7 @@ export interface StepItem {            // 有先后顺序的阶段，如会议�
   time?: string;
 }
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface ActionSpec {
   id: string;                    // 建议以插件 id 为前缀，如 "agora.task.stop"
   source: string;
@@ -342,7 +342,7 @@ export type ActionResult =
   | { status: "needsInput"; followUpForm: FormSpec } // 需要进一步填写
   | { status: "idempotencyConflict"; message: string }; // 同一 key、不同内容
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface FormSpec {
   id: string;
   source: string;
@@ -411,7 +411,7 @@ export type FormSubmitResult =
 
 export type FormRemovedReason = "handled" | "cancelled" | "expired" | "withdrawn";
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface PaneNotification {
   id: string;                    // 去重用，同 id 只显示一次
   source: string;
@@ -423,7 +423,7 @@ export interface PaneNotification {
   sticky?: boolean;              // true：需要用户手动关闭
 }
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface PaneBanner {
   id: string;                    // 在该插件内唯一；不同插件的同名 id 互不影响
   level: "info" | "warning" | "error";
