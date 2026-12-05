@@ -30,7 +30,7 @@ class Driver {
     const h = { spec, client, commands: [], identity: { pid: 99000 + this.handles.length, startTime: 'fake', runId: spec.runId, instanceId: spec.instanceId },
       exited: new Promise(resolve => { resolveExit = resolve; }),
       onEvent(fn) { listeners.add(fn); return () => listeners.delete(fn); }, onExit(fn) { exits.add(fn); return () => exits.delete(fn); },
-      emit(event) { for (const fn of listeners) fn(event); }, emitExit(exit) { for (const fn of exits) fn(exit); }, markReady() { this.ready = true; }, diagnostics() { return {}; }, respondUi() {},
+      emit(event) { for (const fn of listeners) fn(event); }, emitExit(exit) { for (const fn of exits) fn(exit); }, markReady() { this.ready = true; }, async turnInProgress() { return false; }, diagnostics() { return {}; }, respondUi() {},
       async send(cmd) {
         this.commands.push(cmd);
         if (cmd.type === 'abort') { this.onAbort?.(); this.emit({ type: 'agent_settled', aborted: true }); }

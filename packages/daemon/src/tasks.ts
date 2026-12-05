@@ -39,6 +39,8 @@ interface Runtime {
   archiveStopReason?: string;
   /** 收到 `agent_settled` 时还有未确认的唤醒类通知，结算推迟；保存那次事件，等通知确认或下一次 `agent_settled` 时重新结算。 */
   deferredSettle?: Record<string, unknown>;
+  /** 重新结算前问不到驱动有没有回合在进行时，稍后再问的定时器。 */
+  recheckTimer?: ReturnType<typeof setTimeout>;
   quota?: { resumeAt: string | null; reason: string };
   resolveReady(): void; rejectReady(error: Error): void; readyPromise: Promise<void>;
   handlePromise: Promise<DriverHandle>; resolveHandle(handle: DriverHandle): void;
@@ -53,6 +55,8 @@ export interface TaskOptions extends BudgetOptions {
   toolStallMinutes?: number; protectedPaths?: string[]; allowedRoots?: string[]; powershell?: boolean;
   defaultSkills?: Partial<Record<"explore" | "review" | "implement", string[]>>;
   quotaRecovery?: "notify" | "auto";
+  /** 推迟的结算重新核对时问不到回合状态，再问一次前等待的毫秒数；只供测试调整，不在配置文件里开放。 */
+  deferredSettleRetryMs?: number;
 }
 function data(response: RpcResponse): Record<string, unknown> {
   if (response.success !== true) throw new Error("pi 拒绝了控制命令");
@@ -256,7 +260,10 @@ export class TaskManager {
     }
   }
   private transition(...args: Parameters<Store["transition"]>): TaskRow {
-    const result = this.store.transition(...args);
+    return this.afterTransition(this.store.transition(...args));
+  }
+  /** 状态迁移提交后的推送、通知和存档核对。 */
+  private afterTransition(result: TaskRow): TaskRow {
     this.sessions.status(result.agora_session_id);
     if (TERMINAL.includes(result.status)) {
       this.notifyConvener(result);
@@ -475,14 +482,29 @@ export class TaskManager {
   noticeAcked(conn: Connection): void {
     if (conn.type !== "agent:child") return;
     const runtime = [...this.runtimes.values()].find(value => value.runId === conn.runId);
-    if (!runtime?.deferredSettle || runtime.stopped) return;
+    if (runtime) this.recheckDeferred(runtime);
+  }
+  /**
+   * 推迟的结算在没有回合进行时重新结算。问不到驱动时不能排除新回合正在进行，不按旧答复结算，稍后再问；
+   * 其间新回合的 `agent_settled` 照常结算。一直问不到时，驱动的心跳会判定进程或 RPC 故障并停止运行，
+   * 退出处理把任务转为 `interrupted` 并释放名额；任务不在 `running` 后不再重试。
+   */
+  private recheckDeferred(runtime: Runtime): void {
+    if (runtime.recheckTimer) { clearTimeout(runtime.recheckTimer); runtime.recheckTimer = undefined; }
+    if (!runtime.deferredSettle || runtime.stopped) return;
     void this.control(runtime.taskId, async () => {
       const event = runtime.deferredSettle;
-      if (!event || runtime.stopped) return;
-      try {
-        const state = data(await runtime.handle!.send({ type: "get_state" }, { timeoutMs: 10_000 }));
-        if (state.isStreaming === true) return;
-      } catch { /* 读不到状态时按结算路径处理，结果读取失败会转为 interrupted。 */ }
+      if (!event || runtime.stopped || this.store.task(runtime.taskId).status !== "running") return;
+      let active: boolean;
+      try { active = await runtime.handle!.turnInProgress(); }
+      catch {
+        if (runtime.deferredSettle === event && !runtime.stopped && !runtime.recheckTimer) {
+          runtime.recheckTimer = setTimeout(() => this.recheckDeferred(runtime), this.options.deferredSettleRetryMs ?? 5_000);
+          runtime.recheckTimer.unref();
+        }
+        return;
+      }
+      if (active || runtime.deferredSettle !== event || runtime.stopped) return;
       await this.settleOrInterrupt(runtime, event);
     }).catch(() => {});
   }
@@ -503,13 +525,21 @@ export class TaskManager {
     const last = data(await handle.send({ type: "get_last_assistant_text" }, { timeoutMs: 10_000 }));
     const usage = data(await handle.send({ type: "get_session_stats" }, { timeoutMs: 10_000 }));
     const lastError = runtime.assistantError;
-    const children = this.store.get("SELECT id FROM tasks WHERE parent_task_id=? AND status NOT IN ('completed','failed','stopped','interrupted') LIMIT 1", task.id);
-    const requests = this.store.get("SELECT id FROM requests WHERE task_id=? AND state IN ('open','escalated') LIMIT 1", task.id);
-    const status = event.aborted ? "interrupted" : lastError ? "failed" : requests ? "waiting_decision" : children ? "waiting_children" : "completed";
     const result = typeof last.text === "string" ? last.text : "";
     if (runtime.stopped || this.store.task(task.id).status === "budget_paused") return;
-    this.budgets.requireAvailable(this.store.task(task.id));
-    this.transition(task, status, result, runtime.runId, usage);
+    // 两次 RPC 期间下级可能已经完成并发来唤醒类通知（本任务仍占着名额，唤醒调度会跳过它）。
+    // 通知、下级和提问在提交结算的同一个事务里重新核对，还有待投递的唤醒类通知就继续推迟。
+    const settled = this.store.transaction(() => {
+      if (!event.aborted && this.pendingWake(task)) return undefined;
+      const children = this.store.get("SELECT id FROM tasks WHERE parent_task_id=? AND status NOT IN ('completed','failed','stopped','interrupted') LIMIT 1", task.id);
+      const requests = this.store.get("SELECT id FROM requests WHERE task_id=? AND state IN ('open','escalated') LIMIT 1", task.id);
+      const status = event.aborted ? "interrupted" : lastError ? "failed" : requests ? "waiting_decision" : children ? "waiting_children" : "completed";
+      this.budgets.requireAvailable(this.store.task(task.id));
+      return this.store.transition(task, status, result, runtime.runId, usage);
+    });
+    if (!settled) { runtime.deferredSettle = event; return; }
+    this.afterTransition(settled);
+    const status = settled.status;
     if (!["interrupted", "failed"].includes(status)) this.store.run("UPDATE tasks SET recovery_attempts=0 WHERE id=?", task.id);
     this.releaseSlot(runtime);
 

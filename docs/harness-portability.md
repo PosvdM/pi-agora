@@ -16,7 +16,7 @@
 
 | 位置 | pi 依赖 | 更换 Harness 时的工作 | 代价 |
 | --- | --- | --- | --- |
-| `harness/pi/driver.ts`：`DriverHandle/SessionDriver/RpcDriverHandle` | hostkit 的 `RpcCommand/RpcResponse/RpcEvent`、UI 请求与响应；RPC 命令白名单、`get_state` 心跳与会话身份比对、`verifyLaunch` 的 `get_commands` 命令来源核对（`runtime-checks.ts`）、`extension_error` 及工具事件诊断；`describe` 报告 pi 版本状态。 | 定义目标 Harness 的命令、就绪、事件、UI、停止和恢复合同；不能将现有 `SessionDriver` 视为中立协议。 | 中 |
+| `harness/pi/driver.ts`：`DriverHandle/SessionDriver/RpcDriverHandle` | hostkit 的 `RpcCommand/RpcResponse/RpcEvent`、UI 请求与响应；RPC 命令白名单、`get_state` 心跳与会话身份比对、`verifyLaunch` 的 `get_commands` 命令来源核对（`runtime-checks.ts`）、`turnInProgress` 读 `get_state` 的 `isStreaming`（推迟的结算据此判断有没有回合在进行，依赖 pi 在发出 RPC `agent_settled` 之后才启动延后回合）、`extension_error` 及工具事件诊断；`describe` 报告 pi 版本状态。 | 定义目标 Harness 的命令、就绪、事件、UI、停止和恢复合同；不能将现有 `SessionDriver` 视为中立协议。 | 中 |
 | `packages/daemon/src/tasks.ts`：`data/launch/settle/trackSteer` 及返工、恢复、停止流程 | 直接发 `get_available_models/get_state/prompt/steer/get_last_assistant_text/get_session_stats/clear_queue` 等；解析 `model`、`thinkingLevel`、`sessionFile/sessionId`、`agent_settled`、`queue_update`、`message_end`、`stopReason/errorMessage` 和被清队列内容。 | 将就绪核对、提示与返工、结果读取、队列追踪和 settled 状态整体改为中立能力，覆盖串行控制、去重和中断竞态。 | 高，仅记录 |
 
 ## 会话文件

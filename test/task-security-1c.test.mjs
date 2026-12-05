@@ -34,7 +34,7 @@ class Driver {
       identity: { pid: 88000 + this.handles.length, startTime: 'fake', runId: spec.runId, instanceId: spec.instanceId },
       exited: new Promise(resolve => { resolveExit = resolve; }),
       onEvent(fn) { events.add(fn); return () => events.delete(fn); }, onExit(fn) { exits.add(fn); return () => exits.delete(fn); },
-      emit(event) { for (const fn of events) fn(event); }, markReady() { this.ready = true; }, diagnostics() { return {}; }, respondUi() {},
+      emit(event) { for (const fn of events) fn(event); }, markReady() { this.ready = true; }, async turnInProgress() { return false; }, diagnostics() { return {}; }, respondUi() {},
       async send(command) {
         this.commands.push(command);
         if (this.barrier?.type === command.type) await this.barrier.promise;

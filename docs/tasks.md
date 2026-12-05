@@ -156,9 +156,9 @@ created ──► running ──► completed ───────────�
 **有待投递的唤醒类通知时推迟结算**（`packages/daemon/src/tasks.ts` 的 `settle`、`noticeAcked`）：扩展把忙时到达的通知留到 `agent_settled` 之后合并投递（见[投递](#投递)），而 pi 先发出 RPC `agent_settled`，再启动扩展以 `triggerTurn` 注入的新回合（依据：`_emitAgentSettled` 与 `_deferredSettledActions`）。daemon 收到受管子会话的 `agent_settled` 时，如果这个会话还有未确认的唤醒类通知，就不结算：任务保持 `running`，保留推理名额，不装空闲回收定时器。之后有两种情况：
 
 - 扩展启动了新回合：由新回合的 `agent_settled` 重新结算，结果是处理通知之后的答复。
-- 扩展只把通知写进会话、没有启动回合（例如它取到的是更早的副本）：子会话每确认一条通知，daemon 就用 RPC `get_state` 看 pi 是否有回合进行（`isStreaming`），没有就重新结算。
+- 扩展只把通知写进会话、没有启动回合（例如它取到的是更早的副本）：子会话每确认一条通知，daemon 就问驱动会话是否有回合在进行（`DriverHandle.turnInProgress`；pi 驱动读 RPC `get_state` 的 `isStreaming`），没有就重新结算。问不到（查询失败或超时）时不能排除新回合正在进行，不结算，5 秒后再问；其间新回合的 `agent_settled` 照常结算。一直问不到时，驱动心跳判定故障并停止运行，任务转为 `interrupted` 并释放名额。
 
-重新结算仍按同一规则，还有未确认的唤醒类通知就继续推迟。`aborted` 为真时不推迟。“唤醒类”与扩展的 `noticeWakes` 一致：未确认、未标 processed、`kind` 不以 `:warning` 结尾，并且带 `triggerTurn` 或不是 silent。daemon 重启时按同一条件决定要不要调度等待中的子任务（`WAKING_NOTICE`），只有警告类通知时不拉起。主会话不由 daemon 结算，不受影响。
+重新结算仍按同一规则，还有未确认的唤醒类通知就继续推迟。结算要先用两次 RPC 读最后的答复和用量，这期间下级可能完成并发来唤醒类通知（任务仍占着名额，唤醒调度会跳过它）；所以未确认的唤醒类通知、未结束的下级和未答复的提问在提交状态迁移的同一个数据库事务里重新核对。`aborted` 为真时不推迟。“唤醒类”与扩展的 `noticeWakes` 一致：未确认、未标 processed、`kind` 不以 `:warning` 结尾，并且带 `triggerTurn` 或不是 silent。daemon 重启时按同一条件决定要不要调度等待中的子任务（`WAKING_NOTICE`），只有警告类通知时不拉起。主会话不由 daemon 结算，不受影响。
 
 所有状态迁移都经过该任务的串行控制队列，并带 `expectedGeneration`、`expectedRevision` 做条件更新（见 [architecture.md](architecture.md#控制队列与并发)）。停止进行中时，通知投递和 board 投递不会唤醒该会话。
 

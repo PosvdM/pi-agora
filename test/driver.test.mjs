@@ -110,11 +110,13 @@ test("真实 pi：shell 与脱离进程组的孙进程都退出，独立核对�
   const handle = await s.start();
   let identities = [];
   try {
+    assert.equal(await handle.turnInProgress(), false);
     await handle.send({ type: "prompt", message: "运行受控 shell 树" });
     identities = await until(() => { const rows = records(oracle); return rows.length >= 2 ? rows : undefined; }, 20_000);
     // 让快照模式至少经历两个采样周期；独立 oracle 不参与驱动的清理算法。
     await delay(200);
     assert.equal((await handle.send({ type: "get_state" })).data.isStreaming, true);
+    assert.equal(await handle.turnInProgress(), true);
     const report = await handle.stop(FAST_STOP);
     const stopReturnedAt = new Date().toISOString();
     const returnedClock = performance.now();

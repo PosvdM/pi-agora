@@ -43,9 +43,13 @@ class Driver {
         if (cmd.type === 'abort') queueMicrotask(() => this.emit({ type: 'agent_settled', aborted: true }));
         if (cmd.type === 'clear_queue') return { success: true, data: { steering: this.commands.filter(c => c.type === 'steer').map(c => c.message) } };
         const data = cmd.type === 'get_available_models' ? { models: [{ provider: 'test', id: 'model' }] }
-          : cmd.type === 'get_state' ? { model: { provider: 'test', id: 'model' }, thinkingLevel: spec.thinking, sessionFile: spec.sessionFile, ...this.state }
+          : cmd.type === 'get_state' ? { model: { provider: 'test', id: 'model' }, thinkingLevel: spec.thinking, sessionFile: spec.sessionFile }
           : cmd.type === 'get_last_assistant_text' ? { text: this.result } : {};
         return { success: true, data };
+      },
+      async turnInProgress() {
+        if (this.turnCheckFailure) throw new Error('受控状态查询失败');
+        return this.turn === true;
       },
       async fatal() {
         const response = await fetch(spec.env.AGORA_URL + `/v1/runs/${spec.runId}/fatal`, { method: 'POST',
@@ -181,12 +185,56 @@ test('推迟的结算：通知确认时 pi 没有回合进行就重新结算，�
   assert.equal(f.daemon.store.task(parent.taskId).status, 'running');
   const ack = item => p.client.request('POST', '/v1/inbox/ack', { noticeId: item.noticeId, entryId: `entry-${item.noticeId}`, persisted: true });
   // 新回合进行中确认的通知不触发结算。
-  p.state = { isStreaming: true }; await ack(taken[0]); await f.daemon.tasks.flush();
+  p.turn = true; await ack(taken[0]); await f.daemon.tasks.flush();
   assert.equal(f.daemon.store.task(parent.taskId).status, 'running');
   // 扩展只把另一条通知写进会话、没有启动回合：确认后按当前答复结算，不会一直占着名额。
-  p.state = { isStreaming: false }; p.result = '最终答复'; await ack(taken[1]); await f.daemon.tasks.flush();
+  p.turn = false; p.result = '最终答复'; await ack(taken[1]); await f.daemon.tasks.flush();
   assert.equal(f.daemon.store.task(parent.taskId).status, 'completed');
   assert.equal((await main.request('GET', `/v1/tasks/${parent.taskId}/result`)).resultText, '最终答复');
+  assert.equal(f.daemon.tasks.activeCount(), 0);
+});
+
+test('推迟的结算：通知确认时问不到回合状态就不按旧答复结算，稍后再问，问到没有回合再结算', async t => {
+  const f = await setup(t, { maxConcurrentRuns: 2, deferredSettleRetryMs: 20 }), main = await f.main(), parent = await f.spawn(main), p = await f.handle(parent);
+  const child = await f.spawn(p.client, { notify: 'wake' });
+  await f.settled(child, '下级完成');
+  const taken = (await p.client.request('GET', '/v1/inbox')).items.filter(item => item.payload.taskId === child.taskId);
+  assert.equal(taken.length, 1);
+  p.result = '旧答复'; p.emit({ type: 'agent_settled', aborted: false }); await f.daemon.tasks.flush();
+  assert.equal(f.daemon.store.task(parent.taskId).status, 'running');
+  // 确认后新回合可能已经在运行，状态查询失败时不能按旧答复结算。
+  p.turnCheckFailure = true;
+  await p.client.request('POST', '/v1/inbox/ack', { noticeId: taken[0].noticeId, entryId: `entry-${taken[0].noticeId}`, persisted: true });
+  await f.daemon.tasks.flush(); await delay(100); await f.daemon.tasks.flush();
+  assert.equal(f.daemon.store.task(parent.taskId).status, 'running', '状态查询失败时不能按旧答复结算');
+  assert.equal(f.daemon.tasks.activeCount(), 1);
+  // 查询恢复后，重试看到没有回合进行，按当前答复结算并释放名额。
+  p.turnCheckFailure = false; p.result = '处理下级结果后的答复';
+  await until(() => f.daemon.store.task(parent.taskId).status === 'completed');
+  await f.daemon.tasks.flush();
+  assert.equal((await main.request('GET', `/v1/tasks/${parent.taskId}/result`)).resultText, '处理下级结果后的答复');
+  assert.equal(f.daemon.tasks.activeCount(), 0);
+});
+
+test('受管父任务结算读取答复期间最后一个下级完成：不按旧答复结算，等处理通知的新回合', async t => {
+  const f = await setup(t, { maxConcurrentRuns: 2 }), main = await f.main(), parent = await f.spawn(main), p = await f.handle(parent);
+  const child = await f.spawn(p.client, { notify: 'wake' }), c = await f.handle(child);
+  // 父任务结算时收件箱为空，卡在读取答复的 RPC 上。
+  let release; p.barrier = { type: 'get_last_assistant_text', promise: new Promise(r => { release = r; }) };
+  p.result = '旧答复'; p.emit({ type: 'agent_settled', aborted: false });
+  await until(() => p.commands.some(cmd => cmd.type === 'get_last_assistant_text'));
+  // 这时下级完成：父任务仍占着名额，唤醒调度跳过它。
+  c.result = '下级完成'; f.ackAll(c); c.emit({ type: 'agent_settled', aborted: false });
+  await until(() => f.daemon.store.task(child.taskId).status === 'completed');
+  release(); p.barrier = undefined; await f.daemon.tasks.flush();
+  assert.equal(f.daemon.store.task(parent.taskId).status, 'running', '不能按旧答复结算');
+  assert.equal(f.daemon.tasks.activeCount(), 1, '等待新回合时保留推理名额');
+  // 扩展取到通知、启动新回合并确认，新回合结束时再发 agent_settled。
+  const inbox = (await p.client.request('GET', '/v1/inbox')).items.filter(item => item.payload.taskId === child.taskId);
+  assert.deepEqual(inbox.map(item => item.kind), ['task:completed']);
+  p.result = '处理下级结果后的答复'; f.ackAll(p); p.emit({ type: 'agent_settled', aborted: false }); await f.daemon.tasks.flush();
+  assert.equal(f.daemon.store.task(parent.taskId).status, 'completed');
+  assert.equal((await main.request('GET', `/v1/tasks/${parent.taskId}/result`)).resultText, '处理下级结果后的答复');
   assert.equal(f.daemon.tasks.activeCount(), 0);
 });
 

@@ -97,6 +97,11 @@ export interface DriverHandle {
    * 返回这次核对取得的 RPC 状态和其中核对过的会话 ID；之后的心跳以这个会话 ID 为基准，调用方入库的也必须是它。
    */
   verifyLaunch?(): Promise<{ state: Record<string, unknown>; sessionId: string }>;
+  /**
+   * 查询时会话是否有回合在进行（包括 Harness 在上一次 settled 之后启动的延后回合）。
+   * 读不到状态时抛错；调用方不能把失败当作没有回合。
+   */
+  turnInProgress(): Promise<boolean>;
   markReady(): void;
   diagnostics(): DriverDiagnostics;
   stop(opts?: StopOptions): Promise<StopReport>;
@@ -480,6 +485,13 @@ class RpcDriverHandle implements DriverHandle {
     const sessionProblem = rpcFailure(state) ?? this.sessionProblem(state.data);
     if (sessionProblem) throw failure("EAGORA_RUNTIME_CHECK", sessionProblem, "runtime_check");
     return { state: record(state.data), sessionId: this.sessionId! };
+  }
+  /** pi 用 RPC `get_state` 的 `isStreaming` 报告查询时是否有回合在进行。 */
+  async turnInProgress(): Promise<boolean> {
+    const response = await this.send({ type: "get_state" }, { timeoutMs: 10_000 });
+    const failed = rpcFailure(response);
+    if (failed) throw new Error(failed);
+    return record(response.data).isStreaming === true;
   }
   /** R2：命令只能来自本次用 `-e` 加载的扩展和本次传入的 skill。拉起时和每次心跳都核对，发现运行中才注册的命令。 */
   private async commandProblem(timeoutMs: number): Promise<string | undefined> {
