@@ -135,7 +135,7 @@ test('v7 索引 DDL 失败回滚 v5→v6→v7 整个事务', async t => {
   assert.equal((await backups(home)).length, 1);
 });
 
-test('archive 只读打开当前版本数据库且不改库，拒绝未知更高版本', { todo: '源码问题：packages/archive/src/reader.ts 的 openArchive 只接受 schema v4–v7，不接受 v8' }, async t => {
+test('archive 只读打开当前版本数据库且不改库，拒绝未知更高版本', async t => {
   const home = await mkdtemp(join(tmpdir(), 'agora-archive-schema-s2-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   const store = await openStore(home);

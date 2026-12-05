@@ -101,10 +101,10 @@ test("在线删除通过认证连接发起；离线删除只调用维护入口",
   assert.equal(h.opened, 0);
   assert.equal(await h.run(["archive", "delete", "../escape", "--offline"]), 1);
 });
-test("archive delete 不接受 --timeout", { todo: "源码问题：--timeout 是全局选项，archive delete 仍接受且忽略" }, async () => {
+test("archive delete 不再接受等待确认的 --wait 选项，不调用 daemon", async () => {
   const h = harness();
   h.client.request = async (...args) => { h.calls.push(args); return args[0] === "POST" ? { deleted: true, archiveState: "missing" } : { alerts: [] }; };
-  assert.equal(await h.run(["archive", "delete", "as_one", "--timeout", "8"]), 1);
+  assert.equal(await h.run(["archive", "delete", "as_one", "--wait"]), 1);
   assert.equal(h.calls.some(call => call[1] === "/v1/sessions/as_one/archive/delete"), false);
 });
 test("ls --tree 保留分页及循环节点；未知用量不补零", async () => {
@@ -374,7 +374,7 @@ for (const version of [4, 5]) test(`离线删除真实 v${version} 旧库不依�
     assert.deepEqual(f.db.prepare("PRAGMA table_info(agora_sessions)").all().map(row => row.name), columns);
   } finally { await f.cleanup(); }
 });
-for (const version of [6, 7]) test(`离线删除真实迁移的 v${version} 库，写入归档诊断字段，不迁移数据库`, async () => {
+for (const version of [6, 7, 8]) test(`离线删除真实迁移的 v${version} 库，写入归档诊断字段，不迁移数据库`, async () => {
   const f = await maintenanceFixture(version, true);
   try {
     await releasedWriter(f.file);
@@ -389,12 +389,12 @@ for (const version of [6, 7]) test(`离线删除真实迁移的 v${version} 库�
 test("离线删除拒绝未知的更高 schema 版本，不删除文件也不改库", async () => {
   const f = await maintenanceFixture(7, true);
   try {
-    f.db.exec("UPDATE schema_version SET version=8");
+    f.db.exec("UPDATE schema_version SET version=9");
     await releasedWriter(f.file);
     await assert.rejects(deleteArchiveOffline({ home: f.home, sessionId: f.id }), /维护接口核对/);
     await access(f.file);
     assert.equal(f.db.prepare("SELECT archive_state FROM agora_sessions").get().archive_state, "ok");
-    assert.equal(f.db.prepare("SELECT version FROM schema_version").get().version, 8);
+    assert.equal(f.db.prepare("SELECT version FROM schema_version").get().version, 9);
   } finally { await f.cleanup(); }
 });
 test("离线删除持有两类锁、保留元数据并发布 upsert", async () => {
