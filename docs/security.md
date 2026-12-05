@@ -95,11 +95,13 @@ daemon 拉起协作会话时生成一次性 launch ticket，经环境变量 `AGO
 
 协作会话加载的扩展与同一 cwd 下普通 pi 主会话一致，再去掉排除名单里的项。用户的模型常由扩展提供（如 `pi-endpoints` 注册 provider），不加载它们子代理就找不到模型。
 
-- pi 以 `-ne` 关闭自己的扩展发现，扩展全部用 `-e` 显式传入。每次拉起前，驱动在短命子进程（`packages/daemon/src/harness/pi/extension-set-worker.ts`）里调用 pi 自己的 `SettingsManager` 和 `DefaultPackageManager`，按用户 agent 目录的 `settings.json`（`extensions`、`packages`，含包内过滤）和 agent 目录下自动发现的扩展得出集合。子进程的环境与将要拉起的 pi 相同，但去掉启动凭证和 daemon 地址，另加 `PI_OFFLINE=1`。
-- 项目不受信任，与子进程的 `--no-approve` 一致：项目级 settings 的扩展和包、`.pi/extensions` 不加载。pi 内置扩展不加载。缺失的包跳过，不安装。
-- 解析失败或超过 15 秒时拒绝拉起，错误码 `EAGORA_EXTENSION_SET`，`refusal: "environment"`，不退回到只加载 agora。
+- pi 以 `-ne` 关闭自己的扩展发现，扩展全部用 `-e` 显式传入。每次拉起前，驱动在短命子进程（`packages/daemon/src/harness/pi/extension-set-worker.ts`）里调用 pi 自己的 `SettingsManager` 和 `DefaultPackageManager`，按用户 agent 目录的 `settings.json`（`extensions`、`packages`，含包内过滤）和 agent 目录下自动发现的扩展得出集合。子进程的环境与将要拉起的 pi 相同，只去掉启动凭证和 daemon 地址，因此两边对 `PI_OFFLINE` 等环境变量的看法一致。
+- 项目不受信任，与子进程的 `--no-approve` 一致：项目级 settings 的扩展和包、`.pi/extensions` 不加载。pi 内置扩展不加载。
+- 用户设置里有未安装或版本不符的包时拒绝拉起，排除名单里的包也一样。pi 在应用 `-ne` 之前就解析用户设置里的全部包，并安装缺失的包，拉起子进程就会联网安装。解析子进程在 pi 安装前的 `onMissing` 回调里记下这些包并回答 `skip`，自己不安装。环境里有 `PI_OFFLINE` 时 pi 不调用 `onMissing`，子进程同样不安装，这时缺失的包不报告，按未加载处理。
+- 用户设置读取或解析出错时拒绝拉起。pi 的 `SettingsManager` 遇到这类错误会记下错误、按空设置继续，解析子进程用 `drainErrors()` 检查，不按空设置解析。
+- 以上情况以及解析子进程失败、超过 15 秒时，错误码都是 `EAGORA_EXTENSION_SET`，`refusal: "environment"`，不退回到只加载 agora。
 - daemon 配置 `excludedExtensions` 列出的扩展不加载，格式见 [development.md](development.md#启动与配置)。默认排除 `npm:pi-web-ui`：它只注册 `/webui` 命令，调用时在工作目录写 `.pi-web`、起本机网页服务并打开浏览器，对子代理没有用处。
-- agora 扩展由 daemon 指定，是第一个 `-e`，只加载一份。用户集合里真实路径与它相同的扩展跳过；所在包的 `package.json` 名为 `@pi-agora/extension` 的扩展是另一份 agora（例如用户全局加载了另一个版本的检出），同样跳过，只用 daemon 指定的那一份，并在退出诊断的 `warnings` 里记一条。退出诊断的 `extensions` 字段列出本次加载和被排除的扩展。运行时另有核对，见[运行时核对](#运行时核对)。
+- agora 扩展由 daemon 指定，是第一个 `-e`，只加载一份。用户集合里真实路径与它相同的扩展跳过；从扩展文件的真实路径所在目录向上找到的最近的 `package.json` 名为 `@pi-agora/extension` 时，这个扩展是另一份 agora（例如用户全局加载了另一个版本的检出，经符号链接引用也能识别），同样跳过，只用 daemon 指定的那一份，并在退出诊断的 `warnings` 里记一条。退出诊断的 `extensions` 字段列出本次加载和被排除的扩展。运行时另有核对，见[运行时核对](#运行时核对)。
 - 子代理加载的用户扩展视为可信代码，与主会话相同；agora 的工具白名单和 tool_call 拦截约束的是模型的工具调用，不约束扩展本身。其他扩展注册的工具不在 `--tools` 白名单里，模型调用不到。
 
 #### 启动凭证的暴露范围

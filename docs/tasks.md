@@ -224,8 +224,12 @@ pi 的 `queue_update` 事件只给出排队消息的文本（依据：`docs/json
   ```
 
   依据：`dist/core/extensions/types.d.ts` 的 `sendMessage`（`triggerTurn`、`deliverAs: "steer" | "followUp" | "nextTurn"`）；自定义消息在下一次模型请求前转成用户角色文本（`docs/message-types.md` 的 CustomMessage）。
-- **合并投递**（`packages/extension/src/notifications.ts`）：主代理忙（`ctx.isIdle()` 为 `false`）时，新通知留在扩展自己的队列里，按 `dedupeKey` 保存，同一通知再次取到时换成新内容；不写进 pi 的跟进队列。`agent_settled` 时扩展先收取一次收件箱，再把队列里的通知一起注入。同一次注入的多条通知只有最后一条带 `triggerTurn`，批内有任何一条需要唤醒时为 `true`，所以一批最多唤醒一次。主代理空闲时收到的通知立即按同样的规则注入。
-- **是否唤醒**（`noticeWakes`）：收件箱报 `processed: true` 的通知（召集人已用 status 或 result 看到结果，见 [integration.md](integration.md#端点)）不唤醒；其余带 `triggerTurn: true` 的唤醒；`kind` 以 `:warning` 结尾的通知（如 `archive:warning`）不单独唤醒，随下一次投递或下一轮进入上下文；其余按任务的 `notify`。`notify: wake | silent` 的语义不变。
+- **合并投递**（`packages/extension/src/notifications.ts`）：主代理忙（`ctx.isIdle()` 为 `false`）时，新通知留在扩展自己的队列里，按 `dedupeKey` 保存，同一通知再次取到时换成新内容；不写进 pi 的跟进队列。`agent_settled` 时扩展先收取一次收件箱，再把队列里的通知一起注入。一次收取会连续拉取到空页（每页最多 200 条），各页用 `accept(items, { defer: true })` 只放进队列，取完后由 `deliverPending()` 作为一批注入，积压跨页时也只唤醒一次。同一次注入的多条通知只有最后一条带 `triggerTurn`，批内有任何一条需要唤醒时为 `true`，所以一批最多唤醒一次。主代理空闲时收到的通知在这次收取结束时按同样的规则注入。后台长轮询和 `agent_settled` 的收取同时进行、积压又超过一页时，仍可能分成两批。
+- **是否唤醒**（`noticeWakes`，按顺序判断）：
+  1. 收件箱报 `processed: true` 的通知不唤醒。只有任务的直接召集人用 status 或 result 看到某一代的终态（含 `stopped`）时，这一代的通知才标为已处理，见 [integration.md](integration.md#端点)。
+  2. `kind` 以 `:warning` 结尾的通知（如 `archive:warning`）不单独唤醒，带了 `triggerTurn: true` 也一样，随下一次投递或下一轮进入上下文。daemon 的 `notifyConvener` 给终态通知设 `triggerTurn` 时也跳过警告类通知。
+  3. 其余带 `triggerTurn: true` 的唤醒。
+  4. 其余按任务的 `notify`。`notify: wake | silent` 的语义不变。
 - **确认归属**：待确认集合只接纳当前鉴权 inbox 返回的 noticeId / dedupeKey，不把会话文件中的历史通知直接视为本 principal 的通知。fork 继承的父会话通知只作历史展示，不能由新 principal 确认；服务端仍严格核对接收方。单条通知永久失效（404 / 410）从本地待确认集合移除，不阻断后续 inbox 收取。
 - **确认以会话文件为准**：扩展看到 `message_end` 时**不确认**，因为 pi 先把 `message_end` 发给扩展，再写入会话文件（依据：`dist/core/agent-session.js:760–779`），这期间进程退出会丢失这条消息。`getEntries()` 里出现也**不够**：新会话在出现第一条 user 或 assistant 消息之前，条目只在内存里，会话文件还不存在（依据：`dist/core/session-manager.js` 的 `_persist`、`_hasConversation`）。所以扩展在 `turn_end`、`agent_settled` 和每次拉取时：
   1. 在 `getEntries()` 里找到带该 `dedupeKey` 的条目，取得 entryId；

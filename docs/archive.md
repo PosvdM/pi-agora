@@ -121,7 +121,7 @@ daemon 从 RPC 事件流里收到 `message_update` 增量（依据：`docs/json.
 | `suspect` | 条数不足、最后一条消息找不到、或前缀被改动 |
 | `missing` | 会话文件不存在 |
 
-`suspect` 和 `missing` 会给召集人和用户发 `archive:warning` 通知，会话属于任务时 payload 带 `taskId` 和任务当前的 `generation`。会话没有 pi 会话 ID（`agora_sessions.pi_session_id` 为空，没有一次运行通过就绪核对）时，会话文件本来就可能不存在，`missing` 不发通知。
+`suspect` 和 `missing` 会给召集人和用户发 `archive:warning` 通知，会话属于任务时 payload 带 `taskId`，以及使用这个会话的最后一代的 `generation`（取自 `task_generations`，查不到时不带）。`recover` 的 `reopen`、`replace` 让新一代换用新会话，历史会话的警告指向用过它的旧一代，不指向任务当前的一代。会话没有 pi 会话 ID（`agora_sessions.pi_session_id` 为空，没有一次运行通过就绪核对）时，会话文件本来就可能不存在，`missing` 不发通知。
 
 ## 保留策略
 
