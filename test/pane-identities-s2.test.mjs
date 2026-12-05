@@ -12,9 +12,16 @@ const FILE_BYTES = 32 * 1024 * 1024;
 const RESULT_BYTES = 64 * 1024;
 const fingerprint = createHash("sha256").update('{"a":1}').digest("hex");
 const row = (key, at = Date.now(), result = { status: "accepted" }) => ({ key, fingerprint, at, ...(result === undefined ? {} : { result }) });
+// t.after 按注册顺序执行；插件要先停用、不再写数据目录，再删除目录，所以清理按后进先出执行。
+const cleanups = new WeakMap();
+function defer(t, fn) {
+  let list = cleanups.get(t);
+  if (!list) { list = []; cleanups.set(t, list); t.after(async () => { for (const cleanup of list.reverse()) await cleanup(); }); }
+  list.push(fn);
+}
 async function directory(t) {
   const value = await mkdtemp(path.join(tmpdir(), "agora-pane-id-limit-"));
-  t.after(() => rm(value, { recursive: true, force: true }));
+  defer(t, () => rm(value, { recursive: true, force: true }));
   return value;
 }
 async function seed(t, rows) {
@@ -252,7 +259,7 @@ async function pluginFixture(t, dir, handler = () => undefined) {
   };
   const plugin = createPlugin({ connect: async () => api, retryMs: 600_000 });
   await plugin.activate(context);
-  t.after(() => plugin.deactivate());
+  defer(t, () => plugin.deactivate());
   return { plugin, calls };
 }
 
