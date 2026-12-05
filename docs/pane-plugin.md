@@ -75,12 +75,12 @@ HTTP JSON 响应最多 8 MiB，单个 SSE 事件最多 4 MiB。树变更映射�
 | `pane-api-vendor.test.mjs` | 固定协议副本的来源与哈希 |
 | `pane-transport-s2.test.mjs` | 相对端点、协议与幂等头、受控重试、分片 SSE 与取消 |
 | `pane-views-s2.test.mjs`、`pane-cursor-s2.test.mjs`、`pane-history-race-s2.test.mjs`、`tree-projection-s2.test.mjs` | 树水位、同一变更多帧的修订号及断在两帧之间的续订、用户任务根数目跨续订与空窗的维护、多个订阅在同一修订号收到同一帧、较晚完成的旧快照不覆盖已计入的集合、被排除出计数的热节点仍出现在分页里（数目与分页游标）、串行映射、结构迁移重建、跨周期分页、跨来源子节点数及其与快照切点的一致、会话流、composer/abort 及停止入口去重、历史只读及会话重开竞态、条件停止、任务用量和保活 |
-| `pane-actions-s2.test.mjs`、`pane-action-store-s2.test.mjs`、`pane-action-daemon-s2.test.mjs` | 六个任务动作、动态表单、显式签名接管、分步换人、pending 查询、跨重启固定请求、损坏和容量拒绝；真实 daemon 路径、创建目录及重复查询只执行一次 |
+| `pane-actions-s2.test.mjs`、`pane-action-store-s2.test.mjs`、`pane-action-daemon-s2.test.mjs` | 六个任务动作、动态表单、显式接管、分步换人、pending 查询、跨重启固定请求、损坏和容量拒绝；真实 daemon 路径、创建目录及重复查询只执行一次 |
 | `pane-forms-s2.test.mjs`、`pane-form-cache-s2.test.mjs`、`pane-form-states-s2.test.mjs` | 表单排序、标题前缀、并发提交、取消、旧 revision、任务重开后提问以新 revision 和新节点推送、结果未知、读取进行中的再次请求、跨插件重启的离线保留、容量、写入故障和停用竞态 |
-| `pane-security-s2.test.mjs`、`pane-security-daemon-s2.test.mjs`、`pane-takeover-s2.test.mjs`、`pane-takeover-action-s2.test.mjs` | 用户拒绝/超时/缺少设备、去重确认、设备自签、旧警告 revision 和持久横幅；真实 HTTP 与 P-256 签名、双标签答复、接管后权限/父链/预算和事务 marker |
+| `pane-security-s2.test.mjs`、`pane-security-daemon-s2.test.mjs`、`pane-takeover-s2.test.mjs`、`pane-takeover-action-s2.test.mjs` | 预算配置警告横幅的持久化与权威清除、旧版本其他安全横幅的清除、旧 revision 的知悉被拒；真实 HTTP 下 `host:pane` 直接接管、双标签答复、接管后权限/父链/预算和事务 marker |
 | `pane-identities-s2.test.mjs` | 跨重启完整调用身份、最终结果与并发登记 |
 | `pane-offline-s2.test.mjs`、`pane-archive-real-s2.test.mjs`、`schema-s2.test.mjs` | 离线热树与中立父关系、跨来源子节点数、分页、只读内容、缺失文件、扫描上限与取消 |
 | `pane-plugin-s2.test.mjs` | 生命周期、通知展示后确认、离线恢复、读取失败时的连接检查（5xx、凭证失效的 401）、停用竞态、重启幂等和无效安全状态保留 |
-| `pane-browser-m3.test.mjs` | pi-pane 浏览器联调：真实 daemon、真实 pi 与假 provider、同进程的 pi-pane 服务端和本插件、真实 Chrome。覆盖子会话流式输出时断网再恢复后与 daemon 记录逐字一致；两个标签页同时答复同一提问只生效一次；确认被拒、超时和没有可接收确认的浏览器时 daemon 不执行；首台设备自签、新设备待批准、两台浏览器同时首次配对只有一台成功、离线重置后的单次 TOFU；三类安全横幅在所有标签页显示、不能关闭，跨 pi-pane 重启、daemon 重启、插件停用和加载失败保留，按规则消失，旧 revision 的知悉被拒；接管后打开的会话开放输入框、返工和停止；排队中的任务有停止入口并能停止；daemon 重启及变更流过期后侧栏与 daemon 一致；主会话下的子任务、工具卡片与通知卡片链接、唯一停止入口、用户任务根和主会话下的冷历史（主会话列不出时计入“未归属”）和显示名称 |
+| `pane-browser-m3.test.mjs` | pi-pane 浏览器联调：真实 daemon、真实 pi 与假 provider、同进程的 pi-pane 服务端和本插件、真实 Chrome。覆盖子会话流式输出时断网再恢复后与 daemon 记录逐字一致；两个标签页同时答复同一提问只生效一次；转给用户的提问在待处理区提交后直接生效；超过单树封顶的增额由 CLI 直接生效、浏览器不出现表单；预算配置警告横幅在所有标签页显示、不能关闭，跨 pi-pane 重启、daemon 重启、插件停用和加载失败保留，按规则消失，旧 revision 的知悉被拒；接管后打开的会话开放输入框、返工和停止；排队中的任务有停止入口并能停止；daemon 重启及变更流过期后侧栏与 daemon 一致；主会话下的子任务、工具卡片与通知卡片链接、唯一停止入口、用户任务根和主会话下的冷历史（主会话列不出时计入“未归属”）和显示名称 |
 
-除 `pane-browser-m3.test.mjs` 外，这些测试在 agora 侧使用模拟主机，其中安全和接管测试通过真实 daemon HTTP 及 P-256 签名验证后台协议。浏览器中的流式恢复、多标签页交互、设备密钥与签名、横幅跨宿主重启及插件不可用提示由 `pane-browser-m3.test.mjs` 验收，运行方式见 [development.md](development.md#pane-浏览器联调)。
+除 `pane-browser-m3.test.mjs` 外，这些测试在 agora 侧使用模拟主机，其中安全和接管测试通过真实 daemon HTTP 验证后台协议。浏览器中的流式恢复、多标签页交互、横幅跨宿主重启及插件不可用提示由 `pane-browser-m3.test.mjs` 验收，运行方式见 [development.md](development.md#pane-浏览器联调)。

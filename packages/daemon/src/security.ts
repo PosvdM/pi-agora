@@ -75,7 +75,7 @@ export class Security {
   private put(key: string, value: unknown): void {
     this.store.run("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, jcs(value));
   }
-  /** 调用方须持有 daemon 独占锁；文件来源逐字段比较，避免覆盖在线签名配置。 */
+  /** 调用方须持有 daemon 独占锁；文件来源逐字段比较，避免覆盖在线修改的配置。 */
   importBudgetConfig(options: BudgetOptions): void {
     const groups = ["taskLimitDefaults", "agentLimitCap"] as const;
     for (const group of groups) {

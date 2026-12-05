@@ -492,7 +492,7 @@ export class TaskManager {
       for (const row of subtree) {
         const latest = this.store.task(row.id);
         if (TERMINAL.includes(latest.status) || latest.status === 'budget_paused') continue;
-        // 暂停与签名调用方共用事务，数据库门禁先于异步进程控制生效。
+        // 暂停与外层调用方共用事务，数据库门禁先于异步进程控制生效。
         const event = this.budgets.atomic(() => {
           this.store.run("UPDATE tasks SET status='budget_paused',revision=revision+1,status_detail=NULL,updated_at=? WHERE id=?", now(), row.id);
           this.store.run("UPDATE agora_sessions SET status='budget_paused',revision=revision+1 WHERE id=?", row.agora_session_id);
