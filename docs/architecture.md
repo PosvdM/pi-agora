@@ -126,20 +126,20 @@ node <pi>/dist/bundle/cli.js --mode rpc
   --session <AGORA_HOME>/sessions/<agoraSessionId>/session.jsonl   # 首次启动和重新拉起都用同一路径
   --model <provider/id> --thinking <level>
   --tools <按档位的白名单>
-  -ne --no-mcp -e <agora 扩展路径>  # 1b 生产基线不加载其他扩展或 MCP
+  -ne --no-mcp -e <agora 扩展路径> [ -e <用户扩展> ... ]  # agora 排第一；用户扩展由驱动按用户设置解析
   -ns -np [ --skill <名单内 skill 目录> ... ]
   --no-approve                              # 默认所有档位都加，见下文“项目信任”
 ```
 
 依据：`docs/cli.md`（Sessions、Tools、Resources、Prompts and process 各节）、`docs/rpc.md`。
 
-- `-ne` 关闭自动发现、配置和内置的扩展，包括内置 MCP 支持；显式 `-e` 仍加载（依据：`docs/cli.md` 的 `-ne` 说明）。生产子会话同时加 `--no-mcp`，只显式加载 agora 扩展，避免启动用户配置或项目配置中的其他扩展和 MCP 服务器。可选扩展与 MCP 白名单属于后续范围。
+- `-ne` 关闭自动发现、配置和内置的扩展，包括内置 MCP 支持；显式 `-e` 仍加载（依据：`docs/cli.md` 的 `-ne` 说明）。驱动在每次拉起前用 pi 自己的解析器算出普通主会话会加载的用户扩展（不含项目级和内置扩展），去掉排除名单和用户设置里的 agora 扩展后逐个用 `-e` 传入；agora 扩展始终是第一个 `-e`。规则和理由见 [security.md](security.md#子会话加载的扩展)。子会话同时加 `--no-mcp`，不启动用户或项目配置的 MCP 服务器；MCP 白名单属于后续范围。
 - `-ns`、`-np` 关闭自动发现的 skill 和提示词模板；选中的 skill 逐项通过 `--skill <路径>` 传入。名字解析由 driver 完成，不在项目目录查找；配置及只读授权见 [security.md](security.md#skill-白名单)。
 - **会话文件路径由 daemon 预先分配**：daemon 先取得该路径的会话写锁，再用 `--session <路径>` 拉起。文件不存在时 pi 新建会话并沿用这个路径（依据：`dist/main.js` 的 `resolveSessionPath`、`dist/core/session-manager.js` 的 `_setSessionFile`），所以不用 `--session-id`（它让 pi 自己生成文件名，daemon 无法在 pi 打开文件之前取锁，见 [pi-hostkit 设计文档的“取得锁的时机”](https://github.com/PosvdM/pi-hostkit/blob/main/docs/design.md#取得锁的时机)）。pi 的会话 id 由 pi 生成，启动后用 RPC `get_state` 读出 `sessionFile` 和 `sessionId` 核对并记入 SQLite（依据：`docs/rpc-commands.md` 的 `get_state`）。
 
 #### 项目信任
 
-所有档位固定使用 `--no-approve`，并用 `-ne --no-mcp` 关闭可选扩展和 MCP。`implement.projectTrust: "saved"` 与可选扩展 / MCP 白名单推迟至 [#10](https://github.com/PosvdM/pi-agora/issues/10)，当前配置不接受这些字段。pi 1.5.0 CLI 不能独立指定 auth/models 路径，私有配置目录不能安全复制 OAuth 凭证，链接凭证也不能保证共用刷新锁；不引入自定义 SDK launcher。生产继续使用原 pi CLI RPC，真实测试同时放置用户和受信任项目 MCP 配置，验证无服务器或自动发现扩展启动。
+所有档位固定使用 `--no-approve`，并用 `--no-mcp` 关闭 MCP；项目级的扩展和包不加载。`implement.projectTrust: "saved"` 与 MCP 白名单推迟至 [#10](https://github.com/PosvdM/pi-agora/issues/10)，当前配置不接受这些字段。pi 1.5.0 CLI 不能独立指定 auth/models 路径，私有配置目录不能安全复制 OAuth 凭证，链接凭证也不能保证共用刷新锁；不引入自定义 SDK launcher。生产继续使用原 pi CLI RPC，真实测试同时放置用户和受信任项目 MCP 配置，验证无服务器或自动发现扩展启动。
 
 - explore、review、会议席位和书记固定加 `--no-approve`，不加载需要项目信任的本地配置和资源（依据：`docs/cli.md` 的 `--no-approve`、`docs/security.md` 的 Understand project trust）。
 - implement 同样加 `--no-approve`，不因 `trust.json` 中保存了信任就加载项目资源。后续若能安全隔离配置，saved 模式也应由适配层按已保存决定受控投影，避免真实项目 MCP 和资源绕过白名单；不统一加 `--approve`。
@@ -163,11 +163,11 @@ pi 专有的 skill 解析与启动参数位于 `packages/daemon/src/harness/pi/d
    扩展在 HTTP ready 返回后结束 session_start，但本地工具授权保持关闭；后台异步查询 `GET /v1/runs/:runId/authorized`。只有 daemon 完成 RPC 二次核对并返回最终 ready，才能执行 agora_task、agora_request 和其他工具。初始 prompt 与授权查询存在竞争时，tool_call 和工具执行器等待同一个授权 Promise。HTTP ready 的接受响应不能替代最终授权。
 4. 就绪前，扩展的 `tool_call` 钩子拒绝一切工具调用。钩子内部必须显式用 `try/catch` 包住，出异常时自行记录 fatal 诊断并返回 `{ block: true }` 拒绝调用，不依赖 pi 对抛出异常的处理方式（实测裸钩子抛错时 pi 不发 RPC `extension_error`，进程不会自行退出；安全策略必须 fail closed 自行闭环）。
 5. 运行时核对：扩展在报告就绪前、最终授权时和每次 `tool_call` 前后，除了上面的工具集合、模型和 thinking，还核对已配置工具的来源和暴露方式、项目信任状态和启动凭证；daemon 在 RPC 二次核对之后核对 `get_commands` 的命令来源，并记下会话身份供心跳比对。具体条件见 [security.md](security.md#运行时核对)。
-6. 就绪超时（`readyTimeoutMs`，默认 30000）、核对失败、或运行期间收到来自 agora 扩展的 `extension_error` 事件（依据：`docs/json.md`），daemon 立即停止该 run，记录诊断；任务进入 `failed`（首次启动）或 `interrupted`（恢复时），并通知召集人。
+6. 就绪超时（`readyTimeoutMs`，默认 30000）、核对失败、或运行期间收到来自 agora 扩展的 `extension_error` 事件（依据：`docs/json.md`），daemon 立即停止该 run，记录诊断；任务进入 `failed`（首次启动）或 `interrupted`（恢复时），并通知召集人。pi 在就绪前退出时（如模型不存在），真正的原因只在子进程的标准错误输出里：daemon 取一段摘录（`packages/daemon/src/stderr.ts`：从第一条 `XxxError:` 行起最多 5 行，没有错误行时取最后 5 行，去掉空行和调用栈，最多 300 字符，启动凭证替换为占位文字）接在启动失败的原因后，例如“任务启动失败：pi 在就绪前退出：Error: Model "…" not found”。启动失败的原因写进任务的状态说明（`status_detail`，API 和会话列表里的 `statusDetail`，会话视图的 `agora_status`），同时进入 `result` 和通知摘要。pane 的状态显示只读状态说明。
 
 ### 禁止会话替换
 
-协作会话的会话文件由 daemon 分配并持有写锁，进程内不能切换到别的会话。daemon 不发 RPC `new_session`、`switch_session`、`fork`、`clone`；agora 扩展注册 `session_before_switch` 和 `session_before_fork`，一律返回 `{ cancel: true }`。pi 只要有一个处理器返回取消就取消替换，不再执行后面的处理器（依据：`dist/core/extensions/runner.js:813–825`），所以 implement 档位按白名单加载的其他扩展调用 `newSession`、`fork`、`switchSession` 也会被取消。pi 的 RPC 不转发扩展事件 `session_shutdown`，daemon 改用心跳发现替换：每次心跳的 `get_state` 中，会话文件必须是拉起时指定的文件，sessionId 必须等于第一次核对到的值，否则立即停止该 run。规则与 [pi-hostkit 设计文档的“取得锁的时机”](https://github.com/PosvdM/pi-hostkit/blob/main/docs/design.md#取得锁的时机) 一致。
+协作会话的会话文件由 daemon 分配并持有写锁，进程内不能切换到别的会话。daemon 不发 RPC `new_session`、`switch_session`、`fork`、`clone`；agora 扩展注册 `session_before_switch` 和 `session_before_fork`，一律返回 `{ cancel: true }`。pi 只要有一个处理器返回取消就取消替换，不再执行后面的处理器（依据：`dist/core/extensions/runner.js:813–825`），所以子会话加载的用户扩展调用 `newSession`、`fork`、`switchSession` 也会被取消。pi 的 RPC 不转发扩展事件 `session_shutdown`，daemon 改用心跳发现替换：每次心跳的 `get_state` 中，会话文件必须是拉起时指定的文件，sessionId 必须等于第一次核对到的值，否则立即停止该 run。规则与 [pi-hostkit 设计文档的“取得锁的时机”](https://github.com/PosvdM/pi-hostkit/blob/main/docs/design.md#取得锁的时机) 一致。
 
 ### 扩展 UI 请求
 
@@ -298,9 +298,9 @@ pi 专有的 skill 解析与启动参数位于 `packages/daemon/src/harness/pi/d
 
 | 档位 | 内置工具 | 其他 |
 | --- | --- | --- |
-| `explore` | `read`、`grep`、`find`、`ls` | agora 工具；无 MCP；只加载 agora 扩展；`--no-approve` |
+| `explore` | `read`、`grep`、`find`、`ls` | agora 工具；无 MCP；加载 agora 和用户配置的扩展（其他扩展的工具不在白名单内）；`--no-approve` |
 | `review` | 同 explore | 另加只读 git 查询工具 `agora_git`（见下文“`agora_git` 的加固”）；不能跑测试 |
-| `implement` | `read`、`bash`、`edit`、`write`、`grep`、`find`、`ls`；Windows 上按配置可加 `powershell` | agora 工具；可选扩展与 MCP 推迟，生产只加载 agora 扩展 |
+| `implement` | `read`、`bash`、`edit`、`write`、`grep`、`find`、`ls`；Windows 上按配置可加 `powershell` | agora 工具；扩展加载同 explore；MCP 推迟 |
 
 执行方式：
 
@@ -399,7 +399,7 @@ daemon 被强杀时，Windows 上 Job Object 关闭，受管进程随之终止�
 ## 资源与回收
 
 - 每个空闲 pi RPC 进程估算占 100–300 MiB（**估算，未实测**，P0 测量）。长上下文和图片会抬高峰值。
-- 同时推理的协作会话默认最多 4 个（`maxConcurrentRuns`，可配置）。一次运行从发出 `prompt`（或注入触发新一轮的消息）开始占用一个名额，到 `agent_settled` 释放。见下文“名额优先级”。
+- 同时推理的协作会话默认最多 4 个（`maxConcurrentRuns`，可配置）。一次运行从发出 `prompt`（或注入触发新一轮的消息）开始占用一个名额，到 `agent_settled` 释放；子会话还有未确认的唤醒类通知时结算推迟，名额继续占用，见 [tasks.md](tasks.md#状态机)。见下文“名额优先级”。
 - 提示缓存预热：pi 1.5.1 起默认在会话空闲时最长 30 分钟内继续预热提示缓存（全局设置 `cacheWarming: "idle"`）。受管扩展在 `cache_warming_decision` 事件中对空闲状态（`ctx.isIdle()` 为 true）返回 `stop`，子代理空闲期间不发预热请求；agent 运行期间（如长工具调用）沿用 pi 的判断，预热用量按逐请求用量入账。预热失败（包括 429）时 pi 不写条目、不发事件，也不会触发额度暂停。主会话中该处理器不返回结果，不影响用户设置。不改用户全局设置，是因为 pi 只从全局设置读取该项，没有启动参数、项目设置或 RPC 命令可以覆盖。
 - 回收：协作会话 settled、没有进行中的工具调用，空闲 5 分钟后停止进程（`idleReclaimMs`，默认 300000）；1b 的扩展 UI 默认立即取消。等待答复（`waiting_decision`）或下级（`waiting_children`）的父任务同样可回收，相关通知到达后先排队取得名额，再用原会话重新拉起并注入通知，不重放原任务书。父任务收到下级通知后仍需自行交出最终结果。后续开放 pending UI 时，存在待回应对话框也必须阻止回收。
 - 回收只停进程，**不删除**会话、任务、worktree 或存档。

@@ -30,7 +30,7 @@ class Driver {
     const h = { spec, client, commands: [], identity: { pid: 99000 + this.handles.length, startTime: 'fake', runId: spec.runId, instanceId: spec.instanceId },
       exited: new Promise(resolve => { resolveExit = resolve; }),
       onEvent(fn) { listeners.add(fn); return () => listeners.delete(fn); }, onExit(fn) { exits.add(fn); return () => exits.delete(fn); },
-      emit(event) { for (const fn of listeners) fn(event); }, emitExit(exit) { for (const fn of exits) fn(exit); }, markReady() { this.ready = true; }, diagnostics() { return {}; }, respondUi() {},
+      emit(event) { for (const fn of listeners) fn(event); }, emitExit(exit) { for (const fn of exits) fn(exit); }, markReady() { this.ready = true; }, async turnInProgress() { return false; }, diagnostics() { return {}; }, respondUi() {},
       async send(cmd) {
         this.commands.push(cmd);
         if (cmd.type === 'abort') { this.onAbort?.(); this.emit({ type: 'agent_settled', aborted: true }); }
@@ -66,7 +66,8 @@ async function setup(t, options = {}, config) {
   };
   const spawn = (client, body = {}) => client.request('POST', '/v1/tasks', { model: 'test/model', profile: 'explore', prompt: '窄任务', cwd: home, ...body });
   const handle = task => until(() => driver.handles.findLast(h => h.spec.agoraSessionId === task.agoraSessionId && h.ready && !h.stopped && h.commands.some(c => c.type === 'prompt')));
-  const settle = async h => { h.emit({ type: 'agent_settled', aborted: false }); await daemon.tasks.flush(); };
+  // 真实扩展在 agent_settled 之前把取到的通知写进会话并确认；daemon 遇到未确认的唤醒类通知会推迟结算。
+  const settle = async h => { daemon.store.run("UPDATE outbox SET acked_at=? WHERE acked_at IS NULL AND recipient_id=(SELECT principal_id FROM agora_sessions WHERE id=?)", new Date().toISOString(), h.spec.agoraSessionId); h.emit({ type: 'agent_settled', aborted: false }); await daemon.tasks.flush(); };
   return { home, driver, daemon, main, spawn, handle, settle };
 }
 const usage = (id, multiplier = 1) => ({ type: 'usage_record', requestId: id, inputTokens: 10 * multiplier, cacheReadTokens: 20 * multiplier, cacheWriteTokens: 3 * multiplier, outputTokens: 4 * multiplier, reasoningTokens: 2 * multiplier, contextTokens: 33 * multiplier });
@@ -370,5 +371,30 @@ test('N3 静默终态和强制唤醒同事务提交，调度前退出后重启�
     daemon = await startDaemon({ home, driver });
     await until(() => daemon.store.task(parent.taskId).status === 'running');
     assert.equal(driver.handles.length, 3);
+  } finally { main?.close(); await daemon?.close({ force: true }); await rm(home, { recursive: true, force: true }); }
+});
+
+test('重启后等待中的子任务只有未确认的存档警告时不被拉起：警告不启动回合，拉起会一直占着推理名额', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'agora-warning-restart-')), driver = new Driver(); let daemon, main;
+  try {
+    daemon = await startDaemon({ home, driver }); main = await connectHost({ home, as: 'host:cli', autoStart: false });
+    const spawn = (client, body = {}) => client.request('POST', '/v1/tasks', { model: 'test/model', profile: 'explore', prompt: '恢复测试', cwd: home, ...body });
+    const parent = await spawn(main), p = await until(() => driver.handles.find(h => h.ready && h.commands.some(c => c.type === 'prompt')));
+    const child = await spawn(p.client, { notify: 'silent' }); await until(() => driver.handles.length === 2 && driver.handles[1].ready);
+    p.emit({ type: 'agent_settled' }); await daemon.tasks.flush();
+    assert.equal(daemon.store.task(parent.taskId).status, 'waiting_children');
+    main.close(); await daemon.close({ force: true }); daemon = undefined;
+    const store = await openStore(home);
+    // 下级仍未结束，父任务只有一条未确认的存档警告。
+    store.run('DELETE FROM outbox');
+    store.run("UPDATE tasks SET status='waiting_decision' WHERE id=?", child.taskId);
+    const principal = store.session(parent.agoraSessionId).principal_id;
+    store.notice(principal, `archive:test:${parent.taskId}`, 'archive:warning', { agoraSessionId: child.agoraSessionId, taskId: child.taskId, generation: 1, archiveState: 'suspect', summary: '会话存档未通过完整性校验，请核对诊断' });
+    store.close();
+    daemon = await startDaemon({ home, driver });
+    await delay(100); await daemon.tasks.flush();
+    assert.equal(daemon.store.task(parent.taskId).status, 'waiting_children');
+    assert.equal(driver.handles.length, 2, '只有警告时不重新拉起父任务');
+    assert.equal(daemon.tasks.activeCount(), 0);
   } finally { main?.close(); await daemon?.close({ force: true }); await rm(home, { recursive: true, force: true }); }
 });

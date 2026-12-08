@@ -12,6 +12,18 @@ interface VerifiedSession {
   archive_hash: string | null;
   archive_bytes: number;
   session_file: string;
+  task_id: string | null;
+  pi_session_id: string | null;
+}
+
+/**
+ * 存档警告带上任务定位信息：会话属于任务时加 taskId，以及使用这个会话的最后一代的 generation。
+ * 任务经 recover reopen 或 replace 进入新一代时换用新会话，历史会话的警告不能指向新一代；找不到对应的代时不带 generation。
+ */
+export function archiveNoticeTarget(store: Store, taskId: string | null, sessionId: string): { taskId?: string; generation?: number } {
+  if (!taskId) return {};
+  const row = store.get<{ generation: number | null }>("SELECT MAX(generation) AS generation FROM task_generations WHERE task_id=? AND agora_session_id=?", taskId, sessionId);
+  return row?.generation ? { taskId, generation: row.generation } : { taskId };
 }
 
 export class ArchiveVerifier {
@@ -32,7 +44,7 @@ export class ArchiveVerifier {
   }
 
   private async perform(sessionId: string) {
-    const session = this.store.get<VerifiedSession>("SELECT id,convener_id,archive_state,archive_hash,archive_bytes,session_file FROM agora_sessions WHERE id=?", sessionId);
+    const session = this.store.get<VerifiedSession>("SELECT id,convener_id,archive_state,archive_hash,archive_bytes,session_file,task_id,pi_session_id FROM agora_sessions WHERE id=?", sessionId);
     if (!session) throw new AgoraError(404, "not_found", "会话不存在");
     try { await resolveArchivePath(this.store.home, session.session_file); }
     catch (error) {
@@ -52,8 +64,10 @@ export class ArchiveVerifier {
         this.store.run("UPDATE agora_sessions SET archive_state=?,archive_verified_at=?,archive_error=NULL,revision=revision+1 WHERE id=?", result.state, verifiedAt, sessionId);
       }
       this.store.change("session", sessionId);
-      if (["suspect", "missing"].includes(result.state)) {
-        const payload = { agoraSessionId: sessionId, nodeId: `agora:session:${sessionId}`, archiveState: result.state, summary: result.state === "missing" ? "会话存档缺失，请核对存储目录" : "会话存档未通过完整性校验，请核对诊断", diagnostics: result.diagnostics };
+      // pi 会话 ID 在运行通过就绪核对时入库。没有它说明没有一次运行就绪，会话文件本来就可能不存在，不发“存档缺失”。
+      const neverStarted = result.state === "missing" && !session.pi_session_id;
+      if (["suspect", "missing"].includes(result.state) && !neverStarted) {
+        const payload = { agoraSessionId: sessionId, ...archiveNoticeTarget(this.store, session.task_id, sessionId), nodeId: `agora:session:${sessionId}`, archiveState: result.state, summary: result.state === "missing" ? "会话存档缺失，请核对存储目录" : "会话存档未通过完整性校验，请核对诊断", diagnostics: result.diagnostics };
         const dedupe = `archive:${sessionId}:${result.state}:${result.hash ?? "missing"}`;
         for (const recipient of new Set([session.convener_id, "user"])) if (recipient) this.store.notice(recipient, `${dedupe}:${recipient}`, "archive:warning", payload);
       }

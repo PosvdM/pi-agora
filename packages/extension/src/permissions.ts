@@ -50,18 +50,33 @@ export const AGORA_TOOLS = ['agora_task', 'agora_request', 'agora_git'];
 function fields(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
+/** 本进程里已加载的 agora 扩展模块（按真实路径）。不同文件的两份 agora 各自有模块状态，只能经进程级的全局表互相发现。 */
+const INSTANCES = Symbol.for('pi-agora.extension.instances');
+export function registerExtensionInstance(extensionFile: string): void {
+  const global = globalThis as { [INSTANCES]?: Set<string> };
+  (global[INSTANCES] ??= new Set()).add(comparisonKey(realPathOrPending(extensionFile)));
+}
+function extensionInstances(): ReadonlySet<string> {
+  return (globalThis as { [INSTANCES]?: Set<string> })[INSTANCES] ?? new Set();
+}
 /**
  * 核对随 pi 版本可能变化、只比较活动工具名单发现不了的安全前提，见 docs/security.md 的“运行时核对”：
- * 已配置的每个工具只能是策略内的内置工具或本扩展注册的工具，按模型直接调用的方式暴露，且不能调用或加载其他工具；
- * 项目目录没有被信任；启动凭证没有回到进程环境。pi 缺少相应 API 或字段形状认不出来时，按核对失败处理。
+ * - agora 扩展只加载了一份，就是本模块。
+ * - 已配置的每个工具都按模型直接调用的方式暴露，且不能调用或加载其他工具；这样只有活动工具能被调用。
+ * - 策略内的工具名只能是 pi 内置工具，agora 的工具名只能来自本模块；其他用户扩展注册的工具可以存在，但不能是活动工具。
+ * - 项目目录没有被信任；启动凭证没有回到进程环境。
+ * pi 缺少相应 API 或字段形状认不出来时，按核对失败处理。
  */
 export function verifyPiRuntime(pi: PiExtensionApi, ctx: SessionContext, policy: ChildPolicy, extensionFile: string): void {
   if (Object.hasOwn(process.env, 'AGORA_LAUNCH_TICKET')) throw new Error('agora 启动凭证仍在子会话的进程环境中');
+  const own = comparisonKey(realPathOrPending(extensionFile));
+  const instances = extensionInstances();
+  if (instances.size !== 1 || !instances.has(own)) throw new Error('子会话里的 agora 扩展不止一份');
   if (typeof ctx.isProjectTrusted !== 'function' || ctx.isProjectTrusted() !== false) throw new Error('agora 子会话不能信任项目目录');
   const tools = typeof pi.getAllTools === 'function' ? pi.getAllTools() : undefined;
   if (!Array.isArray(tools)) throw new Error('无法读取 pi 已配置的工具');
-  const own = comparisonKey(realPathOrPending(extensionFile));
   const names = new Set<string>();
+  const active = new Set(pi.getActiveTools());
   for (const value of tools) {
     const tool = fields(value), source = fields(tool?.sourceInfo);
     if (!tool || !source || typeof tool.name !== 'string' || tool.exposure !== 'direct' || tool.reachesTools !== undefined ||
@@ -72,10 +87,12 @@ export function verifyPiRuntime(pi: PiExtensionApi, ctx: SessionContext, policy:
       policy.tools.includes(tool.name) && !AGORA_TOOLS.includes(tool.name);
     const agora = source.source !== 'builtin' && AGORA_TOOLS.includes(tool.name) && isAbsolute(source.path) &&
       comparisonKey(realPathOrPending(source.path)) === own;
-    if (!builtin && !agora) throw new Error(`工具 ${tool.name} 的来源不是 pi 内置或 agora 扩展`);
+    // 其他扩展的工具：名字不能占用策略内或 agora 的工具名，也不能是活动工具。
+    const inactive = source.source !== 'builtin' && !policy.tools.includes(tool.name) && !AGORA_TOOLS.includes(tool.name) && !active.has(tool.name);
+    if (!builtin && !agora && !inactive) throw new Error(`工具 ${tool.name} 的来源不是 pi 内置或 agora 扩展`);
     names.add(tool.name);
   }
-  if (pi.getActiveTools().some(name => !names.has(name))) throw new Error('活动工具不在 pi 已配置的工具中');
+  if ([...active].some(name => !names.has(name))) throw new Error('活动工具不在 pi 已配置的工具中');
 }
 export async function checkToolPath(event: ToolCall, ctx: SessionContext, policy: ChildPolicy): Promise<string | undefined> {
   if (!policy.tools.includes(event.toolName) || !profileTools(policy.profile).includes(event.toolName)) {

@@ -44,8 +44,8 @@ test('生产基线拒绝 agentDir 与受信任项目的 MCP 和自动发现扩�
     await writeFile(path.join(f.cwd, '.pi', 'mcp.json'), JSON.stringify(mcp));
     await writeFile(path.join(f.agentDir, 'trust.json'), JSON.stringify({ [f.cwd]: true }));
     await writeFile(path.join(f.cwd, '.pi', 'extensions', 'unapproved.ts'), `import { writeFileSync } from 'node:fs'; export default function () { writeFileSync(${JSON.stringify(marker)}, '项目扩展被加载'); }`);
-    const settings = JSON.parse(await readFile(path.join(f.agentDir, 'settings.json'), 'utf8'));
-    await writeFile(path.join(f.agentDir, 'settings.json'), JSON.stringify({ ...settings, extensions: [script] }));
+    // 用户设置里的扩展会被加载（见 docs/security.md 的“协作会话”），项目设置里的扩展和包不会：子会话不信任项目。
+    await writeFile(path.join(f.cwd, '.pi', 'settings.json'), JSON.stringify({ extensions: [script], packages: [path.join(f.cwd, '.pi', 'extensions')] }));
     const driver = new RpcSubprocessDriver({ home, piPath: f.install.packageDir, extensionPath, env: f.env, extraExtensions: [providerPath], containment });
     daemon = await startDaemon({ home, driver }); client = await connectHost({ home, as: 'host:cli', autoStart: false });
     const task = await client.request('POST', '/v1/tasks', { model: 'p0-fake/scripted', profile: 'implement', cwd: f.cwd, prompt: '核对隔离启动' });
