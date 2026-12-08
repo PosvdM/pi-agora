@@ -105,18 +105,18 @@ cleanup 在有未提交改动且未指定 `discard` 时返回 `409 worktree_dirt
 
 ### 幂等
 
-`Idempotency-Key` 标识的是**一次操作**，不是一份响应快照：
+`Idempotency-Key` 标识的是**一次操作**，不是一份响应快照。本节规则是 daemon HTTP 接口的行为；pane 插件对同一 key 先在本地处理，不一定转给 daemon，见本节最后一条“pane 插件侧”：
 
 - **适用范围**：`POST`、`PUT` 请求（`/v1/auth/*`、`/v1/lease/*` 和路径以 `/ready`、`/fatal` 结尾的除外），且连接已绑定 principal：host 连接、协作会话，以及注册或认领成功后未释放租约的主会话连接。其他请求带的 key 被忽略，请求照常执行。
 - **处理顺序**：daemon 先做身份与租约检查（主会话须持有租约，协作会话的运行须已通过最终就绪核对），不通过时直接返回 `409 lease_required` 或 `403 run_not_ready`，不保存操作记录；再检查 key（1 到 256 个字符，否则返回 `400 invalid_params`）；然后查找操作记录。
 - **记录**：daemon 以（principal，key）为键保存操作记录：请求指纹（方法、路径、规范化请求体的 sha256）、操作 id、当前状态（`in_progress`、`succeeded`、`failed`）和最终结果。同一 principal 的连接共用一组 key：主会话重连并认领原 principal 后仍对应原来的记录；host 连接的 principal 就是 `host:cli` 或 `host:pane`，同类 host 连接共用。
-- **保留期**：记录从第一次请求到达起保留 24 小时，按创建时间计算，与操作何时结束无关；daemon 在处理带 key 的请求时删除超期的记录。记录被删除后，同一 key 的请求按新请求处理：按当时的状态重新做权限、接管、封顶等全部检查，通过则再执行一次。
+- **保留期**：记录从 daemon 插入它时起保留 24 小时，与操作何时结束无关。插入在读取请求体、身份与租约检查和 key 检查之后、执行操作之前，不是 HTTP 请求到达的时刻。超期记录不会被主动清理：daemon 处理带 key 的请求时，在 key 检查通过之后、查找记录之前，删除所有超期的记录，所以超期记录不会再被同一 key 的请求读到。记录被删除后，同一 key 的请求按新请求处理：按当时的状态重新做权限、接管、封顶等全部检查，通过则再执行一次。
 - **不重复执行**：保留期内，同一 key 的请求只执行一次。
 - **重复请求返回当前状态**：保留期内同一 key 再次请求时，操作已结束则返回保存的状态码和响应体（成功或失败，与第一次结束时相同），不再做权限、接管、封顶等检查；尚未结束则返回 `202` 和当前状态（`{ "operation": { "id": "op_…", "state": "in_progress" } }`），不返回旧的中间响应，调用方要拿到最终结果，须在操作结束后、保留期内再用同一 key 请求。只有最终结果被缓存。Agent 被拒绝后的重试与审计见 [security.md](security.md#agent-的拒绝码)。
 - **daemon 重启**：启动时把仍为 `in_progress` 的记录结束为 `409 operation_interrupted`，保留期内用同一 key 重放不会执行。操作可能已经部分生效，调用方应先核对结果再决定是否用新的 key 重新发起。
 - **参数不同**：同一 key、请求指纹不同，返回 `409 idempotency_mismatch`，不执行，也不返回原操作的结果。
-- **旧版本留下的记录**：数据库升级到 schema 8 时，仍在等待用户确认的操作记录结束为 `409 confirmation_removed`（对应的确认已执行的，取其结果；确认正在执行、可能已经生效的，结束为 `409 operation_interrupted`，调用方应先核对结果再决定是否重新发起），保留期内（从原请求到达起计算）用同一 key 重放不会执行，见 [architecture.md](architecture.md#数据库迁移)。
-- **pane 插件侧**：把 `ActionInvocation.idempotencyKey` 原样作为该头的值，每次 `invoke` 都把请求转给 daemon，不在插件里缓存中间结果；按 daemon 返回的当前状态映射 `ActionResult`（见“动作”）。`needsInput` 之后的再次提交使用 pi-pane 生成的 `<原 key>/<n>`，是另一次操作。与 pane 协议的约定一致：保留期内同一 key 只执行一次，还在处理时返回 `pending`，结束后返回最终结果。
+- **旧版本留下的记录**：数据库升级到 schema 8 时，仍在等待用户确认的操作记录结束为 `409 confirmation_removed`（对应的确认已执行的，取其结果；确认正在执行、可能已经生效的，结束为 `409 operation_interrupted`，调用方应先核对结果再决定是否重新发起），保留期内（从原操作记录创建时起计算，迁移不改创建时间）用同一 key 重放不会执行，见 [architecture.md](architecture.md#数据库迁移)。
+- **pane 插件侧**：插件把 `ActionInvocation.idempotencyKey` 原样作为该头的值，按 daemon 的响应映射 `ActionResult`（见“动作”）。同一 key 再次 `invoke` 时，插件先在本地处理，按以下顺序：插件未连上 agora 时返回 `failed`；调用内容与该 key 登记的不同时返回 `idempotencyConflict`；插件已为该 key 保存了非 `pending` 的结果（包括 `needsInput`）时直接返回它，不请求 daemon，这份结果从插件保存它时起保留 24 小时，可能在 daemon 的记录过期之后仍被返回；本插件进程里同一 key 的调用仍在途时，新调用共用原调用的 Promise，得到原调用最后的返回值（可能是最终结果，不一定是 `pending`）。以上都不满足时（例如上次得到 `pending`，或插件重启时操作还没有结果），插件按该调用再次请求 daemon（任务动作使用第一次登记的 HTTP 请求快照），带同一 key，由 daemon 按本节规则处理。插件不保存 `pending`。`needsInput` 之后的再次提交使用 pi-pane 生成的 `<原 key>/<n>`，是另一次操作。
 
 ### 任务预算、额度与用量字段
 
@@ -490,11 +490,11 @@ pane 插件通过 `renderers.customMessages` 声明 agora 自定义消息的渲�
   | --- | --- |
   | 2xx 成功 | `{ status: "ok", message, openNodeId }`（spawn、convene 时 `openNodeId` 为新节点） |
   | 4xx 错误 | `{ status: "failed", message }` |
-  | `202` 且操作未结束、调用超时 | `{ status: "pending", message }`；pi-pane 之后用同一 `idempotencyKey` 查询，插件把查询转给 daemon，得到当前状态 |
+  | `202` 且操作未结束、调用超时 | `{ status: "pending", message }`；pi-pane 之后用同一 `idempotencyKey` 查询，插件如何处理见上文“幂等”的“pane 插件侧” |
   | `409 idempotency_mismatch` | `{ status: "idempotencyConflict", message }` |
   | 需要进一步输入（如 recover 选了 replace 后要选模型和档位） | `{ status: "needsInput", followUpForm }` |
 
-- **幂等**：见上文“幂等”。插件不缓存 daemon 的中间响应，同一 key 的每次 `invoke` 都转给 daemon，由 daemon 保证保留期内只执行一次并返回当前状态。
+- **幂等**：daemon 的规则见上文“幂等”。同一 key 的 `invoke` 不一定转给 daemon：插件会共用在途的调用、返回本地保存的结果，见其中“pane 插件侧”一条。
 - **用户级动作**：插件把请求直接发给 daemon，daemon 以 `user` 身份执行并返回结果，没有确认框。recover 和 takeover 声明 `timeoutMs: 60000`，给异步恢复留出时间。
 
 ### 表单
