@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startDaemon } from '../packages/daemon/dist/index.js';
 import { localBudgetDay } from '../packages/daemon/dist/budgets.js';
+import { proof } from '../packages/daemon/dist/auth.js';
 import { connectHost } from '../packages/protocol/dist/client.js';
 
 // 对应 docs/security.md“Agent 的拒绝码”表：每个“入口 × 拒绝码”至少一个用例，构造出该码的条件成立时返回它。
@@ -301,6 +302,38 @@ test('同一幂等键：第一次已结束时返回保存的结果，不再做�
   const pending = await f.http(f.m1, 'POST', route, { maxTokens: 20 }, key);
   assert.equal(pending.status, 202, JSON.stringify(pending.body));
   assert.equal(pending.body.operation.state, 'in_progress');
+});
+
+test('同一幂等键：操作执行期间释放租约，原请求仍得到正常结果；重新认领后同键重试得到保存的最终结果', async t => {
+  const f = await setup(t);
+  // 需要能重新认领，所以注册一个非内存的主会话。
+  const sessionId = randomUUID();
+  const agent = await connectHost({ home: f.home, as: 'agent:main', autoStart: false });
+  t.after(() => agent.close());
+  const { principalId } = await agent.request('POST', '/v1/principals/register', { sessionId, sessionFile: join(f.home, 'main.jsonl'), cwd: f.home });
+  const root = await f.spawn(agent);
+  // 让子代理进程的退出卡住，停止操作在等待期间保持执行中。
+  let opened, entered;
+  const gate = new Promise(resolve => { opened = resolve; }), stopping = new Promise(resolve => { entered = resolve; });
+  const stop = root.child.stop.bind(root.child);
+  root.child.stop = async () => { entered(); await gate; return stop(); };
+  const route = `/v1/tasks/${root.taskId}/stop`, key = { 'Idempotency-Key': 'stop-release' };
+  const first = f.http(agent, 'POST', route, {}, key);
+  await stopping;
+  assert.equal((await f.http(agent, 'POST', '/v1/lease/release', {})).status, 200);
+  assert.equal(f.principalOf(agent), undefined);
+  opened();
+  const result = await first;
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.status, 'stopped');
+  const row = f.daemon.store.get('SELECT state,status FROM operations WHERE principal_id=? AND key=?', principalId, 'stop-release');
+  assert.deepEqual({ ...row }, { state: 'succeeded', status: 200 });
+  // 同一连接重新认领原主会话后，同键重试返回保存的结果，不是 202。
+  const conn = f.daemon.auth.authenticate(`Bearer ${agent.token}`);
+  const recovery = await readFile(join(f.home, 'secret', 'principals', `${principalId}.key`));
+  const reclaimed = await f.http(agent, 'POST', '/v1/principals/reclaim', { principalId, sessionId, proof: proof(recovery, ['reclaim', principalId, sessionId, conn.connectionId, f.daemon.auth.instanceId]) });
+  assert.equal(reclaimed.status, 200, JSON.stringify(reclaimed.body));
+  assert.deepEqual(await f.http(agent, 'POST', route, {}, key), result);
 });
 
 test('答复、取消提问：task_taken_over、forbidden、conflict', async t => {

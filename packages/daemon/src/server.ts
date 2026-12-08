@@ -173,17 +173,19 @@ export function createHttpServer(context: ServerContext) {
       const idempotent = ["POST", "PUT"].includes(method) && conn?.principalId && !authRoute && !url.pathname.endsWith("/ready") && !url.pathname.endsWith("/fatal") && !url.pathname.startsWith("/v1/lease/");
       if (key !== undefined && idempotent) {
         context.auth.requireAgent(conn!);
+        // 操作执行期间连接可能释放租约并清空 principalId，插入和写回都用进入时的 principal。
+        const principalId = conn!.principalId!;
         if (typeof key !== "string" || !key.length || key.length > 256) invalid("幂等键无效");
         context.store.run("DELETE FROM operations WHERE created_at<?", Date.now() - 86_400_000);
         const fingerprint = createHash("sha256").update(stableJson([method, url.pathname + url.search, body])).digest("hex");
-        const old = context.store.get<Operation>("SELECT * FROM operations WHERE principal_id=? AND key=?", conn!.principalId!, key);
+        const old = context.store.get<Operation>("SELECT * FROM operations WHERE principal_id=? AND key=?", principalId, key);
         if (old) {
           if (old.fingerprint !== fingerprint) throw new AgoraError(409, "idempotency_mismatch", "同一幂等键的请求参数不同");
           result = old.result ? { status: old.status!, body: JSON.parse(old.result) } : { status: 202, body: { operation: { id: old.id, state: old.state } } };
         } else {
-          context.store.run("INSERT INTO operations(principal_id,key,fingerprint,id,state,created_at) VALUES(?,?,?,?,'in_progress',?)", conn!.principalId!, key, fingerprint, id("op"), Date.now());
+          context.store.run("INSERT INTO operations(principal_id,key,fingerprint,id,state,created_at) VALUES(?,?,?,?,'in_progress',?)", principalId, key, fingerprint, id("op"), Date.now());
           try { result = await perform(); } catch (error) { result = asError(error); }
-          context.store.run("UPDATE operations SET state=?,status=?,result=? WHERE principal_id=? AND key=?", result.status < 400 ? "succeeded" : "failed", result.status, JSON.stringify(result.body), conn!.principalId!, key);
+          context.store.run("UPDATE operations SET state=?,status=?,result=? WHERE principal_id=? AND key=?", result.status < 400 ? "succeeded" : "failed", result.status, JSON.stringify(result.body), principalId, key);
         }
       } else result = await perform();
       reply(response, result.status, result.body);
