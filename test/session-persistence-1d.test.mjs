@@ -33,7 +33,7 @@ class QueueDriver {
       onEvent(fn) { events.add(fn); return () => events.delete(fn); },
       onExit(fn) { exits.add(fn); return () => exits.delete(fn); },
       emit(event) { for (const fn of events) fn(event); },
-      markReady() { this.ready = true; }, respondUi() {},
+      markReady() { this.ready = true; }, async turnInProgress() { return false; }, respondUi() {},
       diagnostics() { return { identity, cleanupConfirmed: true, events: [], activeTools: [], stderr: '' }; },
       async send(command) {
         await this.boot;

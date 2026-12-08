@@ -34,7 +34,7 @@ class ArchiveDriver {
       onEvent(listener) { listeners.add(listener); return () => listeners.delete(listener); },
       onExit(listener) { exits.add(listener); return () => exits.delete(listener); },
       emit(event) { for (const listener of listeners) listener(event); },
-      markReady() { this.ready = true; }, respondUi() {},
+      markReady() { this.ready = true; }, async turnInProgress() { return false; }, respondUi() {},
       diagnostics() { return { identity, reason: '测试退出', code: 0, signal: null, cleanupConfirmed: true, events: [], activeTools: [], possibleSideEffects: [], stderr: '', stopTrace: [], warnings: [] }; },
       async send(command) {
         await this.boot;

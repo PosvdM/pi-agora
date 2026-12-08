@@ -291,9 +291,13 @@ async function route(context: ServerContext, method: string, url: URL, conn: Con
         rows = tasks.inboxAllowed(conn) ? store.takeInbox(recipient, undefined, tasks.inboxSilentOnly(conn)) : [];
       }
     }
-    return ok({ items: rows.map(row => ({ noticeId: row.id, dedupeKey: row.dedupe_key, kind: row.kind, payload: JSON.parse(row.payload), createdAt: row.created_at })) });
+    return ok({ items: rows.map(row => ({ noticeId: row.id, dedupeKey: row.dedupe_key, kind: row.kind, payload: JSON.parse(row.payload), createdAt: row.created_at, processed: row.processed_at !== null })) });
   }
-  if (pathname === "/v1/inbox/ack" && method === "POST") return ok(auth.ack(conn, body));
+  if (pathname === "/v1/inbox/ack" && method === "POST") {
+    const acked = auth.ack(conn, body);
+    tasks.noticeAcked(conn);
+    return ok(acked);
+  }
   if (pathname === "/v1/status" && method === "GET") {
     auth.requireMain(conn);
     return ok({ daemonVersion: VERSION, instanceId: context.instanceId, protocol: PROTOCOL_RANGE, draining: tasks.draining, activeRuns: tasks.activeCount(), harness: await tasks.harnessStatus() ?? null, archiveBytes: await archiveStorageBytes(store.home), security: security.state(), taskCounts: store.all("SELECT status,COUNT(*) AS count FROM tasks GROUP BY status LIMIT 20") });

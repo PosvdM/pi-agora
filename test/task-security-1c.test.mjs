@@ -34,7 +34,7 @@ class Driver {
       identity: { pid: 88000 + this.handles.length, startTime: 'fake', runId: spec.runId, instanceId: spec.instanceId },
       exited: new Promise(resolve => { resolveExit = resolve; }),
       onEvent(fn) { events.add(fn); return () => events.delete(fn); }, onExit(fn) { exits.add(fn); return () => exits.delete(fn); },
-      emit(event) { for (const fn of events) fn(event); }, markReady() { this.ready = true; }, diagnostics() { return {}; }, respondUi() {},
+      emit(event) { for (const fn of events) fn(event); }, markReady() { this.ready = true; }, async turnInProgress() { return false; }, diagnostics() { return {}; }, respondUi() {},
       async send(command) {
         this.commands.push(command);
         if (this.barrier?.type === command.type) await this.barrier.promise;
@@ -82,7 +82,8 @@ async function setup(t, options = {}) {
   const main = () => connect('agent:main'), host = await connect('host:cli');
   const spawn = (conn, body = {}, proof) => tasks.spawn(conn, { model: 'test/model', profile: 'explore', prompt: '私有任务书', cwd: home, ...body }, proof);
   const handle = task => until(() => driver.handles.findLast(h => h.spec.agoraSessionId === task.agoraSessionId && h.ready && !h.stopped && h.commands.some(c => c.type === 'prompt')));
-  const settle = async h => { h.emit({ type: 'agent_settled', aborted: false }); await tasks.flush(); };
+  // 真实扩展在 agent_settled 之前把取到的通知写进会话并确认；daemon 遇到未确认的唤醒类通知会推迟结算。
+  const settle = async h => { store.run("UPDATE outbox SET acked_at=? WHERE acked_at IS NULL AND recipient_id=(SELECT principal_id FROM agora_sessions WHERE id=?)", new Date().toISOString(), h.spec.agoraSessionId); h.emit({ type: 'agent_settled', aborted: false }); await tasks.flush(); };
   return { home, store, auth, driver, tasks, requests, main, host, connect, spawn, handle, settle };
 }
 

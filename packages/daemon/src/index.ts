@@ -10,11 +10,13 @@ import { Security } from "./security.js";
 import { openStore, id, type Store } from "./store.js";
 import { TaskManager, type TaskOptions } from "./tasks.js";
 import { createHttpServer, VERSION, PROTOCOL_RANGE } from "./server.js";
-import { RpcSubprocessDriver, type SessionDriver } from "./driver.js";
+import { RpcSubprocessDriver, validExclusion, type SessionDriver } from "./driver.js";
 import { listenOnFetchPort } from "./ports.js";
 
 export interface DaemonOptions extends Omit<TaskOptions, "home" | "url" | "instanceId"> {
   skillDirectories?: string[];
+  /** 子代理不加载的用户扩展，见 docs/security.md 的“协作会话”。未配置时用驱动的默认名单。 */
+  excludedExtensions?: string[];
   home: string; piPath?: string; extensionPath?: string; maxConcurrentRuns?: number;
   readyTimeoutMs?: number; env?: NodeJS.ProcessEnv; containment?: "auto" | "snapshot";
   /** 独立测试驱动不通过生产环境变量或 HTTP 配置注入。 */
@@ -57,7 +59,7 @@ async function configured(options: DaemonOptions): Promise<DaemonOptions> {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return options; throw new Error("daemon 配置文件无法读取或不是合法 JSON"); }
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("daemon 配置必须为对象");
   const config = value as Record<string, unknown>;
-  const allowed = ["maxConcurrentRuns", "readyTimeoutMs", "maxTaskDepth", "maxChildren", "worktreeRoot", "idleReclaimMs", "toolStallMinutes", "protectedPaths", "allowedRoots", "powershell", "skillDirectories", "defaultSkills", "quotaRecovery", "taskLimitDefaults", "agentLimitCap"];
+  const allowed = ["maxConcurrentRuns", "readyTimeoutMs", "maxTaskDepth", "maxChildren", "worktreeRoot", "idleReclaimMs", "toolStallMinutes", "protectedPaths", "allowedRoots", "powershell", "skillDirectories", "defaultSkills", "quotaRecovery", "taskLimitDefaults", "agentLimitCap", "excludedExtensions"];
   if (Object.keys(config).some(key => !allowed.includes(key))) throw new Error("daemon 配置包含不支持的字段");
   for (const key of ["maxConcurrentRuns", "readyTimeoutMs", "maxTaskDepth", "maxChildren", "idleReclaimMs"]) {
     const item = config[key];
@@ -84,6 +86,7 @@ async function configured(options: DaemonOptions): Promise<DaemonOptions> {
       if (!["explore", "review", "implement"].includes(profile) || !Array.isArray(names) || names.some(name => typeof name !== "string" || name.length > 64 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) || new Set(names).size !== names.length) throw new Error("defaultSkills 的档位或名单无效");
     }
   }
+  if (config.excludedExtensions !== undefined && (!Array.isArray(config.excludedExtensions) || !config.excludedExtensions.every(validExclusion))) throw new Error("excludedExtensions 必须为包来源（如 npm:pi-web-ui）或绝对路径的数组");
   for (const key of ["protectedPaths", "allowedRoots", "skillDirectories"]) if (config[key] !== undefined && (!Array.isArray(config[key]) || !(config[key] as unknown[]).every(item => typeof item === "string" && path.isAbsolute(item)))) throw new Error(`配置 ${key} 必须为绝对路径数组`);
   return { ...config, ...Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined)) } as DaemonOptions;
 }
@@ -111,7 +114,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     store.run("UPDATE operations SET state='failed',status=409,result=? WHERE state='in_progress'", JSON.stringify({ error: { code: "operation_interrupted", message: "操作被 daemon 重启中断，请核对任务状态" } }));
     const driver = options.driver ?? new RpcSubprocessDriver({ home, piPath: options.piPath,
       extensionPath: options.extensionPath ?? fileURLToPath(new URL("../../extension/dist/index.js", import.meta.url)),
-      env: childEnvironment(options.env), skillDirectories: options.skillDirectories, containment: options.containment, readyTimeoutMs: options.readyTimeoutMs });
+      env: childEnvironment(options.env), skillDirectories: options.skillDirectories, excludedExtensions: options.excludedExtensions, containment: options.containment, readyTimeoutMs: options.readyTimeoutMs });
     const taskOptions = { ...options, home, instanceId, url: "" };
     const tasks = new TaskManager(store, auth, driver, taskOptions);
     // 提前定位 Harness，未测过的版本在后台开始规则核对，第一次状态查询和拉起不用从头等。

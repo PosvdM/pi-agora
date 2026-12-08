@@ -11,7 +11,7 @@
 
 存档查询包括快照、历史分页、SSE、流片段、运行诊断和完整性校验；daemon 离线时通过只读 adapter 查询。在线删除是用户级操作；只有显式 `--offline` 才使用独立维护入口。无任务关联的存档在线删除返回 `archive_offline_required`。
 
-尚未提供：board 和会议；pane 插件不包含浏览器前端。可选扩展 / MCP 白名单及 `implement.projectTrust: "saved"` 推迟至 [#10](https://github.com/PosvdM/pi-agora/issues/10)；生产子会话固定 `-ne --no-mcp --no-approve`，只显式加载 agora，不引入 SDK 或额外 pi 依赖。测试 driver 可以独立注入假 provider，不开放生产 HTTP 注入。
+尚未提供：board 和会议；pane 插件不包含浏览器前端。MCP 白名单及 `implement.projectTrust: "saved"` 推迟至 [#10](https://github.com/PosvdM/pi-agora/issues/10)；生产子会话固定 `-ne --no-mcp --no-approve`，用 `-e` 显式加载 agora 和按用户设置解析出的扩展（见 [security.md](security.md#子会话加载的扩展)），不引入 SDK 或额外 pi 依赖。测试 driver 可以独立注入假 provider，不开放生产 HTTP 注入。
 
 
 ## 环境与构建
@@ -77,6 +77,7 @@ daemon 启动时读取 `<AGORA_HOME>/config.json`。未配置时使用默认值�
 | `protectedPaths` | [] | 额外受保护路径，绝对路径数组；secret 始终受保护 |
 | `powershell` | false | 仅 Windows 的 implement 档位可选；其他平台不提供 |
 | `skillDirectories` | 用户 skill 目录及用户 settings 的 skills 路径 | 指定绝对路径数组后替换默认查找范围，详见 [security.md](security.md#skill-白名单) |
+| `excludedExtensions` | `["npm:pi-web-ui"]` | 子代理不加载的用户扩展。每项是包来源或绝对路径：`npm:` 来源按包名匹配、忽略版本；其他来源（如 `git:`）按字符串精确匹配；绝对路径匹配该文件或该目录下的扩展。配置后整体替换默认值，`[]` 表示全部加载，见 [security.md](security.md#子会话加载的扩展) |
 | `defaultSkills` | {} | 按 explore / review / implement 配置默认 skill 名单；未配置档位为空，spawn 的显式名单覆盖默认值，下级只能取上级名单的子集 |
 | `taskLimitDefaults.maxTokens` | 50000000 | 根任务默认 token 软预算；正的安全整数 |
 | `agentLimitCap.perTaskFactor` | 2 | Agent 授予的单树封顶相对根默认预算的倍数 |
@@ -242,7 +243,7 @@ macOS 完整测试后额外执行 25 次“忽略 abort 的 provider”真实用
 
 - v1 临时条目 ID 不能跨 reader 或 CLI 进程复用；raw 游标还绑定快照代次，文件追加或观察到 A→B→A 内容变化后必须重新分页。原始会话文件不重写，旧格式不会因查看而被迁移到磁盘。
 - 存档附属 JSONL 单行和单个诊断文件读取上限为 8 MiB；超出明确报错，原始文件保留。显式删除的安全扫描最多 20000 个目录项目，包含链接、未知写者或缺失释放证据时拒绝。
-- 可选 MCP / 扩展白名单和 saved 项目信任推迟至 #10。生产保持 `-ne --no-mcp --no-approve`，不引入 SDK，隔离前提见 [security.md](security.md#可选扩展与-mcp-的隔离边界)。
+- MCP 白名单和 saved 项目信任推迟至 #10。生产保持 `-ne --no-mcp --no-approve`，用户扩展逐个用 `-e` 传入，不引入 SDK，隔离前提见 [security.md](security.md#可选扩展与-mcp-的隔离边界)。
 - 异步 worktree 创建成功后，若并发预算增额使最终授予复核失败，可能遗留未登记资源；资源补偿机制跟踪于 [#15](https://github.com/PosvdM/pi-agora/issues/15)。最终预算复核仍失败关闭，不放松账本检查。
 - agora 不区分用户本人和能运行 `agora` 命令或读到 `host.key` 的进程，见 [security.md](security.md#剩余风险)。
 - 任务预算是请求结束后检查的软上限；停止尾量如实记账，不能保证精确限制 token。本文测试表仅列验收入口，不代表本轮全量测试或三平台验收已通过。

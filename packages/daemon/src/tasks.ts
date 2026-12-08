@@ -9,15 +9,21 @@ import { harnessRefusal, type HarnessStatus } from "./harness/types.js";
 import { Worktrees } from "./worktrees.js";
 import { optionalBoolean } from "./errors.js";
 import { SessionViews } from "./sessions.js";
-import { ArchiveVerifier } from "./archive-verification.js";
+import { ArchiveVerifier, archiveNoticeTarget } from "./archive-verification.js";
 import { observePiMessage } from "./harness/pi/archive-observation.js";
 import { AccessControl } from "./acl.js";
 import type { RequestRow } from "./requests.js";
 import { Budgets, budgetConfig, type BudgetOptions, type UserAct } from "./budgets.js";
+import { stderrExcerpt } from "./stderr.js";
 export type { UserAct } from "./budgets.js";
 
 const TOOLS = ["read", "grep", "find", "ls", "agora_task", "agora_request"];
 const TERMINAL = ["completed", "failed", "stopped", "interrupted"];
+/**
+ * 收件人尚未确认、扩展会为它启动回合的通知（outbox 别名 `o`）。与扩展的 `noticeWakes` 一致：业务已处理的和警告类不算，
+ * 其余带 `triggerTurn` 或不是 silent 的算。重启后调度等待中的子任务、结算受管任务时都用它判断。
+ */
+const WAKING_NOTICE = "o.acked_at IS NULL AND o.processed_at IS NULL AND o.kind NOT LIKE '%:warning' AND (json_extract(o.payload,'$.triggerTurn')=1 OR (COALESCE(json_extract(o.payload,'$.notify'),'wake')<>'silent' AND COALESCE(json_extract(o.payload,'$.silent'),0)<>1))";
 function rank(profile: string): number { return ["explore", "review", "implement"].indexOf(profile); }
 function bounded(value: unknown, fallback: number | null, name: string, nullable = false): number | null {
   if (value === undefined) return fallback;
@@ -31,6 +37,10 @@ interface Runtime {
   stopped: boolean; accepted: boolean; active: boolean; ready: boolean;
   terminal?: "stopped" | "interrupted" | "failed"; assistantError?: boolean;
   archiveStopReason?: string;
+  /** 收到 `agent_settled` 时还有未确认的唤醒类通知，结算推迟；保存那次事件，等通知确认或下一次 `agent_settled` 时重新结算。 */
+  deferredSettle?: Record<string, unknown>;
+  /** 重新结算前问不到驱动有没有回合在进行时，稍后再问的定时器。 */
+  recheckTimer?: ReturnType<typeof setTimeout>;
   quota?: { resumeAt: string | null; reason: string };
   resolveReady(): void; rejectReady(error: Error): void; readyPromise: Promise<void>;
   handlePromise: Promise<DriverHandle>; resolveHandle(handle: DriverHandle): void;
@@ -45,6 +55,8 @@ export interface TaskOptions extends BudgetOptions {
   toolStallMinutes?: number; protectedPaths?: string[]; allowedRoots?: string[]; powershell?: boolean;
   defaultSkills?: Partial<Record<"explore" | "review" | "implement", string[]>>;
   quotaRecovery?: "notify" | "auto";
+  /** 推迟的结算重新核对时问不到回合状态，再问一次前等待的毫秒数；只供测试调整，不在配置文件里开放。 */
+  deferredSettleRetryMs?: number;
 }
 function data(response: RpcResponse): Record<string, unknown> {
   if (response.success !== true) throw new Error("pi 拒绝了控制命令");
@@ -248,7 +260,10 @@ export class TaskManager {
     }
   }
   private transition(...args: Parameters<Store["transition"]>): TaskRow {
-    const result = this.store.transition(...args);
+    return this.afterTransition(this.store.transition(...args));
+  }
+  /** 状态迁移提交后的推送、通知和存档核对。 */
+  private afterTransition(result: TaskRow): TaskRow {
     this.sessions.status(result.agora_session_id);
     if (TERMINAL.includes(result.status)) {
       this.notifyConvener(result);
@@ -261,7 +276,7 @@ export class TaskManager {
     this.store.run("UPDATE agora_sessions SET archive_error=?,archive_state='suspect',revision=revision+1 WHERE id=?", message.slice(0, 2000), sessionId);
     this.store.change("session", sessionId);
     const session = this.store.session(sessionId);
-    for (const recipient of new Set([session.convener_id, "user"])) if (recipient) this.store.notice(recipient, `archive:${sessionId}:verification-error:${recipient}`, "archive:warning", { agoraSessionId: sessionId, archiveState: "suspect", summary: "存档校验未完成，请查看诊断", diagnostic: message.slice(0, 2000) });
+    for (const recipient of new Set([session.convener_id, "user"])) if (recipient) this.store.notice(recipient, `archive:${sessionId}:verification-error:${recipient}`, "archive:warning", { agoraSessionId: sessionId, ...archiveNoticeTarget(this.store, session.task_id, sessionId), archiveState: "suspect", summary: "存档校验未完成，请查看诊断", diagnostic: message.slice(0, 2000) });
   }
   private checkArchive(sessionId: string, endedRun?: { runId: string; reason: string }): void {
     const check = (async () => {
@@ -278,7 +293,8 @@ export class TaskManager {
     const parent = this.store.get<TaskRow>("SELECT t.* FROM tasks t JOIN agora_sessions s ON s.id=t.agora_session_id WHERE s.principal_id=?", task.convener_id);
     // 等待下级的父任务必须进入真实回合；其余静默消息只投递。
     if (notify === "silent" && parent?.status !== "waiting_children") return;
-    this.store.run("UPDATE outbox SET payload=json_set(payload,'$.triggerTurn',json('true')) WHERE recipient_id=? AND acked_at IS NULL AND json_extract(payload,'$.taskId')=? AND json_extract(payload,'$.generation')=?", task.convener_id, task.id, task.generation);
+    // 警告类通知（如存档警告）也带 taskId 和 generation，但不需要召集人采取行动，不跟着终态通知唤醒。
+    this.store.run("UPDATE outbox SET payload=json_set(payload,'$.triggerTurn',json('true')) WHERE recipient_id=? AND acked_at IS NULL AND kind NOT LIKE '%:warning' AND json_extract(payload,'$.taskId')=? AND json_extract(payload,'$.generation')=?", task.convener_id, task.id, task.generation);
     this.wake(task.convener_id);
   }
   private releaseSlot(runtime: Runtime): void {
@@ -328,16 +344,7 @@ export class TaskManager {
           if (message?.role === "assistant") runtime.assistantError = message.stopReason === "error" || !!message.errorMessage;
         }
         if (event.type === "agent_settled" && runtime.accepted && !runtime.stopped) {
-          void this.control(taskId, async () => {
-            try { await this.settle(runtime, event); }
-            catch {
-              runtime.stopped = true;
-              runtime.terminal = "interrupted";
-              const latest = this.store.task(taskId);
-              if (latest.status === "running") this.transition(latest, "interrupted", "结果读取失败，任务不会自动重放", runId);
-              try { await handle.stop(); } finally { this.auth.revokeRun(runId); this.releaseSlot(runtime); }
-            }
-          }).catch(() => {});
+          void this.control(taskId, () => this.settleOrInterrupt(runtime, event)).catch(() => {});
         }
       });
       handle.onExit(exit => {
@@ -390,7 +397,6 @@ export class TaskManager {
       // Harness 拒绝拉起或运行时核对不通过时，把原因（含版本号）写进任务状态说明。
       const refusal = harnessRefusal(error), detail = String((error as Error)?.message).slice(0, 1200);
       const refusalMessage = refusal === "environment" ? detail : refusal === "runtime_check" ? `${messages.runtime_check_failed}：${detail}` : undefined;
-      const message = runtime.stopped && failureCode !== "permission_check_failed" ? "运行已停止，任务不会自动重放" : `任务启动失败：${refusalMessage ?? messages[failureCode]}`;
       let stopped = false;
       if (runtime.handle) {
         try { await runtime.handle.stop(); stopped = true; }
@@ -405,8 +411,17 @@ export class TaskManager {
           JSON.stringify({ message: "启动失败，写者退出状态待复查", diagnostic: failureDiagnostic(error) }).replaceAll(ticket, "[已隐藏启动凭证]"), runId);
       }
       if (stopped) this.store.run("UPDATE process_runs SET state='exited',exited_at=COALESCE(exited_at,?) WHERE id=?", now(), runId);
+      // 就绪前退出时真正的原因（如模型不存在）只在子进程的标准错误输出里；停止之后输出已经读完，摘录放进说明。
+      let reason = refusalMessage ?? messages[failureCode];
+      if (failureCode === "exited_before_ready" && runtime.handle) {
+        let excerpt = "";
+        try { excerpt = stderrExcerpt(runtime.handle.diagnostics().stderr.replaceAll(ticket, "[已隐藏启动凭证]")); } catch { /* 诊断不可用时只写原因分类。 */ }
+        if (excerpt) reason = `${reason}：${excerpt}`;
+      }
+      const message = runtime.stopped && failureCode !== "permission_check_failed" ? "运行已停止，任务不会自动重放" : `任务启动失败：${reason}`;
       const latest = this.store.task(taskId);
-      if (["created", "running", "waiting_decision", "waiting_children"].includes(latest.status)) this.transition(latest, runtime.terminal ?? (task.status === "created" ? "failed" : "interrupted"), message, runId);
+      // 原因同时写进状态说明，pane 的状态投影只读它，不读结果正文。
+      if (["created", "running", "waiting_decision", "waiting_children"].includes(latest.status)) this.transition(latest, runtime.terminal ?? (task.status === "created" ? "failed" : "interrupted"), message, runId, undefined, undefined, message);
       this.releaseSlot(runtime);
     } finally { if (runtime.timer) clearTimeout(runtime.timer); }
   }
@@ -449,21 +464,82 @@ export class TaskManager {
     }).catch(() => {});
     return { stopped: true };
   }
+  private async settleOrInterrupt(runtime: Runtime, event: Record<string, unknown>): Promise<void> {
+    try { await this.settle(runtime, event); }
+    catch {
+      runtime.stopped = true;
+      runtime.terminal = "interrupted";
+      const latest = this.store.task(runtime.taskId);
+      if (latest.status === "running") this.transition(latest, "interrupted", "结果读取失败，任务不会自动重放", runtime.runId);
+      try { await runtime.handle?.stop(); } finally { this.auth.revokeRun(runtime.runId); this.releaseSlot(runtime); }
+    }
+  }
+  /**
+   * 受管子会话确认了一条通知。结算因待投递的唤醒类通知推迟时，在 pi 没有回合进行的情况下重新结算：
+   * 扩展可能只把通知写进会话而不启动回合（它取到的是更早的副本），这时不会再有 `agent_settled`。
+   * 回合进行中时不动，由它的 `agent_settled` 结算。
+   */
+  noticeAcked(conn: Connection): void {
+    if (conn.type !== "agent:child") return;
+    const runtime = [...this.runtimes.values()].find(value => value.runId === conn.runId);
+    if (runtime) this.recheckDeferred(runtime);
+  }
+  /**
+   * 推迟的结算在没有回合进行时重新结算。问不到驱动时不能排除新回合正在进行，不按旧答复结算，稍后再问；
+   * 其间新回合的 `agent_settled` 照常结算。一直问不到时，驱动的心跳会判定进程或 RPC 故障并停止运行，
+   * 退出处理把任务转为 `interrupted` 并释放名额；任务不在 `running` 后不再重试。
+   */
+  private recheckDeferred(runtime: Runtime): void {
+    if (runtime.recheckTimer) { clearTimeout(runtime.recheckTimer); runtime.recheckTimer = undefined; }
+    if (!runtime.deferredSettle || runtime.stopped) return;
+    void this.control(runtime.taskId, async () => {
+      const event = runtime.deferredSettle;
+      if (!event || runtime.stopped || this.store.task(runtime.taskId).status !== "running") return;
+      let active: boolean;
+      try { active = await runtime.handle!.turnInProgress(); }
+      catch {
+        if (runtime.deferredSettle === event && !runtime.stopped && !runtime.recheckTimer) {
+          runtime.recheckTimer = setTimeout(() => this.recheckDeferred(runtime), this.options.deferredSettleRetryMs ?? 5_000);
+          runtime.recheckTimer.unref();
+        }
+        return;
+      }
+      if (active || runtime.deferredSettle !== event || runtime.stopped) return;
+      await this.settleOrInterrupt(runtime, event);
+    }).catch(() => {});
+  }
+  /** 任务的会话是否还有未确认、会启动回合的通知。 */
+  private pendingWake(task: TaskRow): boolean {
+    const principal = this.store.session(task.agora_session_id).principal_id;
+    return !!this.store.get(`SELECT 1 FROM outbox o WHERE o.recipient_id=? AND ${WAKING_NOTICE} LIMIT 1`, principal);
+  }
   private async settle(runtime: Runtime, event: Record<string, unknown>): Promise<void> {
     const task = this.store.task(runtime.taskId);
+    runtime.deferredSettle = undefined;
     if (task.status !== "running" || runtime.stopped) return;
     const handle = runtime.handle!;
     if (runtime.quota) { await this.pauseQuota(runtime); return; }
+    // 扩展会把忙时到达的通知留到 agent_settled 之后一起投递并启动新回合，这时按旧答复结算会丢掉新回合的结果。
+    // 保持 running 和推理名额，等下一次 agent_settled 或这些通知确认后再结算；中止时不等。
+    if (!event.aborted && this.pendingWake(task)) { runtime.deferredSettle = event; return; }
     const last = data(await handle.send({ type: "get_last_assistant_text" }, { timeoutMs: 10_000 }));
     const usage = data(await handle.send({ type: "get_session_stats" }, { timeoutMs: 10_000 }));
     const lastError = runtime.assistantError;
-    const children = this.store.get("SELECT id FROM tasks WHERE parent_task_id=? AND status NOT IN ('completed','failed','stopped','interrupted') LIMIT 1", task.id);
-    const requests = this.store.get("SELECT id FROM requests WHERE task_id=? AND state IN ('open','escalated') LIMIT 1", task.id);
-    const status = event.aborted ? "interrupted" : lastError ? "failed" : requests ? "waiting_decision" : children ? "waiting_children" : "completed";
     const result = typeof last.text === "string" ? last.text : "";
     if (runtime.stopped || this.store.task(task.id).status === "budget_paused") return;
-    this.budgets.requireAvailable(this.store.task(task.id));
-    this.transition(task, status, result, runtime.runId, usage);
+    // 两次 RPC 期间下级可能已经完成并发来唤醒类通知（本任务仍占着名额，唤醒调度会跳过它）。
+    // 通知、下级和提问在提交结算的同一个事务里重新核对，还有待投递的唤醒类通知就继续推迟。
+    const settled = this.store.transaction(() => {
+      if (!event.aborted && this.pendingWake(task)) return undefined;
+      const children = this.store.get("SELECT id FROM tasks WHERE parent_task_id=? AND status NOT IN ('completed','failed','stopped','interrupted') LIMIT 1", task.id);
+      const requests = this.store.get("SELECT id FROM requests WHERE task_id=? AND state IN ('open','escalated') LIMIT 1", task.id);
+      const status = event.aborted ? "interrupted" : lastError ? "failed" : requests ? "waiting_decision" : children ? "waiting_children" : "completed";
+      this.budgets.requireAvailable(this.store.task(task.id));
+      return this.store.transition(task, status, result, runtime.runId, usage);
+    });
+    if (!settled) { runtime.deferredSettle = event; return; }
+    this.afterTransition(settled);
+    const status = settled.status;
     if (!["interrupted", "failed"].includes(status)) this.store.run("UPDATE tasks SET recovery_attempts=0 WHERE id=?", task.id);
     this.releaseSlot(runtime);
 
@@ -641,6 +717,8 @@ export class TaskManager {
     this.acl.task(conn, task, "status");
     if (conn.type === "agent:child" && task.convener_id !== conn.principalId) return { ...taskSummary(task), budget: this.budgets.view(task), usage: this.store.usage(taskId), treeUsage: this.store.usage(taskId, true) };
     const generation = this.store.get<{ result_text: string | null }>("SELECT result_text FROM task_generations WHERE task_id=? AND generation=?", taskId, task.generation);
+    // 召集人自己查到了终态，对应的终态通知仍然投递，但不再单独唤醒它。
+    if (TERMINAL.includes(task.status) && conn.principalId === task.convener_id) this.markTerminalNoticesProcessed(task.convener_id, taskId, task.generation);
     return { ...taskSummary(task), budget: this.budgets.view(task), thinking: task.thinking, cwd: task.cwd, prompt: task.prompt, usage: this.store.usage(taskId), treeUsage: this.store.usage(taskId, true), resultText: generation?.result_text ?? null, worktree: this.worktrees.get(taskId) };
   }
   result(conn: Connection, taskId: string, generation?: number) {
@@ -651,8 +729,14 @@ export class TaskManager {
     if (!Number.isSafeInteger(gen) || gen < 1) invalid("代数无效");
     const row = this.store.get<{ status: string; result_text: string | null; usage: string | null; agora_session_id: string | null }>("SELECT status,result_text,usage,agora_session_id FROM task_generations WHERE task_id=? AND generation=?", taskId, gen);
     if (!row) throw new AgoraError(404, "not_found", "任务代数不存在");
-    if (["completed", "failed", "interrupted"].includes(row.status)) this.store.run("UPDATE outbox SET processed_at=COALESCE(processed_at,?) WHERE id IN (SELECT id FROM outbox WHERE recipient_id=? AND dedupe_key LIKE ? AND processed_at IS NULL LIMIT 200)", now(), task.convener_id, `task:${taskId}:${gen}:%`);
+    // 只有直接召集人自己查到终态才算看过结果；上层或宿主读取不影响召集人的唤醒。
+    if (TERMINAL.includes(row.status) && conn.principalId === task.convener_id) this.markTerminalNoticesProcessed(task.convener_id, taskId, gen);
     return { taskId, budget: this.budgets.view(task), agoraSessionId: row.agora_session_id ?? task.agora_session_id, generation: gen, status: row.status, resultText: row.result_text, usage: { ...(row.usage ? JSON.parse(row.usage) : {}), ...this.store.usage(taskId) }, generationUsage: this.store.usage(taskId, false, gen), treeUsage: this.store.usage(taskId, true), worktree: this.worktrees.get(taskId) };
+  }
+  /** 把召集人收到的、这个任务这一代的任务通知标为业务已处理（processed_at）。收件箱把它报为 processed，扩展据此不单独唤醒。 */
+  private markTerminalNoticesProcessed(convenerId: string, taskId: string, generation: number): void {
+    // 已取走但还没确认的通知立即重新可见，扩展队列里等待投递的那份换成带 processed 的新内容。
+    this.store.run("UPDATE outbox SET processed_at=COALESCE(processed_at,?),visible_after=CASE WHEN acked_at IS NULL THEN 0 ELSE visible_after END WHERE id IN (SELECT id FROM outbox WHERE recipient_id=? AND dedupe_key LIKE ? AND processed_at IS NULL LIMIT 200)", now(), convenerId, `task:${taskId}:${generation}:%`);
   }
   list(conn: Connection, scope: string, limit: number, cursor: number, statuses: string[] = []) {
     this.auth.requireAgent(conn);
@@ -1097,7 +1181,7 @@ export class TaskManager {
     }
     let cursor = "";
     while (true) {
-      const rows = this.store.all<{ id: string }>("SELECT p.id FROM principals p WHERE p.type='agent:child' AND p.id>? AND EXISTS(SELECT 1 FROM outbox o WHERE o.recipient_id=p.id AND o.acked_at IS NULL AND o.processed_at IS NULL AND (json_extract(o.payload,'$.triggerTurn')=1 OR (COALESCE(json_extract(o.payload,'$.notify'),'wake')<>'silent' AND COALESCE(json_extract(o.payload,'$.silent'),0)<>1))) ORDER BY p.id LIMIT 200", cursor);
+      const rows = this.store.all<{ id: string }>(`SELECT p.id FROM principals p WHERE p.type='agent:child' AND p.id>? AND EXISTS(SELECT 1 FROM outbox o WHERE o.recipient_id=p.id AND ${WAKING_NOTICE}) ORDER BY p.id LIMIT 200`, cursor);
       if (!rows.length) break;
       for (const row of rows) { cursor = row.id; this.wake(row.id); }
     }
