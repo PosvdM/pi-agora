@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startDaemon } from '../packages/daemon/dist/index.js';
+import { localBudgetDay } from '../packages/daemon/dist/budgets.js';
 import { connectHost } from '../packages/protocol/dist/client.js';
 
 // 对应 docs/security.md“Agent 的拒绝码”表：每个“入口 × 拒绝码”至少一个用例，构造出该码的条件成立时返回它。
@@ -62,8 +63,8 @@ async function setup(t) {
   const cli = await connect('host:cli'), m1 = await connect('agent:main'), m2 = await connect('agent:main');
   t.after(async () => { clients.forEach(client => client.close()); await daemon.close({ force: true, timeoutMs: 1000 }); await rm(home, { recursive: true, force: true }); });
   // client 可以是 connectHost 的客户端，也可以是模拟运行的句柄（子代理的连接 token）。
-  const http = async (client, method, route, body) => {
-    const response = await fetch(daemon.url + route, { method, headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${client.token}`, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000) });
+  const http = async (client, method, route, body, headers = {}) => {
+    const response = await fetch(daemon.url + route, { method, headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${client.token}`, 'Content-Type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000) });
     return { status: response.status, body: await response.json() };
   };
   const refused = (result, status, code) => {
@@ -129,9 +130,16 @@ test('limits：forbidden、conflict、根任务增额超封顶为 budget_cap_exc
   f.refused(await f.http(f.m1, 'POST', `/v1/tasks/${root.taskId}/limits`, { maxTokens: 20, expectedGeneration: 9 }), 409, 'conflict');
   f.refused(await f.http(f.m1, 'POST', `/v1/tasks/${root.taskId}/limits`, { maxTokens: 201 }), 403, 'budget_cap_exceeded');
   assert.deepEqual(await f.audit(root.taskId, 'agora.task.limits'), [['agora.task.limits', m1Id, 'rejected', 'budget_cap_exceeded']]);
-  // 每日封顶：当日已授予 10，剩余 990；单树封顶放宽后增额 991。
+  // 每日封顶：按本地日期在今天和明天各记一笔 500 的 Agent 授予，当日剩余至多 500，用例跨过本地午夜也成立；
+  // 单树封顶放宽后增额 501。
+  const today = new Date(), tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1, 12);
+  for (const day of [localBudgetDay(today), localBudgetDay(tomorrow)]) {
+    f.daemon.store.run("INSERT INTO budget_grants(id,resource_id,principal_id,day,tokens,granted_as,created_at) VALUES(?,?,?,?,500,'agent',?)", randomUUID(), root.taskId, m1Id, day, new Date().toISOString());
+  }
   await f.cli.request('POST', '/v1/settings/agentLimitCap', { value: { perTaskFactor: 20, dailyTokens: 1000 } });
-  f.refused(await f.http(f.m1, 'POST', `/v1/tasks/${root.taskId}/limits`, { maxTokens: 10 + 991 }), 403, 'budget_cap_exceeded');
+  const daily = await f.http(f.m1, 'POST', `/v1/tasks/${root.taskId}/limits`, { maxTokens: 10 + 501 });
+  f.refused(daily, 403, 'budget_cap_exceeded');
+  assert.ok(daily.body.error.details.dailyRemaining <= 500, JSON.stringify(daily.body));
   assert.equal(f.daemon.store.task(root.taskId).max_tokens, 10);
 
   // 用户把根任务预算提到 900 后封顶调回 200：Agent 降额到 300（仍高于封顶）和保持不变都不检查封顶。
@@ -248,6 +256,51 @@ test('只对 host 开放的入口：agent:main 和 agent:child 得到 forbidden 
     // 释放租约后连接不再绑定 principal，审计的发起方记为连接类型。
     assert.deepEqual((await f.audit(target, action)).at(-1), [action, 'agent:main', 'rejected', 'lease_required'], action);
   }
+});
+
+test('主会话租约被用户经 host 清空后，原连接带幂等键的请求在幂等处理之前得到 lease_required，不写审计也不留操作记录；不带幂等键时写审计', async t => {
+  const f = await setup(t), m1Id = f.principalOf(f.m1);
+  const root = await f.spawn(f.m1);
+  const sessionId = f.daemon.store.task(root.taskId).agora_session_id;
+  const entries = [
+    ['agora.archive.delete', sessionId, `/v1/sessions/${sessionId}/archive/delete`, { expectedRevision: f.daemon.store.session(sessionId).revision }],
+    ['agora.settings.set', 'tokenAccounting', '/v1/settings/tokenAccounting', { value: 'uncached' }],
+    ['agora.security.acknowledge', 'al_missing', '/v1/security/alerts/al_missing/acknowledge', { revision: 1 }],
+    ['agora.principal.takeover', m1Id, `/v1/principals/${m1Id}/takeover`, {}],
+    ['agora.task.takeover', root.taskId, `/v1/tasks/${root.taskId}/takeover`, {}],
+  ];
+  const cleared = await f.http(f.cli, 'POST', `/v1/principals/${m1Id}/takeover`, {});
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
+  assert.equal(cleared.body.released, true);
+  // 与释放租约不同，m1 的连接仍绑定原 principal，所以带幂等键的请求进入幂等处理。
+  assert.equal(f.principalOf(f.m1), m1Id);
+  const operations = () => f.daemon.store.get('SELECT COUNT(*) AS n FROM operations WHERE principal_id=?', m1Id).n;
+  for (const [action, target, route, body] of entries) {
+    const before = await f.audit(target, action);
+    f.refused(await f.http(f.m1, 'POST', route, body, { 'Idempotency-Key': `lease-${action}` }), 409, 'lease_required');
+    assert.deepEqual(await f.audit(target, action), before, action);
+    assert.equal(operations(), 0, action);
+    f.refused(await f.http(f.m1, 'POST', route, body), 409, 'lease_required');
+    assert.deepEqual(await f.audit(target, action), [...before, [action, m1Id, 'rejected', 'lease_required']], action);
+  }
+});
+
+test('同一幂等键：第一次已结束时返回保存的结果，不再做接管检查；记录在创建 24 小时后清理，之后重新检查；仍在执行时返回 202', async t => {
+  const f = await setup(t);
+  const root = await f.spawn(f.m1);
+  const route = `/v1/tasks/${root.taskId}/limits`, key = { 'Idempotency-Key': 'limits-once' };
+  const first = await f.http(f.m1, 'POST', route, { maxTokens: 20 }, key);
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  await f.takeOver(root.taskId);
+  assert.deepEqual(await f.http(f.m1, 'POST', route, { maxTokens: 20 }, key), first);
+  // 记录创建超过 24 小时后被清理，同键请求按新请求处理，重新检查并得到 task_taken_over。
+  f.daemon.store.run('UPDATE operations SET created_at=? WHERE key=?', Date.now() - 86_400_000 - 1000, 'limits-once');
+  f.refused(await f.http(f.m1, 'POST', route, { maxTokens: 20 }, key), 403, 'task_taken_over');
+  // 同键的操作尚未结束时，重试只得到 202 和操作的当前状态。
+  f.daemon.store.run("UPDATE operations SET state='in_progress',status=NULL,result=NULL WHERE key=?", 'limits-once');
+  const pending = await f.http(f.m1, 'POST', route, { maxTokens: 20 }, key);
+  assert.equal(pending.status, 202, JSON.stringify(pending.body));
+  assert.equal(pending.body.operation.state, 'in_progress');
 });
 
 test('答复、取消提问：task_taken_over、forbidden、conflict', async t => {
