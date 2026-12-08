@@ -195,7 +195,7 @@ implement 档位可以用 shell 运行 skill 附带的脚本。shell 不做路�
 - spawn、recover 和在线删除存档涉及异步的文件或进程操作，执行结束后再写 `applied` 或 `rejected` 审计。在线删除存档另在删除任何文件之前写一条 `executing` 审计；只有 `executing`、没有后续结果的记录，表示 daemon 在删除过程中退出，存档可能已部分删除。
 - 设置修改和确认知悉由 `packages/daemon/src/security.ts` 直接执行，在同一事务里写审计。
 - 业务层的状态检查照常进行：提问已不是 `open`、`escalated` 时返回 `409 already_handled`，`expectedRevision` 不符时返回 `409 conflict`。
-- 幂等键照常生效：同一 `Idempotency-Key` 的重试返回第一次的结果，不重复执行。
+- 幂等键照常生效：操作记录保留期内，同一 `Idempotency-Key` 的操作只执行一次。重试返回什么、何时重新检查，见 [integration.md](integration.md#幂等)。
 
 ### Agent 的拒绝码
 
@@ -214,11 +214,11 @@ implement 档位可以用 shell 运行 skill 附带的脚本。shell 不做路�
 | recover（`POST /v1/tasks/:id/recover`，含 `mode: "abandon"`） | `403 task_taken_over` | 目标在已被接管的子树里；`mode` 为 `abandon` 时，另外在目标子树里有已被接管、又不是调用方自己所属的任务时出现 | 两者 | 不写 |
 | recover | `403 forbidden` | 目标任务的召集人不是调用方 | 两者 | 不写 |
 | recover | `409 conflict` | 请求带 `expectedRevision` 或 `expectedGeneration`，与任务当前的值不同 | 两者 | 不写 |
-| 在线删除存档（`POST /v1/sessions/:id/archive/delete`） | `403 task_taken_over` | 会话属于某个任务，该任务在已被接管的子树里 | `agent:main` | `agora.archive.delete`，`target` 为会话 ID，`rejected`，`reason` 为返回的错误码。身份检查和参数检查的拒绝同样记录 |
+| 在线删除存档（`POST /v1/sessions/:id/archive/delete`） | `403 task_taken_over` | 会话属于某个任务，该任务在已被接管的子树里 | `agent:main` | `agora.archive.delete`，`target` 为会话 ID，`rejected`，`reason` 为返回的错误码。身份检查和参数检查的拒绝同样记录，例外见表后的“不写审计的情况” |
 | 在线删除存档 | `403 forbidden` | 会话不是调用方自己的会话，调用方也不是会话所属任务或其任一祖先任务的召集人 | `agent:main`；`agent:child` 在身份检查时得到 | 同上 |
 | 在线删除存档 | `409 conflict` | `expectedRevision` 与会话当前的 `revision` 不同 | `agent:main` | 同上 |
 | 在线删除存档 | `403 user_required` | 会话是调用方自己的，或调用方是会话所属任务或其祖先任务的召集人，且版本相符。主 Agent 能读取的存档也只能由用户删除 | `agent:main` | 同上 |
-| 修改设置、确认知悉警告、接管主会话租约、接管任务 | `403 forbidden` | 这些入口只对 host 开放，在身份检查时拒绝 | 两者；未持有租约的 `agent:main` 得到 `409 lease_required` | 对应动作名，`rejected`，`reason` 为返回的错误码 |
+| 修改设置、确认知悉警告、接管主会话租约、接管任务 | `403 forbidden` | 这些入口只对 host 开放，在身份检查时拒绝 | 两者；未持有租约的 `agent:main` 得到 `409 lease_required` | 对应动作名，`rejected`，`reason` 为返回的错误码，例外见表后的“不写审计的情况” |
 | 答复、取消提问（`POST /v1/requests/:id/answer`、`/cancel`） | `403 task_taken_over` | 提问所属的任务（子代理提问时它所在的任务）在已被接管的子树里。主 Agent 发给用户的提问没有所属任务，不会得到它 | 两者 | 不写 |
 | 答复提问 | `403 forbidden` | 调用方不是提问当前的接收方。转给用户的提问接收方是 `user`，Agent 答复都得到它 | 两者 | 不写 |
 | 取消提问 | `403 forbidden` | 提问的接收方是 `user`，或状态是 `escalated`，或调用方既不是提问方也不是当前接收方 | 两者 | 不写 |
@@ -230,12 +230,24 @@ implement 档位可以用 shell 运行 skill 附带的脚本。shell 不做路�
 - **调低预算**：请求的 `maxTokens` 是数字且小于任务当前的预算。
 - **目标子树里有已被接管、又不是调用方自己所属的任务**：目标和它的全部后代中，有已被用户接管的任务，且不是调用方自己所属的任务。例如子代理所属的任务是父任务子树里唯一被接管的任务时，它请求调低父任务的预算不满足这个条件，得到的是 `forbidden`（父任务的召集人不是它）。这项检查对调用方自己召集的任务同样适用。
 
+不写审计的情况：表中写审计的入口，下面这些拒绝也不写审计。
+
+- 认证失败（`401`），以及请求体不是 JSON 对象、超过大小限制或 `Content-Type` 不是 JSON（`400`、`413`、`415`）。这些检查在进入路由之前。
+- 请求带 `Idempotency-Key`，且连接已绑定 principal（host 连接、协作会话，以及注册或认领成功后未释放租约的主会话连接；租约被接管或过期后连接仍绑定原 principal）。daemon 在幂等处理之前先做身份与租约检查，这一步返回的 `409 lease_required`、`403 run_not_ready` 不写审计，也不保存操作记录；幂等键无效（`400 invalid_params`）和同键参数不同（`409 idempotency_mismatch`）同样不写。例如用户经 host 的接管入口转移或清空主会话租约后，原连接带新的幂等键请求在线删除存档或只对 host 开放的入口，得到 `409 lease_required`，不留审计；同一连接不带幂等键时得到同样的错误码，写 `rejected` 审计，`requested_by` 为该主会话的 principalId。
+- 主会话连接释放租约后不再绑定 principal，它带的幂等键被忽略，请求按不带幂等键处理，表中写审计的入口照常写，`requested_by` 为 `agent:main`。
+- 同键重试返回保存的结果或 `202` 时不执行，也不写审计。
+
 多个条件同时成立时返回哪一个，只保证下面两条，其余不作承诺：
 
 1. **身份与租约检查在表中的拒绝码之前。** daemon 先认证连接（`401 unauthenticated`、`401 token_expired`），再检查身份与租约，可能返回 `409 lease_required`（`agent:main` 未持有租约）、`403 run_not_ready`（`agent:child` 未通过最终就绪核对）或 `403 forbidden`（入口只对主会话或 host 开放）。请求到达时这些检查不通过，就返回其中的错误码，不会返回表中的拒绝码。spawn 和 recover 在异步步骤之后还会再检查一次，期间失去租约或运行退出时，也会在其他检查之后得到这些错误码。对所有请求都相同的检查不在此列：带 `Origin` 头（`403 forbidden`）、`Host` 不符（`400 invalid_host`）和协议版本不符（`426`）在认证之前；请求体不是 JSON 对象或超过大小限制（`400`、`413`、`415`）在认证之后、身份检查之前。
 2. **已被接管的资源先返回 `task_taken_over`。** limits、recover、在线删除存档、答复和取消提问中，`task_taken_over` 的第一个条件（目标、会话所属的任务或提问所属的任务在已被接管的子树里）成立时，身份与租约检查之后返回 `403 task_taken_over`，不会返回表中该入口的其他拒绝码。这一条只针对这个条件：“目标子树里有已被接管的任务”与其他拒绝码同时成立时返回哪一个不作承诺；参数错误、目标不存在与它的先后也不作承诺。只对 host 开放的入口按第 1 条在身份检查时返回 `forbidden`。
 
-同一 `Idempotency-Key` 的重试在身份与租约检查之后直接返回第一次的结果，不再做表中的检查，第 2 条对它不适用。
+带 `Idempotency-Key` 的请求按 [integration.md](integration.md#幂等) 的规则处理。与本节有关的是：
+
+- 身份与租约检查总在查找操作记录之前，第 1 条照常适用。
+- 找到同键、同参数的记录且第一次请求已结束时，返回保存的状态码和响应体，不做表中的检查，第 2 条不适用。例如主 Agent 带幂等键调整预算成功后，用户接管了该任务，主 Agent 用同一键、同一请求重试，仍得到第一次的 `200`。
+- 第一次请求仍在执行时，返回 `202` 和操作的当前状态，不是最终结果。
+- 记录在第一次请求到达 24 小时后清理。清理之后，同一键的请求按新请求处理，重新做表中的全部检查；上例这时得到 `403 task_taken_over`。
 
 提问由用户答复后，`answeredBy` 为 `user`，`answeredVia` 为 `{ requestedBy: "host:cli" | "host:pane" }`，保存在 `requests.answered_via`，不接受调用方提供。
 
@@ -378,7 +390,7 @@ daemon 在 `security_alerts` 表里保存安全警告。唯一的警告是 `budg
 
 ## 审计
 
-用户级操作的执行与拒绝（含 Agent 超过预算封顶被拒）、HTTP 任务预算调整、安全设置修改、确认知悉、磁盘预算配置的导入及安全警告写入 `security_audit`。实际字段如下：
+用户级操作的执行与拒绝（含 Agent 超过预算封顶被拒）、HTTP 任务预算调整、安全设置修改、确认知悉、磁盘预算配置的导入及安全警告写入 `security_audit`。Agent 被拒绝时哪些情况写、哪些不写，见[Agent 的拒绝码](#agent-的拒绝码)。实际字段如下：
 
 | 字段 | 说明 |
 | --- | --- |

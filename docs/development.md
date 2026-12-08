@@ -168,7 +168,7 @@ shutdown 默认排空，超时后保留 daemon；force 中断并清理运行。�
 | `test/session-persistence-1d.test.mjs` | 真实单槽队列 tail 等待与启动重同步、ENOSPC/EIO 部分写入重试、新 reader 精确一次、提交中子进程退出与临时文件隔离 |
 | `test/archive-security-1d.test.mjs` | host 在线删除及审计、主 Agent 被拒（`user_required`）、版本与执行前复核、任务控制和归档屏障、会话 ACL 与批量 verify 分页 |
 | `test/security-core.test.mjs` | JCS、严格设置、磁盘预算配置导入与警告、确认知悉的 revision、审计、迁移的一致性备份和 DDL 回滚 |
-| `test/agent-refusals.test.mjs` | 真实 daemon / HTTP：[security.md](security.md#agent-的拒绝码)“Agent 的拒绝码”表中每个入口 × 拒绝码在其条件成立时返回该码，以及表中写明的审计；含已被接管的资源带旧版本时先返回 `task_taken_over` |
+| `test/agent-refusals.test.mjs` | 真实 daemon / HTTP：[security.md](security.md#agent-的拒绝码)“Agent 的拒绝码”表中每个入口 × 拒绝码在其条件成立时返回该码，以及表中写明的审计；含已被接管的资源带旧版本时先返回 `task_taken_over`；主会话租约被用户清空后带幂等键的拒绝不写审计；同键重试在用户接管后返回第一次的结果、记录清理后重新检查、未结束时得到 `202` |
 | `test/security-http-1c.test.mjs` | 真实 daemon / HTTP / CLI：host 以用户身份答复、取消、接管和修改设置并写审计，主 Agent 与子代理的 token 和伪造身份字段不能做用户级操作，已删除的端点返回 404，幂等与 revision 冲突 |
 | `test/legacy-db-upgrade.test.mjs` | 用 `ccdc301` 的 daemon 生成的 v7 数据库（`test/fixtures/legacy-db/`，生成脚本同目录）升级到 v8：启动正常，遗留待确认结束并写审计、不执行，等待确认的幂等操作重放得 409，再次启动不重复迁移 |
 | `test/task-security-1c.test.mjs` | main / child / host 资源矩阵、提问 ACL 与答复来源、可达召集人显式接管、host 超封顶授予与 Agent 封顶拒绝、接管边界 / 排队复核 / task_busy / outbox 回滚与重投、祖先替换保留接管；共享日授予与增额差额、settings 优先级和计数口径、整子树预算暂停与尾量去重、同代逐次暂停事件及分别确认、回滚立即重试、单名额与回收后的上级唤醒、quota 自动恢复门禁、逐项显式恢复及重启账本 |

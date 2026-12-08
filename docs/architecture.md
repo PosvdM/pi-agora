@@ -273,7 +273,7 @@ pi 专有的 skill 解析与启动参数位于 `packages/daemon/src/harness/pi/d
 v8 删除设备配对与用户确认留下的数据，daemon 启动时自动完成，不需要用户操作。同一版本的 daemon 协议升到 2，不再接受协议 1 的客户端，升级时要先用新 CLI 运行 `agora shutdown` 停止旧 daemon（见 [integration.md](integration.md#版本协商)）。迁移内容：
 
 - 仍为 `pending` 的待确认结束为 `cancelled`、`confirmation_removed`，正在执行的（`executing`）结束为 `failed`、`operation_interrupted`，各写一条 `via: "offline"` 的审计，`details` 记录原待确认编号。迁移不执行也不重试这些操作；正在执行的那些，旧 daemon 可能已经完成了副作用。
-- 等待确认的幂等操作记录：对应的确认已执行的，取其结果；对应的确认正在执行的，结束为 `409 operation_interrupted`，说明“可能已经执行，重试前请先核对结果”；其余结束为 `409 confirmation_removed`。用同一幂等键重放都不会执行。
+- 等待确认的幂等操作记录：对应的确认已执行的，取其结果；对应的确认正在执行的，结束为 `409 operation_interrupted`，说明“可能已经执行，重试前请先核对结果”；其余结束为 `409 confirmation_removed`。记录保留期内（从原请求到达起 24 小时，见 [integration.md](integration.md#幂等)），用同一幂等键重放都不会执行。
 - 删除 `devices-reset`、`protection-off` 警告（未知悉的各写一条 `cleared` 审计）、待确认通知和变更记录，以及设置项 `userConfirmation`、`everPaired`、`reTofuArmed`、`devicesFingerprint`、`devicesObservedFingerprint`。
 - 删除 `devices`、`pending_confirmations` 表。审计表的 `confirmed_by`、`device_id`、`confirmation_id` 三列并入 `details`（`confirmedBy`、`deviceId`、`confirmationId`）后删除。
 - `budget_grants.confirmed_by` 改名为 `granted_as`：设备签名的授予和 host 的授予记为 `user`，其余记为 `agent`。
