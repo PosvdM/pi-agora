@@ -58,7 +58,7 @@ pi-hostkit        ◄── daemon、extension（pi-pane 服务端也依赖它�
 
 - 地址：`http://127.0.0.1:<port>/v1/...`，端口从 `AGORA_HOME/run/daemon.json` 读取。
 - 鉴权：除 `GET /v1/health` 和 `/v1/auth/*` 外，所有请求带 `Authorization: Bearer <连接 token>`。身份只由 token 决定，请求体里的身份字段一律忽略。
-- **以用户身份执行**：`host:cli`、`host:pane` 调用用户级操作时，daemon 以 `user` 身份直接执行，返回原操作的结果并写审计；不需要额外的请求头。Agent 连接调用时被拒：在线删除存档对 `agent:main` 返回 `403 user_required`；根任务 spawn、limits 超过封顶返回 `403 budget_cap_exceeded`；修改设置、确认知悉、两种接管，以及 `agent:child` 删除存档，返回 `403 forbidden`。原召集人操作已被用户接管的任务、会话或提问时得到 `403 task_taken_over`。逐项对照和审计见 [security.md](security.md#agent-的拒绝码)。范围和审计见 [security.md](security.md#用户级操作的执行)。
+- **以用户身份执行**：`host:cli`、`host:pane` 调用用户级操作时，daemon 以 `user` 身份直接执行，返回原操作的结果并写审计；不需要额外的请求头。Agent 连接调用时被拒绝，各入口可能返回的拒绝码、出现条件和审计见 [security.md](security.md#agent-的拒绝码)；用户级操作的范围和审计见 [security.md](security.md#用户级操作的执行)。
 - 协议版本：每个请求带 `Agora-Protocol: 2`，见“版本协商”。
 - 请求和响应都是 JSON（UTF-8）。时间用 ISO 8601 UTC 字符串。
 - **幂等**：有副作用的 `POST` 支持 `Idempotency-Key` 头，见下文“幂等”。
@@ -74,7 +74,7 @@ pi-hostkit        ◄── daemon、extension（pi-pane 服务端也依赖它�
   | 202 | 不是错误：同一幂等键的操作仍在进行中，带 `operation`（见“幂等”） |
   | 400 | `invalid_params`、`invalid_ref`、`duplicate_role`、`unanswered_objections`、`exceeds_concurrency` |
   | 401 | `unauthenticated`、`token_expired` |
-  | 403 | `forbidden`（权限档位、角色或 ACL 不允许，包括只对 host 开放的入口）、`task_taken_over`（目标任务或其祖先已被用户接管、调用方不在被接管的子树内；调低预算时目标子树里有已被接管的任务也返回它。判定范围和各入口的先后见 [security.md](security.md#agent-的拒绝码)）、`user_required`（业务层判断出的用户级操作，目前只有 `agent:main` 在线删除存档会收到）、`budget_cap_exceeded`（Agent 超过单树或每日封顶）、`budget_limit_exceeded`（下级预算超过祖先） |
+  | 403 | `forbidden`（权限档位、角色或 ACL 不允许，包括只对 host 开放的入口）、`task_taken_over`（目标与已被用户接管的任务有关）、`user_required`（Agent 调用业务层判断出的用户级操作）、`budget_cap_exceeded`（Agent 的授予或增额超过封顶）、`budget_limit_exceeded`（下级预算超过祖先）。Agent 调用用户级操作和管理任务、提问、存档时这些码的出现条件见 [security.md](security.md#agent-的拒绝码) |
   | 404 | `not_found` |
   | 409 | `lease_held`、`conflict`（条件迁移失败）、`invalid_state`、`already_handled`、`idempotency_mismatch`、`harness_refused`（Harness 拒绝运行，见“任务预算、额度与用量字段”中的 skills） |
   | 410 | `cursor_expired` |
@@ -118,7 +118,7 @@ cleanup 在有未提交改动且未指定 `discard` 时返回 `409 worktree_dirt
 
 `POST /v1/tasks` 接受可选 `maxTokens`；`POST /v1/tasks/:id/limits` 使用 `{ maxTokens, expectedRevision? }` 调整子树软预算。`spawn`、详情、结果和 limits 响应的 `budget` 含当前上限、累计用量、剩余量、计数口径与祖先上限 / 用量 / 暂停标志。计数、共享日授予、默认值及 `budget_paused` 的显式恢复规则见 [tasks.md](tasks.md#任务树软预算)。
 
-`POST /v1/tasks/:id/takeover` 是用户级显式接管，可接管召集人仍可达的任务；普通 host 不能直接 recover Agent 资源。原 Agent 的目标 / 子树管理返回 `403 task_taken_over`，相关控制执行中的接管返回 `409 task_busy`；接管保留预算父链和用量归属，展示挂载移到用户任务根。完整边界见 [tasks.md](tasks.md#用户接管)。
+`POST /v1/tasks/:id/takeover` 是用户级显式接管，可接管召集人仍可达的任务；普通 host 不能直接 recover Agent 资源。原 Agent 的目标 / 子树管理返回 `403 task_taken_over`（条件见 [security.md](security.md#agent-的拒绝码)），相关控制执行中的接管返回 `409 task_busy`；接管保留预算父链和用量归属，展示挂载移到用户任务根。完整边界见 [tasks.md](tasks.md#用户接管)。
 
 `POST /v1/tasks` 接受可选的 `skills: string[]`，省略时按权限档位配置默认值，未配置时为空；显式数组覆盖默认值，下级只能取上级名单的子集。错误为 `400 skill_not_found`（未找到、歧义或不可访问）、`403 skill_upgrade`（越出上级名单）和 `409 harness_refused`（解析 skill 要用 Harness 的代码，Harness 整体被拒绝时返回，`message` 是驱动给出的原因，含 pi 版本）。不带 skill 的任务在 Harness 被拒绝时照常创建，随后变为 `failed`，状态说明为“任务启动失败：<原因>”。名字格式遵守 pi skill 规范：至多 64 字符，小写字母、数字和单个连接号，不以连接号开头或结尾。
 
@@ -147,7 +147,7 @@ cleanup 在有未提交改动且未指定 `discard` 时返回 `409 worktree_dirt
 
 `POST /v1/archive/verify` 接受 `{ sessionId? }`。指定 ID 时返回单会话校验结果；省略时按当前身份可见范围分页，查询参数 `limit` 默认 200、上限 200，`cursor` 为不透明水位，响应 `{ items, nextCursor }`，末页 `nextCursor` 为 `null`。CLI 无 ID 时自动跟页并拒绝重复游标。在线校验更新元数据并通知异常；离线校验只读。`GET /v1/status` 返回 `archiveBytes`，是统计时刻 `sessions` 目录下普通文件的字节数；统计期间被重命名或删除的文件和目录不计入，不影响同一目录中其他文件的统计，也不会让状态查询失败。
 
-`POST /v1/sessions/:id/archive/delete` 只接受 `{ expectedRevision? }`，取值为列表、详情或快照返回的会话 `revision`，省略时使用当前会话 revision。在线删除是用户级操作（审计动作 `agora.archive.delete`，目标为会话 ID），只接受 host，主 Agent 得到 `403 user_required`；会话所属的任务在已被用户接管的子树里时得到 `403 task_taken_over`，各拒绝码的先后见 [security.md](security.md#agent-的拒绝码)。版本冲突返回 `409 conflict`，执行时再次核验。daemon 在目标任务控制队列中排空归档并设置删除屏障；执行前复查 ACL、终态、全部 run 的退出 / cleanup、写锁释放和路径证据。无任务关联时返回 `409 archive_offline_required`，要求显式离线维护。删除成功保留元数据并设 `archiveState: "missing"`；规则见 [archive.md](archive.md#保留策略)。
+`POST /v1/sessions/:id/archive/delete` 只接受 `{ expectedRevision? }`，取值为列表、详情或快照返回的会话 `revision`，省略时使用当前会话 revision。在线删除是用户级操作（审计动作 `agora.archive.delete`，目标为会话 ID），只接受 host，Agent 的拒绝码见 [security.md](security.md#agent-的拒绝码)。版本冲突返回 `409 conflict`，执行时再次核验。daemon 在目标任务控制队列中排空归档并设置删除屏障；执行前复查 ACL、终态、全部 run 的退出 / cleanup、写锁释放和路径证据。无任务关联时返回 `409 archive_offline_required`，要求显式离线维护。删除成功保留元数据并设 `archiveState: "missing"`；规则见 [archive.md](archive.md#保留策略)。
 
 ### 运行状态
 
