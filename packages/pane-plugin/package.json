@@ -16,7 +16,7 @@
     "@pi-agora/protocol": "0.1.0"
   },
   "peerDependencies": {
-    "@pi-pane/plugin-api": "github:PosvdM/pi-pane#79f8f1c75a9ca214d601ed2a7309f0052ba447f8"
+    "@pi-pane/plugin-api": "github:PosvdM/pi-pane#5f34ac9a5a42520929ab8d38dd95a14c49da2e16"
   },
   "devDependencies": {
     "@pi-pane/plugin-api": "file:vendor/plugin-api"

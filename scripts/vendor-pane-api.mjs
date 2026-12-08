@@ -8,7 +8,7 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const destination = path.join(root, "packages/pane-plugin/vendor/plugin-api");
 const sourceFile = path.join(destination, "SOURCE.json");
 const repository = "https://github.com/PosvdM/pi-pane.git";
-const commit = "79f8f1c75a9ca214d601ed2a7309f0052ba447f8";
+const commit = "5f34ac9a5a42520929ab8d38dd95a14c49da2e16";
 const files = ["package.json", "src/index.ts", "tsconfig.json"];
 const hash = data => createHash("sha256").update(data).digest("hex");
 const command = process.argv[2] ?? "verify";

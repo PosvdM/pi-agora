@@ -63,7 +63,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: PosvdM/pi-pane
-          ref: 79f8f1c75a9ca214d601ed2a7309f0052ba447f8
+          ref: 5f34ac9a5a42520929ab8d38dd95a14c49da2e16
           path: .pi-tmp-pane-api
           token: ${{ secrets.PANE_SOURCE_TOKEN || github.token }}
       - name: 构建 pi-pane（浏览器联调使用其服务端、前端和测试设施）

@@ -72,10 +72,10 @@ export interface MainSessionInfo {
 }
 
 // 草案，P0 后冻结
-/** 由 pi-pane 服务端填写，插件不能伪造；用于审计和识别发起请求的标签页 */
+/** 由 pi-pane 服务端填写，用于审计。pi-pane 只核对 connectionId 是否为在线的浏览器连接，不能据此确定实际发起请求的标签页 */
 export interface RequestOrigin {
   client: "browser";
-  connectionId: string;  // 发起请求的浏览器标签页连接
+  connectionId: string;  // 请求声明的浏览器连接，收到请求时在线
   receivedAt: string;
 }
 
@@ -403,7 +403,7 @@ export interface FormSubmission {
 
 export type FormSubmitResult =
   | { status: "accepted"; message?: string }
-  | { status: "pending"; message?: string }          // 已受理、仍在处理（如等待用户在场确认）
+  | { status: "pending"; message?: string }          // 已受理、仍在处理（如等待后台服务）
   | { status: "alreadyHandled"; message?: string }   // 已在别处处理
   | { status: "stale"; form: FormSpec }               // 表单已更新，请按新版本重填
   | { status: "failed"; message: string }
