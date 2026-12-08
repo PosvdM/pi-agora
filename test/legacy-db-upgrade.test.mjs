@@ -26,10 +26,12 @@ async function legacyHome(defer, edit) {
   defer(() => rm(home, { recursive: true, force: true }));
   await mkdir(home, { recursive: true });
   await copyFile(sample, path.join(home, 'agora.db'));
-  if (edit) {
-    const db = new DatabaseSync(path.join(home, 'agora.db'));
-    try { edit(db); } finally { db.close(); }
-  }
+  const db = new DatabaseSync(path.join(home, 'agora.db'));
+  try {
+    // daemon 处理幂等请求时删除 24 小时前的操作记录；样本的生成时间是固定的，按刚升级的数据目录把它改为当前时间。
+    db.prepare('UPDATE operations SET created_at=?').run(Date.now());
+    if (edit) edit(db);
+  } finally { db.close(); }
   return home;
 }
 function rows(home, sql, ...args) {
