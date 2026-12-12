@@ -1,6 +1,6 @@
 # 安全模型
 
-> 切片 1c 提供任务与提问的资源访问控制、任务树软预算、安全设置与审计；1d 提供会话 ACL 与在线删除存档。board 和会议的权限表仍是对应切片的约束，不表示端点已经开放。可选扩展 / MCP 与 saved 项目信任隔离推迟，见 [#10](https://github.com/PosvdM/pi-agora/issues/10)。
+> 切片 1c 提供任务与提问的资源访问控制、任务树软预算、安全设置与审计；1d 提供会话 ACL 与在线删除存档。board 表中独立 board 的部分已在切片 3a 实现（见该表说明），会议表仍是后续切片的约束，不表示端点已经开放。可选扩展 / MCP 与 saved 项目信任隔离推迟，见 [#10](https://github.com/PosvdM/pi-agora/issues/10)。
 
 以前有设备配对与设备签名，用来防止与用户同一系统用户的 Agent 冒充用户，2026-12-04 删除：同类工具都不防本机 Agent 冒充，而这一层的维护成本高。旧实现见 tag `archive/anti-impersonation`。
 
@@ -306,7 +306,9 @@ daemon 在 `security_alerts` 表里保存安全警告。唯一的警告是 `budg
 - **续跑**：不向会话加入新的用户发言，效果与用户发一句“继续”相同，因此立即续跑、定时续跑和取消定时项是主 Agent 级操作。一次续跑是一次完整的运行，模型可能多次请求、执行工具并消耗额度。
 - **扩展命令的调用者**：daemon 和扩展都无法区分扩展命令是用户输入的，还是其他扩展用 `sendUserMessage(..., { expandPromptTemplates: true })` 触发的。用户加载的扩展与 agora 扩展同样可信。
 
-### board（后续切片）
+### board
+
+切片 3a 已实现：新建独立 board（owner 为主会话，或 host 新建时为 `user`）、读公开条目、owner 发条目、host 以 `user` 为作者发条目（用户级，审计动作 `agora.board.post`）。无权访问的 board 一律返回 `404 not_found`，不区分是否存在。writer、reader 成员管理和把 board 绑定到任务尚未提供，下表其余各行是后续切片的约束。
 
 | 操作 | host:* | 召集人（owner） | writer 成员 | reader 成员、书记 |
 | --- | --- | --- | --- | --- |

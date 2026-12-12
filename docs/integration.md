@@ -1,6 +1,6 @@
 # 集成协议
 
-> 本文描述完整集成设计。切片 1c 开放任务、提问、最终就绪、安全状态、设置与审计；1d 提供任务存档、会话快照、历史、事件流和在线删除存档。浏览器交互、`/v1/changes` 和按 pane 父节点筛选会话在切片 2 接入；pane、board 和会议按后续切片提供，下表中对应后续切片的端点不表示已经开放。当前实现见 [development.md](development.md)。
+> 本文描述完整集成设计。切片 1c 开放任务、提问、最终就绪、安全状态、设置与审计；1d 提供任务存档、会话快照、历史、事件流和在线删除存档。浏览器交互、`/v1/changes` 和按 pane 父节点筛选会话在切片 2 接入；独立 board 的端点在切片 3a 开放；会议和 pane 的会议部分按后续切片提供，下表中对应后续切片的端点不表示已经开放。当前实现见 [development.md](development.md)。
 
 本文定义 pi-agora 自己对外的接口，以及 agora 如何接入 pi-pane：
 
@@ -194,7 +194,8 @@ cleanup 在有未提交改动且未指定 `discard` 时返回 `409 worktree_dirt
 | 提问 | `POST /v1/requests` | 提问 | 协作会话扩展 |
 | | `GET /v1/requests`、`GET /v1/requests/:id` | 当前身份可见提问，支持 taskId、重复 state 参数及 limit / cursor 分页 | 全部 |
 | | `POST /v1/requests/:id/answer`、`/escalate`、`/cancel` | 答复、逐级转交、取消；保留原 requestId，答案回原提问者 | 直接接收方、未转给用户前的提问者取消、host（以用户身份） |
-| board | `GET /v1/boards/:id`、`GET /v1/boards/:id/entries?afterSeq=` | 元数据、公开条目 | 成员、`host:*` |
+| board | `GET /v1/boards?limit=&cursor=` | board 列表 | `host:*` 全部；Agent 只列自己是成员的 |
+| | `GET /v1/boards/:id`、`GET /v1/boards/:id/entries?afterSeq=\|beforeSeq=&kinds=&limit=`、`?ids=` | 元数据、公开条目（按 `seq` 升序，带当前视图字段） | 成员、`host:*`；无权访问返回 404 |
 | | `POST /v1/boards/:id/entries` | 发条目（`sealed` 仅会议密封阶段） | 成员、召集人、`host:*`（作者为 user，用户级） |
 | | `POST /v1/boards` | 新建独立 board（非会议） | 主会话扩展、`host:*` |
 | 会议 | `POST /v1/meetings` | 召集；名额不足时返回 `queued` 和排队信息 | 主会话扩展、CLI、pane 插件 |
@@ -561,7 +562,7 @@ daemon 不在线时（没有发现记录或 `/v1/health` 传输不可达），CL
 
 - 任务树：`listSessions` 的中立父关系构造节点，`availability` 为 `archived`（文件缺失为 `missing`）；session 节点的 `capabilities` 只有 `open`。会议节点待对应领域实现后由 `getMeeting` 提供。
 - 会话内容：`readUserView` + `projectPartials(await readPartials(id))` 构造会话快照，与在线共用分支和中断块形状；只读。v1 派生水位只在同一内容快照及读取器内有效；raw 分页游标绑定 reader 与 generation，追加、新 reader 和已观察到的 A→B→A 内容变化均使旧游标失效。
-- board、会议：`listBoardEntries`、`getMeeting` 当前返回 `unsupported`；后续领域实现后用于构造相应节点和面板。
+- board：`listBoardEntries` 返回公开条目，与在线接口相同；会议：`getMeeting` 当前返回 `unsupported`。两者用于构造会议节点和面板（切片 3d）。
 - 不提供动作和用户级操作；“待处理”区中 agora 的表单保留显示，提交时提示“agora 未运行”。
 - 每 15 秒重试 `/v1/health`，daemon 恢复后发树 `reset` 并切回在线模式。
 

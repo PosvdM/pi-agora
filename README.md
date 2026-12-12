@@ -2,7 +2,7 @@
 
 pi-agora 是 [pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) 编码智能体的协作引擎。主代理用它把任务派给子代理、召开多模型会议，所有协作会话的完整对话都会永久保存。
 
-> **当前状态：任务核心、安全、存档与 pane 服务端数据插件。** 提供多层子代理、三个权限档位、worktree、返工、提问、恢复、可靠通知、用量、额度暂停、资源访问控制、任务树软预算、用户级操作和审计。`packages/pane-plugin` 提供声明式树、任务动作、表单和安全横幅的数据层；1d 存档已合入，插件适配接入进行中，浏览器联调属于 pane M3。可选扩展 / MCP 白名单及 saved 项目信任的隔离推迟至 [#10](https://github.com/PosvdM/pi-agora/issues/10)，board 和会议属于后续范围。
+> **当前状态：任务核心、安全、存档与 pane 服务端数据插件。** 提供多层子代理、三个权限档位、worktree、返工、提问、恢复、可靠通知、用量、额度暂停、资源访问控制、任务树软预算、用户级操作和审计。`packages/pane-plugin` 提供声明式树、任务动作、表单和安全横幅的数据层；1d 存档已合入，插件适配接入进行中，浏览器联调属于 pane M3。可选扩展 / MCP 白名单及 saved 项目信任的隔离推迟至 [#10](https://github.com/PosvdM/pi-agora/issues/10)。独立 board 已提供（主会话工具 `agora_board`、CLI `agora board`），会议属于后续范围。
 
 
 ## 使用

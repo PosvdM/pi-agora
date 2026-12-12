@@ -75,7 +75,7 @@ type EntryKind =
 - 同一条目被两条新条目分别替代时，当前视图显示为冲突，需要一条 `decision` 或新的合并条目解决。
 - `basedOnSeq` 让读者看到作者依据的是哪个版本。界面上对 `basedOnSeq` 落后于其引用目标的条目标注“基于旧版本”。
 
-“当前视图”是根据条目计算出的投影，不单独存储，可以随时重算。
+“当前视图”是根据条目计算出的投影，不单独存储，可以随时重算。读取接口给每条附上 `supersededBy`、`supersededByOther`、`conflict`、`basedOnOutdated`。`basedOnOutdated` 的判定：某个引用目标的 `seq` 大于本条的 `basedOnSeq`，或该目标的某个替代条目的 `seq` 落在 `basedOnSeq` 与本条 `seq` 之间（作者写这条时没有看到更新的版本）。说明文字由 `boardEntryNotes()` 统一生成。
 
 ## 可见性与密封草稿
 
@@ -130,16 +130,19 @@ type EntryKind =
 ```ts
 // 草案，P0 后冻结
 type AgoraBoardParams =
-  | { action: "read"; boardId?: string; afterSeq?: number; kinds?: EntryKind[]; limit?: number } // limit 默认 30，最大 100
+  | { action: "create"; title: string }                                                       // 新建独立 board
+  | { action: "read"; boardId?: string; afterSeq?: number; beforeSeq?: number; kinds?: EntryKind[]; limit?: number } // limit 默认 30，最大 100
   | { action: "get"; boardId?: string; ids: string[] }                                         // 最多 20 条
   | { action: "post"; boardId?: string; kind: EntryKind; body: string; refs?: EntryRef[];
       supersedes?: string[]; basedOnSeq: number; meta?: Record<string, unknown>;
-      idempotencyKey: string; sealed?: boolean };   // sealed 只在会议密封阶段可用
+      sealed?: boolean };   // sealed 只在会议密封阶段可用
 ```
 
+类型和 schema 在 `packages/protocol/src/board.ts`（`AgoraBoardParams`、`agoraBoardSchema`）。切片 3a 只给主会话注册这个工具；主会话没有绑定的 board，必须给 `boardId`。
+
 - 会话只绑定一个 board 时 `boardId` 可省略。
-- `read` 只返回公开条目，不推进投递位置（投递位置只由投递确认推进）。
-- `post` 的 `idempotencyKey` 由调用方生成，同一 key 重复提交返回第一次的结果，防止工具重试产生重复条目。
+- `read` 只返回公开条目，不推进投递位置（投递位置只由投递确认推进）。`afterSeq` 向后读，`beforeSeq` 向前读，都不给时读最新一页；结果按 `seq` 升序，文本由 `formatBoardEntries()` 排版，超过 24 000 字符的部分只列条目 id。
+- `post` 用工具调用的 `toolCallId` 作 HTTP 幂等键，同一调用重试返回第一次的结果，不产生重复条目。
 - `basedOnSeq` 必填，由 Agent 填写它最后看到的序号。daemon 不校验它是否真实，只用于展示。会议中判断条目是否属于当前阶段用的是 daemon 自己记录的 `phaseEpoch`，不是 `basedOnSeq`。
 - **不提供阻塞等待（wait）**。需要等别人发言时，Agent 结束本轮，由 daemon 在有新条目时唤醒。
 
@@ -162,10 +165,15 @@ type AgoraBoardParams =
 
 | 表 | 内容 |
 | --- | --- |
-| `boards` | Board 字段 |
-| `board_members` | boardId、principalId、role |
-| `board_entries` | BoardEntry 字段；`(board_id, seq)` 唯一；只插入；会议条目另记 `phase_epoch`、`stale` |
-| `board_drafts` | 密封草稿：boardId、authorId、kind、body、refs、meta、createdAt |
+| `boards` | Board 字段，另有 `revision`（每次发条目加一） |
+| `board_members` | boardId、principalId、role、label（作者显示名） |
+| `board_entries` | BoardEntry 字段；`(board_id, seq)` 唯一；只插入（触发器拒绝 UPDATE 和 DELETE）；会议条目另记 `phase_epoch`、`stale`；作者为 user 时 `requested_by` 记实际发起的 host |
+| `board_links` | `refs` 和 `supersedes` 的反查索引（from、to、rel），供当前视图计算；只插入 |
+| `board_drafts` | 密封草稿：每个作者每个阶段一行，同一阶段再次提交替换原草稿；揭示时转为公开条目并删除 |
 | `board_cursors` | boardId、principalId、confirmed_seq、pending_delivery_id、updated_at |
 
-`board_entries` 的插入、`boards.head_seq` 的更新、相关 outbox 投递记录在同一事务内完成。
+`board_entries` 的插入、`board_links` 的写入、`boards.head_seq` 和 `revision` 的更新、变更流记录在同一事务内完成。
+
+`hash` 为 `sha256(JCS({ boardId, seq, kind, authorId, authorLabel, body, refs, supersedes, basedOnSeq, meta, artifactRefs, createdAt }))` 的十六进制，JCS 即 RFC 8785（`packages/daemon/src/security.ts` 的 `jcs`）。
+
+上限：`body` 不超过 16 KiB（UTF-8），`meta` 的规范 JSON 不超过 16 KiB，`refs` 最多 50 条，`supersedes` 最多 20 条；`artifactRefs` 尚未开放，只接受空数组。引用或替代的条目不存在、属于别的 board 时返回 `400 invalid_ref`，`details.missing` 列出 id。

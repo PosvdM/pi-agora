@@ -1,6 +1,6 @@
 # 全量对话存档
 
-> 切片 1d 实现任务会话的流片段、退出诊断、完整性校验、只读 archive adapter 和会话视图。board、会议及其存档查询保留接口，调用时返回 `unsupported`；不读取密封草稿。
+> 切片 1d 实现任务会话的流片段、退出诊断、完整性校验、只读 archive adapter 和会话视图。`listBoardEntries` 读取 board 的公开条目（切片 3a），不读取密封草稿；`getMeeting` 保留接口，调用时返回 `unsupported`。
 
 agora 拉起的每个会话（子代理、参会者、书记）的完整对话都永久保存，以后可以查看。结束、取消、崩溃、换人都不会删除存档。
 
@@ -163,7 +163,7 @@ export interface ArchiveReaderV1 {
   readPartials(agoraSessionId: string): Promise<PartialFragment[]>;
   readDiagnostics(agoraSessionId: string): Promise<RunDiagnostics[]>;
   verifySession(agoraSessionId: string): Promise<VerificationResult>; // 只读检查，不更新数据库
-  listBoardEntries(boardId: string, q?: { afterSeq?: number; limit?: number }): Promise<Page<BoardEntry>>;
+  listBoardEntries(boardId: string, q?: { afterSeq?: number; beforeSeq?: number; kinds?: string[]; limit?: number }): Promise<BoardEntryPage>;
   getMeeting(meetingId: string): Promise<MeetingSummary | undefined>;
   close(): void;
 }
@@ -205,5 +205,6 @@ export interface Page<T> { items: T[]; nextCursor?: string }
 - 只接受 `AGORA_HOME` 下的真实路径：从数据库读出的 `session_file` 先解析真实路径，系统父目录别名指向同一数据目录时可以读取。缺失文件解析最近存在的祖先，悬空链接仍核对其目标；真实路径越界或祖先不是目录时拒绝。daemon 与 adapter 共用 `resolveArchivePath`，返回规范绝对路径与明确的缺失标志。
 - adapter 不暴露 SQLite 表结构。数据库迁移时同步更新 adapter；`apiVersion` 只在返回结构不兼容时递增，旧版本保留至少一个大版本。
 - 不读取、不返回密封草稿。
-- `listBoardEntries`、`getMeeting` 保留为明确失败的占位接口，当前调用返回 `unsupported`，不伪造空结果。
+- `listBoardEntries` 与 daemon 的 `GET /v1/boards/:id/entries` 调用同一个查询（`packages/archive/src/board.ts`），返回相同的 `BoardEntryPage`：`afterSeq` 向后、`beforeSeq` 向前，都不给时取最新一页，结果按 `seq` 升序。它只读 `board_entries` 和 `board_links`，从不读 `board_drafts`。v9 之前的库和不存在的 board 返回 `board_not_found`，参数无效返回 `invalid_query` 或 `invalid_limit`。
+- `getMeeting` 保留为明确失败的占位接口，当前调用返回 `unsupported`，不伪造空结果。
 - `test/archive-parser-pi-1d.test.mjs` 用真实 pi 重新打开副本，核对 v1/v2/v3、分支和截断文件的条目与叶子；原文件哈希始终不变。`archive-e2e-1d.test.mjs` 验证真实流中途强杀后的三类块、退出诊断和完整落盘后的去重。
