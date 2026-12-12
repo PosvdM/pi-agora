@@ -9,7 +9,7 @@ interface EntryRow {
   refs: string; supersedes: string; based_on_seq: number; meta: string; artifact_refs: string; hash: string;
   phase_epoch: number | null; stale: number; requested_by: string | null; created_at: string;
 }
-interface SupersederRow { target: string; id: string; author_id: string }
+interface SupersederRow { target: string; id: string; author_id: string; live: number }
 interface TargetRow { entry: string; target_seq: number; superseder_seq: number | null }
 
 function rows<T>(db: DatabaseSync, sql: string, ...args: SQLInputValue[]): T[] {
@@ -58,7 +58,9 @@ function projectEntries(db: DatabaseSync, list: EntryRow[]): BoardEntry[] {
   if (!list.length) return [];
   const ids = JSON.stringify(list.map(row => row.id));
   const superseders = new Map<string, SupersederRow[]>();
-  for (const row of rows<SupersederRow>(db, `SELECT l.to_entry AS target,e.id,e.author_id FROM board_links l JOIN board_entries e ON e.id=l.from_entry
+  for (const row of rows<SupersederRow>(db, `SELECT l.to_entry AS target,e.id,e.author_id,
+    NOT EXISTS(SELECT 1 FROM board_links x WHERE x.to_entry=e.id AND x.rel='supersedes') AS live
+    FROM board_links l JOIN board_entries e ON e.id=l.from_entry
     WHERE l.rel='supersedes' AND l.to_entry IN (SELECT value FROM json_each(?)) ORDER BY e.seq`, ids)) {
     superseders.set(row.target, [...superseders.get(row.target) ?? [], row]);
   }
@@ -85,7 +87,7 @@ function projectEntries(db: DatabaseSync, list: EntryRow[]): BoardEntry[] {
       phaseEpoch: row.phase_epoch, stale: !!row.stale,
       supersededBy: by.map(item => item.id),
       supersededByOther: by.some(item => item.author_id !== row.author_id),
-      conflict: by.length > 1,
+      conflict: by.filter(item => item.live).length > 1,
       basedOnOutdated: outdated,
     };
   });

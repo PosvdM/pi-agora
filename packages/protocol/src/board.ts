@@ -43,7 +43,7 @@ export interface BoardEntry {
   supersededBy: string[];
   /** 替代者中有不是原作者的条目。 */
   supersededByOther: boolean;
-  /** 被两条以上条目替代，需要 decision 或新的合并条目解决。 */
+  /** 被两条以上本身仍有效（没有再被替代）的条目替代，需要 decision 或新的合并条目解决。 */
   conflict: boolean;
   /** 作者写这条时没有看到引用目标或其替代版本。 */
   basedOnOutdated: boolean;
@@ -60,8 +60,6 @@ export interface BoardEntryQuery {
 export interface PostBoardEntryParams {
   kind: BoardEntryKind; body: string; refs?: BoardRef[]; supersedes?: string[];
   basedOnSeq: number; meta?: Record<string, unknown>; artifactRefs?: string[];
-  /** 只在会议的密封阶段可用；条目属于哪个阶段由 daemon 按投递标识判定，请求体不带阶段号。 */
-  sealed?: boolean;
 }
 
 export type AgoraBoardParams =
@@ -135,6 +133,5 @@ export const agoraBoardSchema = {
     supersedes: { type: "array", maxItems: BOARD_LIMITS.supersedes, items: { type: "string" }, uniqueItems: true },
     basedOnSeq: { type: "integer", minimum: 0 },
     meta: { type: "object" },
-    sealed: { type: "boolean" },
   },
 } as const;

@@ -75,7 +75,7 @@ type EntryKind =
 - 同一条目被两条新条目分别替代时，当前视图显示为冲突，需要一条 `decision` 或新的合并条目解决。
 - `basedOnSeq` 让读者看到作者依据的是哪个版本。界面上对 `basedOnSeq` 落后于其引用目标的条目标注“基于旧版本”。
 
-“当前视图”是根据条目计算出的投影，不单独存储，可以随时重算。读取接口给每条附上 `supersededBy`、`supersededByOther`、`conflict`、`basedOnOutdated`。`basedOnOutdated` 的判定：某个引用目标的 `seq` 大于本条的 `basedOnSeq`，或该目标的某个替代条目的 `seq` 落在 `basedOnSeq` 与本条 `seq` 之间（作者写这条时没有看到更新的版本）。说明文字由 `boardEntryNotes()` 统一生成。
+“当前视图”是根据条目计算出的投影，不单独存储，可以随时重算。读取接口给每条附上 `supersededBy`、`supersededByOther`、`conflict`、`basedOnOutdated`。`basedOnOutdated` 的判定：某个引用目标的 `seq` 大于本条的 `basedOnSeq`，或该目标的某个替代条目的 `seq` 落在 `basedOnSeq` 与本条 `seq` 之间（作者写这条时没有看到更新的版本）。`conflict` 只数本身没有再被替代的替代条目，合并条目替代了冲突双方后冲突消失。说明文字由 `boardEntryNotes()` 统一生成。
 
 ## 可见性与密封草稿
 
@@ -134,11 +134,10 @@ type AgoraBoardParams =
   | { action: "read"; boardId?: string; afterSeq?: number; beforeSeq?: number; kinds?: EntryKind[]; limit?: number } // limit 默认 30，最大 100
   | { action: "get"; boardId?: string; ids: string[] }                                         // 最多 20 条
   | { action: "post"; boardId?: string; kind: EntryKind; body: string; refs?: EntryRef[];
-      supersedes?: string[]; basedOnSeq: number; meta?: Record<string, unknown>;
-      sealed?: boolean };   // sealed 只在会议密封阶段可用
+      supersedes?: string[]; basedOnSeq: number; meta?: Record<string, unknown> };
 ```
 
-类型和 schema 在 `packages/protocol/src/board.ts`（`AgoraBoardParams`、`agoraBoardSchema`）。切片 3a 只给主会话注册这个工具；主会话没有绑定的 board，必须给 `boardId`。
+类型和 schema 在 `packages/protocol/src/board.ts`（`AgoraBoardParams`、`agoraBoardSchema`）。请求里没有密封参数：会议中条目是否写成密封草稿，由 daemon 按该条目所属的阶段判定。切片 3a 只给主会话注册这个工具；主会话没有绑定的 board，必须给 `boardId`。
 
 - 会话只绑定一个 board 时 `boardId` 可省略。
 - `read` 只返回公开条目，不推进投递位置（投递位置只由投递确认推进）。`afterSeq` 向后读，`beforeSeq` 向前读，都不给时读最新一页；结果按 `seq` 升序，文本由 `formatBoardEntries()` 排版，超过 24 000 字符的部分只列条目 id。

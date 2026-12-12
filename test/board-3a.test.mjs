@@ -83,7 +83,7 @@ test('条目校验：引用必须存在于同一 board，objection 与 answer �
     [entryPost('proposal', '附件', 0, { artifactRefs: ['sha256:abc'] }), 400, 'invalid_params'],
     [entryPost('proposal', '未知字段', 0, { author: 'user' }), 400, 'invalid_params'],
     [{ kind: 'proposal', body: '缺 basedOnSeq' }, 400, 'invalid_params'],
-    [entryPost('proposal', '密封', 0, { sealed: true }), 409, 'invalid_state'],
+    [entryPost('proposal', '密封', 0, { sealed: true }), 400, 'invalid_params'],
     [entryPost('proposal', '阶段', 0, { phaseEpoch: 1 }), 400, 'invalid_params'],
   ];
   for (const [body, status, code, details] of cases) {
@@ -112,7 +112,7 @@ test('当前视图：自己替代折叠、他人替代标为合并、两条替�
   const o2 = await add(entryPost('objection', '对 v1 的反对，看到了 v2', 2, { refs: [{ entryId: p1.id, rel: 'objects' }] })); // #4
   const c1 = await add(entryPost('contract', '约定甲', 4));                                    // #5
   await add(entryPost('contract', '约定甲改一', 5, { supersedes: [c1.id] }));                  // #6
-  await add(entryPost('contract', '约定甲改二', 5, { supersedes: [c1.id] }));                  // #7
+  const c3 = await add(entryPost('contract', '约定甲改二', 5, { supersedes: [c1.id] }));      // #7
   // user 替代主会话写的条目：他人替代。
   const merged = await f.post(f.cli, board.id, entryPost('proposal', '用户合并稿', 7, { supersedes: [p2.id] }));
   assert.equal(merged.status, 201, JSON.stringify(merged.body));
@@ -126,6 +126,11 @@ test('当前视图：自己替代折叠、他人替代标为合并、两条替�
   assert.deepEqual(boardEntryNotes(byId[c1.id]), [`冲突：被 ${byId[c1.id].supersededBy.join('、')} 分别替代`]);
   assert.deepEqual(boardEntryNotes(byId[p2.id]), [`已被 ${merged.body.id} 合并`]);
   assert.deepEqual(boardEntryNotes(byId[o1.id]), ['基于旧版本']);
+  // 合并条目替代了冲突的两方之后，冲突消失。
+  const resolved = await f.post(f.cli, board.id, entryPost('contract', '约定甲合并', 8, { supersedes: [ids[5], c3.id] }));
+  assert.equal(resolved.status, 201, JSON.stringify(resolved.body));
+  const after = (await f.main.request('GET', `/v1/boards/${board.id}/entries?ids=${c1.id}`)).items[0];
+  assert.equal(after.conflict, false); assert.equal(after.supersededBy.length, 2);
   const text = formatBoardEntries(board.id, page);
   assert.match(text, /#3 objection {2}主会话甲 {2}be_\S+ {2}基于 #1 {2}objects be_\S+ {2}〔基于旧版本〕\n对 v1 的反对/);
   const short = formatBoardEntries(board.id, page, 200);
@@ -259,6 +264,6 @@ test('agora_board 工具：主会话注册，create/post/read/get 走真实 daem
   const got = await run('call-get', { action: 'get', boardId, ids: [posted.details.id] });
   assert.deepEqual(got.details.items.map(item => item.id), [posted.details.id]);
   await assert.rejects(run('call-bad', { action: 'read' }), /boardId/);
-  await assert.rejects(run('call-sealed', { action: 'post', boardId, kind: 'proposal', body: '密封', basedOnSeq: 2, sealed: true }), /invalid_state/);
+  await assert.rejects(run('call-sealed', { action: 'post', boardId, kind: 'proposal', body: '密封', basedOnSeq: 2, sealed: true }), /invalid_params/);
   assert.equal((await f.cli.request('GET', `/v1/boards/${boardId}`)).headSeq, 2);
 });
