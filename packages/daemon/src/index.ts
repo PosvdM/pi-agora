@@ -7,6 +7,7 @@ import { Auth, proof } from "./auth.js";
 import { AgoraError } from "./errors.js";
 import { Requests } from "./requests.js";
 import { Security } from "./security.js";
+import { Boards } from "./boards.js";
 import { openStore, id, type Store } from "./store.js";
 import { TaskManager, type TaskOptions } from "./tasks.js";
 import { createHttpServer, VERSION, PROTOCOL_RANGE } from "./server.js";
@@ -144,7 +145,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     };
     const { port } = await listenOnFetchPort(() => {
       requests = new Requests(store!, auth, tasks);
-      server = createHttpServer({ store: store!, auth, tasks, security, requests, instanceId, close, closing: closing.signal });
+      server = createHttpServer({ store: store!, auth, tasks, security, requests, boards: new Boards(store!, auth), instanceId, close, closing: closing.signal });
       return server;
     });
     const url = `http://127.0.0.1:${port}`;

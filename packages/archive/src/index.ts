@@ -5,3 +5,4 @@ export { projectPartials, projectPartialsAsync } from "./partials.js";
 export { verifySessionFile } from "./verify.js";
 export { openArchive } from "./reader.js";
 export { archivePath as resolveArchivePath } from "./io.js";
+export { queryBoardEntries } from "./board.js";

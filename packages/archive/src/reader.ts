@@ -6,15 +6,16 @@ import { setImmediate } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { messageIdentity, sessionMessages, type MessageIdentity, type ParsedSession } from "@pi-agora/harness-pi";
 import type { SessionEntry } from "@pi-agora/protocol";
-import { agoraHome, type PermissionProfile, type SessionKind } from "@pi-agora/protocol";
+import { agoraHome, BOARD_ENTRY_KINDS, type BoardEntryPage, type PermissionProfile, type SessionKind } from "@pi-agora/protocol";
 import type {
   ArchiveReaderV1, ArchivedSession, ArchivedSessionSummary, ArchiveState,
-  Page, PartialFragment, RunDiagnostics, SessionQuery,
+  BoardEntryListQuery, Page, PartialFragment, RunDiagnostics, SessionQuery,
 } from "./types.js";
 import { ArchiveError } from "./errors.js";
 import { archiveDirectory, archivePath, jsonDocument, jsonLines } from "./io.js";
 import { projectUserViewAsync } from "./projection.js";
 import { verifySessionFile } from "./verify.js";
+import { queryBoardEntries } from "./board.js";
 
 interface SessionRow {
   id: string; kind: SessionKind; title: string; model: string; profile: PermissionProfile;
@@ -334,9 +335,20 @@ class ArchiveReader implements ArchiveReaderV1 {
     return verifySessionFile(session.sessionFile, expected);
   }
 
-  async listBoardEntries(_boardId: string, _q?: { afterSeq?: number; limit?: number }): Promise<Page<never>> {
+  async listBoardEntries(boardId: string, q: BoardEntryListQuery = {}): Promise<BoardEntryPage> {
     this.active();
-    throw new ArchiveError("unsupported", "存档读取器尚不支持 board，不读取密封草稿");
+    const position = (value: number | undefined, name: string, min: number) => {
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < min)) throw new ArchiveError("invalid_query", `${name} 必须是不小于 ${min} 的整数`);
+    };
+    position(q.afterSeq, "afterSeq", 0);
+    position(q.beforeSeq, "beforeSeq", 1);
+    if (q.afterSeq !== undefined && q.beforeSeq !== undefined) throw new ArchiveError("invalid_query", "afterSeq 和 beforeSeq 只能给一个");
+    if (q.kinds !== undefined && (!Array.isArray(q.kinds) || q.kinds.some(kind => !(BOARD_ENTRY_KINDS as readonly string[]).includes(kind)))) throw new ArchiveError("invalid_query", "kinds 含未知条目类型");
+    const limit = limitOf(q.limit);
+    // v9 之前的数据库没有 board 表；任何版本都只读公开条目，不读密封草稿。
+    const page = this.schemaVersion >= 9 ? queryBoardEntries(this.db, boardId, { ...q, limit }) : undefined;
+    if (!page) throw new ArchiveError("board_not_found", "board 不存在");
+    return page;
   }
   async getMeeting(_meetingId: string): Promise<never> {
     this.active();
@@ -358,8 +370,8 @@ export async function openArchive(opts: { home?: string; apiVersion: 1 }): Promi
   const db = new DatabaseSync(file.file, { readOnly: true });
   try {
     const version = Number((db.prepare("SELECT version FROM schema_version LIMIT 1").get() as { version?: number } | undefined)?.version);
-    if (!Number.isInteger(version) || version < 4 || version > 8) {
-      throw new ArchiveError("unsupported_schema", "存档数据库版本不支持；支持 v4 到 v8 的共用列");
+    if (!Number.isInteger(version) || version < 4 || version > 9) {
+      throw new ArchiveError("unsupported_schema", "存档数据库版本不支持；支持 v4 到 v9 的共用列");
     }
     return new ArchiveReader(db, home, version);
   } catch (error) { db.close(); throw error; }

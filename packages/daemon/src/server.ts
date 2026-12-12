@@ -13,13 +13,14 @@ import { isHost, userRequired } from "./acl.js";
 import { TaskManager } from "./tasks.js";
 import { Requests } from "./requests.js";
 import { Security } from "./security.js";
+import { Boards, boardEntryQuery } from "./boards.js";
 import type { UserAct } from "./budgets.js";
 
 export const VERSION = "0.1.0";
 // 协议 2：删除用户确认后用户级操作由 host 直接执行，同一请求的含义与协议 1 不同，不再接受协议 1 的客户端。
 export const PROTOCOL_RANGE = { min: 2, max: 2 };
 export interface ServerContext {
-  store: Store; auth: Auth; tasks: TaskManager; requests: Requests; security: Security; instanceId: string;
+  store: Store; auth: Auth; tasks: TaskManager; requests: Requests; security: Security; boards: Boards; instanceId: string;
   close(options?: { force?: boolean; timeoutMs?: number }): Promise<void>;
   closing: AbortSignal;
 }
@@ -73,7 +74,8 @@ function userOperation(pathname: string, method: string, conn: Connection): { ac
     [/^\/v1\/principals\/([^/]+)\/takeover$/, "agora.principal.takeover"],
     [/^\/v1\/tasks\/([^/]+)\/takeover$/, "agora.task.takeover"],
   ];
-  if (isHost(conn)) paths.push([/^\/v1\/requests\/([^/]+)\/(answer|cancel)$/, "agora.request"], [/^\/v1\/tasks\/([^/]+)\/(recover|limits)$/, "agora.task"]);
+  if (isHost(conn)) paths.push([/^\/v1\/requests\/([^/]+)\/(answer|cancel)$/, "agora.request"], [/^\/v1\/tasks\/([^/]+)\/(recover|limits)$/, "agora.task"],
+    [/^\/v1\/boards\/([^/]+)\/entries$/, "agora.board.post"]);
   for (const [pattern, action] of paths) {
     const match = pathname.match(pattern);
     if (match) return { action: action === "agora.request" || action === "agora.task" ? `${action}.${match[2]}` : action, target: match[1]! };
@@ -121,6 +123,7 @@ function executeUserAction(context: ServerContext, conn: Connection, action: str
   if (action === "agora.task.limits") return context.tasks.limits(conn, target, params, user);
   if (action === "agora.task.recover") return context.tasks.recover(conn, target, params, user);
   if (action === "agora.task.takeover") return context.tasks.takeOver(conn, target, params, user);
+  if (action === "agora.board.post") return context.boards.post(conn, target, params, user);
   if (action === "agora.archive.delete") return context.tasks.archiveControl(target, async () => {
     await context.tasks.archives.flush();
     return deleteArchiveOnline({ store: context.store, sessions: context.tasks.sessions, sessionId: target,
@@ -165,7 +168,7 @@ export function createHttpServer(context: ServerContext) {
             context.security.record(action, target, conn.principalId ?? conn.type, "rejected", "user_required");
             throw new AgoraError(403, "user_required", error.message);
           }
-          return { status: action === "agora.task.spawn" ? 201 : 200, body: await executeUser(context, conn, action, target, params) };
+          return { status: action === "agora.task.spawn" || action === "agora.board.post" ? 201 : 200, body: await executeUser(context, conn, action, target, params) };
         }
       };
       const key = request.headers["idempotency-key"];
@@ -270,6 +273,16 @@ async function route(context: ServerContext, method: string, url: URL, conn: Con
       return value;
     }));
     if (method === "POST" && task[2] === "takeover") { hostClient(auth, conn); return ok(await executeUser(context, conn, "agora.task.takeover", task[1]!, body)); }
+  }
+  if (pathname === "/v1/boards") {
+    if (method === "POST") return { status: 201, body: context.boards.create(conn, body) };
+    if (method === "GET") return ok(context.boards.list(conn, positive(url.searchParams.get("limit"), 50, 200), positive(url.searchParams.get("cursor"), 0, Number.MAX_SAFE_INTEGER, true)));
+  }
+  const board = pathname.match(/^\/v1\/boards\/([^/]+)(?:\/(entries))?$/);
+  if (board) {
+    if (method === "GET" && !board[2]) return ok(context.boards.detail(conn, board[1]!));
+    if (method === "GET" && board[2]) return ok(context.boards.entries(conn, board[1]!, boardEntryQuery(url.searchParams)));
+    if (method === "POST" && board[2]) return { status: 201, body: context.boards.post(conn, board[1]!, body) };
   }
   if (pathname === "/v1/requests") {
     if (method === "POST") return { status: 201, body: context.requests.ask(conn, body) };
