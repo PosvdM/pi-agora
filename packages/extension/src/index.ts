@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { AgoraConnectionError, AgoraHttpError, agoraHome, connectHost, connectLaunch, hmacProof, agoraTaskSchema, TASK_CONTROL_ACTIONS, gitRead } from '@pi-agora/protocol';
+import { AgoraConnectionError, AgoraHttpError, AgoraProtocolError, agoraHome, connectHost, connectLaunch, hmacProof, agoraTaskSchema, TASK_CONTROL_ACTIONS, gitRead } from '@pi-agora/protocol';
 import { canonicalPath, isWithin } from 'pi-hostkit/paths';
 import type { AgoraClient } from '@pi-agora/protocol';
 import { NoticeDelivery } from './notifications.js';
@@ -222,14 +222,17 @@ export default function agoraExtension(pi: PiExtensionApi): void {
         });
       }, 30_000);
       r.refreshTimer.unref();
-    } catch {
+    } catch (error) {
       if (!current(r)) return;
+      // 协议不兼容时原样报出原因（哪一方过旧、怎么处理），其他失败沿用统一提示。
+      const incompatible = error instanceof AgoraProtocolError ? error.message : undefined;
       if (managed) recordFatal(r);
       else {
-        notify(r, 'agora 连接失败，请检查后台进程或会话控制租约');
+        notify(r, incompatible ?? 'agora 连接失败，请检查后台进程或会话控制租约');
         r.controller.abort(); r.delivery?.close(); r.client?.close();
       }
-      throw new Error(managed ? 'agora 子会话初始化失败，已拒绝运行' : 'agora 主会话初始化失败');
+      if (managed) throw new Error('agora 子会话初始化失败，已拒绝运行');
+      throw new Error(incompatible ? `agora 主会话初始化失败：${incompatible}` : 'agora 主会话初始化失败');
     }
   }
   pi.on('session_before_switch', () => managed ? { cancel: true } : undefined);

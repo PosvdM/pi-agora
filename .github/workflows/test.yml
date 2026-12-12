@@ -28,7 +28,7 @@ jobs:
           - os: windows-latest
             containment: snapshot
     runs-on: ${{ matrix.os }}
-    # 浏览器联调约四分钟，其中在场确认超时用例等待 pi-pane 的 120 秒期限。
+    # 完整测试含 pi-pane 浏览器联调。
     timeout-minutes: 30
     permissions:
       contents: read
@@ -63,7 +63,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: PosvdM/pi-pane
-          ref: dae5aaf68de453e1c2356bfe6ff647c23ba135c9
+          ref: 5f34ac9a5a42520929ab8d38dd95a14c49da2e16
           path: .pi-tmp-pane-api
           token: ${{ secrets.PANE_SOURCE_TOKEN || github.token }}
       - name: 构建 pi-pane（浏览器联调使用其服务端、前端和测试设施）

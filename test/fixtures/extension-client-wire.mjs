@@ -10,7 +10,7 @@ export async function extensionWire(root) {
   const challenges = new Map();
   const tokens = new Map();
   const calls = [];
-  const state = { calls, invalidProof: false, refreshCount: 0, protocol: { min: 1, max: 1 } };
+  const state = { calls, invalidProof: false, refreshCount: 0, protocol: { min: 2, max: 2 } };
   await mkdir(join(root, 'secret'), { recursive: true });
   await mkdir(join(root, 'run'), { recursive: true });
   // 与真实 daemon 一致：同一 home 已有主机密钥时沿用。客户端可能先按旧发现记录读取密钥，

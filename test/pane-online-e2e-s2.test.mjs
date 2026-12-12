@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startDaemon, RpcSubprocessDriver } from '../packages/daemon/dist/index.js';
-import { schemaMigrations } from '../packages/daemon/dist/store.js';
+import { SCHEMA_VERSION, schemaMigrations } from '../packages/daemon/dist/store.js';
 import { openArchive } from '../packages/archive/dist/index.js';
 import createPlugin from '../packages/pane-plugin/dist/plugin.js';
 import { connectDaemonApi } from '../packages/pane-plugin/dist/transport.js';
@@ -19,10 +19,9 @@ const origin = { client: 'browser', connectionId: 'tab-online', receivedAt: '202
 const treeRequest = { openNodeIds: [], recentSince: '2000-01-01T00:00:00Z' };
 function host(dataDir) {
   const banners = new Map(), warnings = [];
-  return { warnings, paneProtocol: 1, dataDir, log: { info() {}, warn(...args) { warnings.push(args); }, error() {} }, notify() {}, panelChanged() {}, formAdded() {}, formRemoved() {},
+  return { warnings, paneProtocol: 2, dataDir, log: { info() {}, warn(...args) { warnings.push(args); }, error() {} }, notify() {}, panelChanged() {}, formAdded() {}, formRemoved() {},
     setBanner: value => banners.set(value.id, value), clearBanner: id => banners.delete(id), listBanners: () => [...banners.values()],
-    mainSessions: { list: () => [], get: () => undefined, onChange: () => () => {}, hold: () => () => {} },
-    userPresence: { devices: () => [], onDevicesChange: () => () => {}, async confirm() { throw Object.assign(new Error('没有设备'), { code: 'noDevice' }); } } };
+    mainSessions: { list: () => [], get: () => undefined, onChange: () => () => {}, hold: () => () => {} } };
 }
 // 按宿主协议跟随会话：收到 resync 后重新取快照，再从新切点订阅；取快照失败（如 daemon 正在关闭）时稍后重试。
 function follow(plugin, ref) {
@@ -159,7 +158,7 @@ test('真实 pi 在线往返：插件创建任务，读取快照、历史、实�
     assert.equal((await plugin.sessions.send(ref, { text: '离线不能返工' }, { idempotencyKey: 'offline-steer', origin })).status, 'rejected');
     assert.equal(await plugin.actions.resolveForm('agora.task.steer', { type: 'node', nodeId }), null);
     reader = await openArchive({ home, apiVersion: 1 });
-    assert.equal(reader.schemaVersion, 7, '真实 daemon 写出的库为 schema v7');
+    assert.equal(reader.schemaVersion, SCHEMA_VERSION, '真实 daemon 写出的库为当前 schema 版本');
     assert.equal((await reader.getSession(ref.id)).archiveState, 'ok');
     reader.close(); reader = undefined;
 
@@ -192,8 +191,8 @@ test('真实 pi 在线往返：插件创建任务，读取快照、历史、实�
   }
 });
 
-test('v6 库由真实 daemon 迁移到 v7 后，插件在线、离线（真实 archive）和重新在线读到同一会话', { timeout: 60_000 }, async t => {
-  const home = await mkdtemp(path.join(tmpdir(), 'agora-pane-v7-'));
+test('v6 库由真实 daemon 迁移到当前版本后，插件在线、离线（真实 archive）和重新在线读到同一会话', { timeout: 60_000 }, async t => {
+  const home = await mkdtemp(path.join(tmpdir(), 'agora-pane-v6-upgrade-'));
   const driver = { async start() { throw new Error('此用例不能拉起 pi'); }, async recoverOldRun() { throw new Error('此用例没有历史运行'); } };
   let daemon, plugin, tree, reader;
   t.after(async () => {
@@ -221,7 +220,7 @@ test('v6 库由真实 daemon 迁移到 v7 后，插件在线、离线（真实 a
   db.close();
 
   daemon = await startDaemon({ home, driver });
-  assert.equal(daemon.store.get('SELECT version FROM schema_version').version, 7);
+  assert.equal(daemon.store.get('SELECT version FROM schema_version').version, SCHEMA_VERSION);
   assert.ok(daemon.store.all('PRAGMA index_list(changes)').some(index => index.name === 'changes_object'));
   const backups = (await readdir(path.join(home, 'backups'))).filter(name => name.endsWith('.db'));
   assert.equal(backups.length, 1, 'v6 迁移前留有备份');
@@ -249,7 +248,7 @@ test('v6 库由真实 daemon 迁移到 v7 后，插件在线、离线（真实 a
   assert.deepEqual(archived.entries, online.entries);
   assert.deepEqual((await plugin.sessions.history(ref, { limit: 1 })).entries, online.entries.slice(-1));
   reader = await openArchive({ home, apiVersion: 1 });
-  assert.equal(reader.schemaVersion, 7);
+  assert.equal(reader.schemaVersion, SCHEMA_VERSION);
   assert.deepEqual((await reader.getSession(id)).parent, { kind: 'user' });
   reader.close(); reader = undefined;
 
@@ -257,5 +256,5 @@ test('v6 库由真实 daemon 迁移到 v7 后，插件在线、离线（真实 a
   await until(() => plugin.actions.list().length > 0, 10_000);
   await until(() => tree.snapshots.at(-1).nodes.find(value => value.id === nodeId)?.availability === 'online', 10_000);
   assert.deepEqual((await plugin.sessions.snapshot(ref)).entries, online.entries);
-  assert.equal((await readdir(path.join(home, 'backups'))).filter(name => name.endsWith('.db')).length, 1, 'v7 重启不再迁移');
+  assert.equal((await readdir(path.join(home, 'backups'))).filter(name => name.endsWith('.db')).length, 1, '当前版本重启不再迁移');
 });

@@ -24,7 +24,7 @@ class Driver {
   async start(spec) {
     await mkdir(dirname(spec.sessionFile), { recursive: true });
     await writeFile(spec.sessionFile, JSON.stringify({ type: 'session', version: 3, id: spec.agoraSessionId }) + '\n', { flag: 'wx' }).catch(error => { if (error.code !== 'EEXIST') throw error; });
-    const launch = await fetch(spec.env.AGORA_URL + '/v1/auth/launch', { method: 'POST', headers: { 'Agora-Protocol': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket: spec.env.AGORA_LAUNCH_TICKET }) }).then(r => r.json());
+    const launch = await fetch(spec.env.AGORA_URL + '/v1/auth/launch', { method: 'POST', headers: { 'Agora-Protocol': '2', 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket: spec.env.AGORA_LAUNCH_TICKET }) }).then(r => r.json());
     const client = createClient({ url: spec.env.AGORA_URL, token: launch.token });
     const listeners = new Set(), exits = new Set(); let resolveExit;
     const h = { spec, client, commands: [], identity: { pid: 99000 + this.handles.length, startTime: 'fake', runId: spec.runId, instanceId: spec.instanceId },

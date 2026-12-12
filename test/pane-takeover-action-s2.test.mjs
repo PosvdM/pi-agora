@@ -79,7 +79,7 @@ test("接管目录和空表单明确说明确认及权限后果，重读和重�
   const form = await s.actions.resolveForm(spec.id, target);
   assert.match(form.title, /接管任务/);
   assert.match(form.description, /接管后原 Agent 将不能再管理该任务及子树/);
-  assert.match(form.description, /用户确认或设备签名/);
+  assert.match(form.description, /提交后直接生效/);
   assert.deepEqual(form.fields, []);
   assert.deepEqual(await s.actions.resolveForm(spec.id, target), form);
   const next = setup({ dataDir: s.dataDir });
@@ -103,16 +103,16 @@ test("Agent 任务只允许接管、停止和清理，不提供 steer/recover �
       assert.deepEqual(s.calls[0], {
         method: "POST", path: "/v1/tasks/tk_current/takeover",
         body: { expectedGeneration: 2, expectedRevision: 7 },
-        options: { idempotencyKey: take.idempotencyKey, origin, actAsUser: true },
+        options: { idempotencyKey: take.idempotencyKey, origin },
       });
       const saved = await load(s);
       assert.equal(saved.data.forms[0][1].record.state.task.userOwned, false);
       assert.equal((await s.actions.invoke({ actionId: actionId("stop"), target, idempotencyKey: "stop" }, origin)).status, "ok");
-      assert.equal(s.calls.at(-1).options.actAsUser, undefined);
+      assert.equal("actAsUser" in s.calls.at(-1).options, false);
       if (status !== "running") {
         const clean = await invocation(s, "cleanup", { discard: "false" }, "cleanup");
         assert.equal((await s.actions.invoke(clean, origin)).status, "ok");
-        assert.equal(s.calls.at(-1).options.actAsUser, undefined);
+        assert.equal("actAsUser" in s.calls.at(-1).options, false);
       }
     }
   }
@@ -126,16 +126,16 @@ test("用户拥有的任务不提供接管，parent 和 parentId 均能确定用
     assert.equal((await s.actions.invoke({ actionId: actionId("takeover"), target, idempotencyKey: "user-owned" }, origin)).status, "failed");
     const recover = await invocation(s, "recover", { mode: "resume" }, "recover");
     assert.equal((await s.actions.invoke(recover, origin)).status, "ok");
-    assert.equal(s.calls[0].options.actAsUser, true);
+    assert.deepEqual(s.calls[0].options, { idempotencyKey: recover.idempotencyKey, origin });
     const saved = await load(s);
     assert.equal(saved.data.forms[0][1].record.state.task.userOwned, true);
     s.task.status = "running";
     assert.equal((await s.actions.invoke(composer("user-composer"), origin)).status, "ok");
-    assert.equal(s.calls[1].options.actAsUser, undefined);
+    assert.equal("actAsUser" in s.calls[1].options, false);
   }
 });
 
-test("未归属任务仍可显式签名接管，但不能按用户所有权返工或恢复", async () => {
+test("未归属任务仍可显式接管，但不能按用户所有权返工或恢复", async () => {
   for (const parent of [undefined, null]) {
     const s = setup(); s.session.parent = parent;
     for (const action of ['steer', 'recover']) assert.equal(await s.actions.resolveForm(actionId(action), target), null);
@@ -143,7 +143,7 @@ test("未归属任务仍可显式签名接管，但不能按用户所有权返�
     const takeover = await invocation(s);
     assert.equal((await s.actions.invoke(takeover, origin)).status, 'ok');
     assert.equal(s.calls.length, 1);
-    assert.equal(s.calls[0].options.actAsUser, true);
+    assert.deepEqual(s.calls[0].options, { idempotencyKey: takeover.idempotencyKey, origin });
   }
   const contradictory = setup({ parent: { kind: 'main', piSessionId: 'main-one' } });
   contradictory.session.parentId = 'agora:root:user-tasks';
@@ -193,7 +193,7 @@ test("接管先持久化请求，pending 重启保留条件和完整调用身份
     const saved = await load(s);
     const entry = saved.data.identities[0][1];
     assert.deepEqual(entry.operation, {
-      method: "POST", path: "/tasks/tk_current/takeover", actAsUser: true,
+      method: "POST", path: "/tasks/tk_current/takeover",
       body: { expectedGeneration: 2, expectedRevision: 7 },
     });
     assert.equal(entry.result, undefined);
@@ -222,8 +222,7 @@ test("接管先持久化请求，pending 重启保留条件和完整调用身份
   assert.equal(next.reads.length, 0);
   for (const call of next.calls) {
     assert.deepEqual(call.body, s.calls[0].body);
-    assert.equal(call.options.actAsUser, true);
-    assert.equal(call.options.origin, reconnect);
+    assert.deepEqual(call.options, { idempotencyKey: inv.idempotencyKey, origin: reconnect });
   }
   assert.equal((await load(next)).data.identities[0][1].result, undefined);
 });
@@ -276,10 +275,9 @@ test("接管预检断线的 pending 不固化，重启准备必须重新校验�
   assert.equal(next.reads.length, 2);
 });
 
-test("落盘的用户级标记与 HTTP 参数白名单不能用于其他动作", async () => {
+test("落盘的 HTTP 参数白名单不能用于其他动作，旧字段 actAsUser 只接受 true", async () => {
   for (const mutate of [
-    operation => { delete operation.actAsUser; }, operation => { operation.actAsUser = false; },
-    operation => { operation.path = "/tasks/tk_current/stop"; },
+    operation => { operation.actAsUser = false; }, operation => { operation.actAsUser = "true"; },
     operation => { operation.body.mode = "resume"; },
     operation => { operation.body.expectedRevision = "7"; },
     operation => { operation.body.confirm = true; },

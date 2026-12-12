@@ -11,11 +11,11 @@ import { optionalBoolean } from "./errors.js";
 import { SessionViews } from "./sessions.js";
 import { ArchiveVerifier, archiveNoticeTarget } from "./archive-verification.js";
 import { observePiMessage } from "./harness/pi/archive-observation.js";
-import { AccessControl, confirmationRequired } from "./acl.js";
+import { AccessControl } from "./acl.js";
 import type { RequestRow } from "./requests.js";
-import { Budgets, budgetConfig, type BudgetOptions, type UserExecutionProof } from "./budgets.js";
+import { Budgets, budgetConfig, type BudgetOptions, type UserAct } from "./budgets.js";
 import { stderrExcerpt } from "./stderr.js";
-export type { UserExecutionProof } from "./budgets.js";
+export type { UserAct } from "./budgets.js";
 
 const TOOLS = ["read", "grep", "find", "ls", "agora_task", "agora_request"];
 const TERMINAL = ["completed", "failed", "stopped", "interrupted"];
@@ -132,11 +132,11 @@ export class TaskManager {
     void promise.finally(() => { if (this.controls.get(taskId) === promise) this.controls.delete(taskId); }).catch(() => {});
     return promise;
   }
-  async spawn(conn: Connection, body: Record<string, unknown>, proof?: UserExecutionProof) {
+  async spawn(conn: Connection, body: Record<string, unknown>, user?: UserAct) {
     this.auth.requireAgent(conn);
-    return this.control("@spawn", () => this.spawnInternal(conn, body, proof));
+    return this.control("@spawn", () => this.spawnInternal(conn, body, user));
   }
-  private async spawnInternal(conn: Connection, body: Record<string, unknown>, proof?: UserExecutionProof) {
+  private async spawnInternal(conn: Connection, body: Record<string, unknown>, user?: UserAct) {
     const principal = this.auth.requireAgent(conn);
     const parent = conn.type === "agent:child" ? this.store.get<TaskRow>("SELECT t.* FROM tasks t JOIN agora_sessions s ON s.id=t.agora_session_id WHERE s.principal_id=?", conn.principalId!) : undefined;
     if (conn.type === "agent:child" && (!parent || !["running", "waiting_decision", "waiting_children"].includes(parent.status) || this.ancestorsStopping(parent))) throw new AgoraError(409, "invalid_state", "父任务不能派出下级");
@@ -201,7 +201,7 @@ export class TaskManager {
     const taskId = id("tk"), sessionId = id("as"), principalId = id("ch"), at = now();
     const sessionFile = path.join(this.options.home, "sessions", sessionId, "session.jsonl");
     const convenerId = conn.type.startsWith("agent:") ? conn.principalId! : "user";
-    if (!parent) this.budgets.checkGrant(conn, taskId, maxTokens, maxTokens, body, "spawn", proof);
+    if (!parent) this.budgets.checkGrant(conn, taskId, maxTokens, maxTokens, body, "spawn", user);
     let isolated: Awaited<ReturnType<Worktrees["create"]>> | undefined;
     if (body.isolation === "worktree") { isolated = await this.worktrees.create(cwd, taskId); cwd = isolated.worktree.path; }
     if (!isolated && profile === "implement" && this.store.get("SELECT id FROM tasks WHERE cwd=? AND profile='implement' AND status NOT IN ('completed','failed','stopped','interrupted') LIMIT 1", cwd)) throw new AgoraError(409, "implement_conflict", "同一目录只允许一个无隔离的 implement 任务，请使用 worktree");
@@ -212,7 +212,7 @@ export class TaskManager {
         const latestParent = this.store.task(parent.id);
         this.budgets.requireAvailable(latestParent);
         this.budgets.checkChild(latestParent, maxTokens);
-      } else this.budgets.grant(conn, taskId, maxTokens, maxTokens, body, "spawn", proof);
+      } else this.budgets.grant(conn, taskId, maxTokens, maxTokens, body, "spawn", user, true);
       this.store.run("INSERT INTO principals(id,type,label,cwd,created_at) VALUES(?,?,?,?,?)", principalId, "agent:child", title, cwd, at);
       this.store.run("INSERT INTO agora_sessions(id,task_id,principal_id,convener_id,parent_principal_id,session_file,profile,model,thinking,cwd,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", sessionId, taskId, principalId, convenerId, conn.principalId!, sessionFile, profile, model, thinking, cwd, "created", at);
       this.store.run("INSERT INTO tasks(id,agora_session_id,convener_id,requested_by,title,prompt,model,thinking,profile,cwd,notify,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", taskId, sessionId, convenerId, conn.principalId!, title, prompt, model, thinking, profile, cwd, notify, "created", at, at);
@@ -568,7 +568,7 @@ export class TaskManager {
       for (const row of subtree) {
         const latest = this.store.task(row.id);
         if (TERMINAL.includes(latest.status) || latest.status === 'budget_paused') continue;
-        // 暂停与签名调用方共用事务，数据库门禁先于异步进程控制生效。
+        // 暂停与外层调用方共用事务，数据库门禁先于异步进程控制生效。
         const event = this.budgets.atomic(() => {
           this.store.run("UPDATE tasks SET status='budget_paused',revision=revision+1,status_detail=NULL,updated_at=? WHERE id=?", now(), row.id);
           this.store.run("UPDATE agora_sessions SET status='budget_paused',revision=revision+1 WHERE id=?", row.agora_session_id);
@@ -943,14 +943,14 @@ export class TaskManager {
       return { ...taskSummary(this.store.task(taskId)), worktree: this.worktrees.get(taskId) };
     });
   }
-  async recover(conn: Connection, taskId: string, body: Record<string, unknown>, proof?: UserExecutionProof) {
+  async recover(conn: Connection, taskId: string, body: Record<string, unknown>, user?: UserAct) {
     this.auth.requireAgent(conn);
     if (body.mode === "abandon") {
-      this.acl.task(conn, this.store.task(taskId), "recover", body, proof);
+      this.acl.task(conn, this.store.task(taskId), "recover", body, user);
       return this.stop(conn, taskId, body);
     }
     return this.control(taskId, async () => {
-      let task = this.store.task(taskId); this.acl.task(conn, task, "recover", body, proof); this.expected(task, body);
+      let task = this.store.task(taskId); this.acl.task(conn, task, "recover", body, user); this.expected(task, body);
       this.budgets.requireAvailable(task, true);
       if (this.ancestorsStopping(task)) throw new AgoraError(409, 'invalid_state', '任务或祖先正在停止');
       if (task.status === "budget_paused") {
@@ -984,7 +984,7 @@ export class TaskManager {
       this.auth.requireAgent(conn);
       task = this.store.task(taskId);
       this.expected(task, body);
-      this.acl.task(conn, task, "recover", body, proof);
+      this.acl.task(conn, task, "recover", body, user);
       this.budgets.requireAvailable(task, true);
       const explanation = "【agora 中断恢复】旧运行已停止。请核对会话记录、工作目录与退出诊断，正在执行的工具可能已经产生副作用，不得自动重放。";
       if (mode === "resume") {
@@ -1018,29 +1018,28 @@ export class TaskManager {
       return taskSummary(this.store.task(taskId));
     });
   }
-  limits(conn: Connection, taskId: string, body: Record<string, unknown>, proof?: UserExecutionProof) {
+  limits(conn: Connection, taskId: string, body: Record<string, unknown>, user?: UserAct) {
     this.auth.requireAgent(conn);
     const task = this.store.task(taskId);
-    this.acl.task(conn, task, 'limits', body, proof);
+    this.acl.task(conn, task, 'limits', body, user);
     this.expected(task, body);
     if (body.maxTokens === undefined) invalid('必须指定 maxTokens');
     const maxTokens = this.budgets.amount(body.maxTokens, this.budgets.max(task));
     if (task.parent_task_id) this.budgets.checkChild(this.store.task(task.parent_task_id), maxTokens);
     const delta = maxTokens - this.budgets.max(task);
-    if (delta > 0 && task.convener_id === 'user' && !proof) confirmationRequired('agora.task.limits', taskId, body);
     this.budgets.atomic(() => {
-      if (!task.parent_task_id && delta > 0) this.budgets.grant(conn, taskId, maxTokens, delta, body, 'limits', proof);
+      if (!task.parent_task_id && delta > 0) this.budgets.grant(conn, taskId, maxTokens, delta, body, 'limits', user);
       this.store.run('UPDATE tasks SET max_tokens=?,revision=revision+1,updated_at=? WHERE id=?', maxTokens, now(), taskId);
       this.store.change('task', taskId);
       this.enforceBudgets(this.store.task(taskId));
     });
     return { ...taskSummary(this.store.task(taskId)), budget: this.budgets.view(this.store.task(taskId)) };
   }
-  takeOver(conn: Connection, taskId: string, body: Record<string, unknown>, proof?: UserExecutionProof) {
+  takeOver(conn: Connection, taskId: string, body: Record<string, unknown>, user?: UserAct) {
     this.auth.requireAgent(conn);
     this.store.transaction(() => {
       const task = this.store.task(taskId);
-      this.acl.task(conn, task, 'takeover', body, proof);
+      this.acl.task(conn, task, 'takeover', body, user);
       this.expected(task, body);
       if (task.convener_id === 'user') return;
       // 已排队的操作在执行时重检 ACL；已开始的相关操作须先退出线性化区间。

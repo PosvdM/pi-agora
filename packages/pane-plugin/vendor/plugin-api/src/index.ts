@@ -52,7 +52,6 @@ export interface PaneHostContext {
   clearBanner(id: string): void;
   listBanners(): PaneBanner[];               // 本插件当前的横幅
   mainSessions: MainSessionsApi;
-  userPresence: UserPresenceApi;
 }
 
 export interface MainSessionsApi {
@@ -73,50 +72,14 @@ export interface MainSessionInfo {
 }
 
 // 草案，P0 后冻结
-/** 由 pi-pane 服务端填写，插件不能伪造；用于审计和把确认请求路由回发起的标签页 */
+/** 由 pi-pane 服务端填写，用于审计。pi-pane 只核对 connectionId 是否为在线的浏览器连接，不能据此确定实际发起请求的标签页 */
 export interface RequestOrigin {
   client: "browser";
-  connectionId: string;  // 发起请求的浏览器标签页连接
-  deviceId?: string;     // 该标签页登录时报告的设备密钥 id；只用于显示和路由，不是身份证明
+  connectionId: string;  // 请求声明的浏览器连接，收到请求时在线
   receivedAt: string;
 }
 
-// 草案，P0 后冻结
-export interface UserPresenceApi {
-  devices(): PresenceDevice[];                       // 当前已登录的浏览器设备
-  onDevicesChange(listener: () => void): () => void;
-  confirm(req: UserPresenceRequest): Promise<UserPresenceProof>;
-}
-
-export interface UserPresenceRequest {
-  title: string;
-  summary: string;              // Markdown，说明用户在确认什么
-  payload: unknown;             // 要签名的 JSON 值，由插件定义
-  origin?: RequestOrigin;       // 有值时优先在发起请求的标签页弹出
-  timeoutMs?: number;           // 默认 120000，最长 600000
-}
-
-export interface UserPresenceProof {
-  deviceId: string;
-  publicKey: string;            // SPKI，base64url
-  alg: "ECDSA-P256-SHA256";
-  signature: string;            // base64url
-}
-
-export interface PresenceDevice {
-  deviceId: string;
-  publicKey: string;            // SPKI，base64url
-  alg: "ECDSA-P256-SHA256";
-  label: string;                // 用户在设置页起的名字，如“办公室 Chrome”
-  connected: boolean;
-}
-
-/** confirm 失败时 reject 的错误 */
-export interface UserPresenceError extends Error {
-  code: "rejected" | "timeout" | "noDevice" | "unsupported";
-}
-
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface SessionRef { source: string; id: string }   // 主会话：{ source: "pane", id: <piSessionId> }
 
 export type NodeStatus =
@@ -129,7 +92,7 @@ export interface StreamCursor {
   seq: number;     // 同一 epoch 内从 1 递增；0 表示该 epoch 还没有事件
 }
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface TreeNode {
   id: string;                  // 全局唯一，约定以来源为前缀，如 "agora:session:as_c21e"
   source: string;              // 提供该节点的插件 id；pi-pane 自己的节点为 "pane"
@@ -153,7 +116,7 @@ export interface TreeNode {
   originToolCall?: { sessionRef: SessionRef; toolCallId: string };         // 见“工具卡片链接”
 }
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface TreeSnapshotRequest {
   openNodeIds: string[];
   recentSince: string;         // 默认 7 天前
@@ -179,13 +142,13 @@ export type TreeChildrenPage =
       nextCursor?: string }
   | { reset: true; epoch: string };   // 请求的 epoch 已失效
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export type TreeChange =
   | { type: "upsert"; revision: number; node: TreeNode }
   | { type: "remove"; revision: number; id: string }      // tombstone
   | { type: "reset"; epoch: string };                     // 丢弃该来源的全部节点，重新取快照
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface SessionSnapshot {
   ref: SessionRef;
   cursor: StreamCursor;           // 快照对应的切点
@@ -236,7 +199,7 @@ export type InFlightBlock =
 /** 进程中断时没写完的内容，块类型与 InFlightBlock 相同 */
 export interface UnfinishedPartial { runId: string; at: string; blocks: InFlightBlock[] }
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface SessionStreamEvent {
   ref: SessionRef;
   cursor: StreamCursor;
@@ -254,7 +217,7 @@ export interface PaneStatusEvent {
   readonly?: boolean;
 }
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface SessionInput {
   text: string;
   images?: { mimeType: string; data: string }[];   // base64，按出现顺序
@@ -273,11 +236,11 @@ export type AbortResult =
   | { status: "nothingToStop" }
   | { status: "conflict"; controlRevision: number };
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface SessionSendRequest { idempotencyKey: string; origin: RequestOrigin; expectedRevision?: number }
 export interface SessionAbortRequest { clearQueue: boolean; origin: RequestOrigin; expectedRevision?: number }
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface CustomMessageRenderer {
   customType: string;              // 完全匹配，约定以插件 id 为前缀，如 "agora:notice"
   label: string;                   // 卡片标题
@@ -287,7 +250,7 @@ export interface CustomMessageRenderer {
   nodeIdPath?: string;             // details 中节点 id 的路径；有值时卡片可点击打开该节点
 }
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface PanelSpec {
   id: string;                          // 建议以插件 id 为前缀，如 "agora.board"
   source: string;
@@ -346,7 +309,7 @@ export interface StepItem {            // 有先后顺序的阶段，如会议�
   time?: string;
 }
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface ActionSpec {
   id: string;                    // 建议以插件 id 为前缀，如 "agora.task.stop"
   source: string;
@@ -379,7 +342,7 @@ export type ActionResult =
   | { status: "needsInput"; followUpForm: FormSpec } // 需要进一步填写
   | { status: "idempotencyConflict"; message: string }; // 同一 key、不同内容
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface FormSpec {
   id: string;
   source: string;
@@ -440,7 +403,7 @@ export interface FormSubmission {
 
 export type FormSubmitResult =
   | { status: "accepted"; message?: string }
-  | { status: "pending"; message?: string }          // 已受理、仍在处理（如等待用户在场确认）
+  | { status: "pending"; message?: string }          // 已受理、仍在处理（如等待后台服务）
   | { status: "alreadyHandled"; message?: string }   // 已在别处处理
   | { status: "stale"; form: FormSpec }               // 表单已更新，请按新版本重填
   | { status: "failed"; message: string }
@@ -448,7 +411,7 @@ export type FormSubmitResult =
 
 export type FormRemovedReason = "handled" | "cancelled" | "expired" | "withdrawn";
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface PaneNotification {
   id: string;                    // 去重用，同 id 只显示一次
   source: string;
@@ -460,7 +423,7 @@ export interface PaneNotification {
   sticky?: boolean;              // true：需要用户手动关闭
 }
 
-// pane 协议 v1，草案，P0 后冻结
+// pane 协议，草案，P0 后冻结
 export interface PaneBanner {
   id: string;                    // 在该插件内唯一；不同插件的同名 id 互不影响
   level: "info" | "warning" | "error";
@@ -476,8 +439,11 @@ export interface BannerState extends PaneBanner {
   sourceUnavailable: boolean;    // 来源插件未加载、初始化失败、停用或卸载
 }
 
-export const PANE_PROTOCOL = 1;
-export function negotiateProtocol(peer: readonly [number, number], supported: readonly [number, number] = [1, 1]): number {
+/** pi-pane 当前的 pane 协议版本。 */
+export const PANE_PROTOCOL = 2;
+/** pi-pane 支持的 pane 协议范围：当前版本和上一个版本。 */
+export const PANE_PROTOCOL_RANGE: readonly [number, number] = [1, PANE_PROTOCOL];
+export function negotiateProtocol(peer: readonly [number, number], supported: readonly [number, number] = PANE_PROTOCOL_RANGE): number {
   for (const range of [peer, supported]) {
     if (!Array.isArray(range) || range.length !== 2 || !Number.isSafeInteger(range[0]) || !Number.isSafeInteger(range[1]) || range[0] < 1 || range[0] > range[1]) throw new Error("协议版本范围无效");
   }

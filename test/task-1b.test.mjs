@@ -11,7 +11,6 @@ import { connectHost, createClient, gitExec, gitEnvironment } from '../packages/
 import { DatabaseSync } from 'node:sqlite';
 import { Store, openStore, schemaMigrations, SCHEMA_VERSION } from '../packages/daemon/dist/store.js';
 import { NoticeDelivery } from '../packages/extension/dist/notifications.js';
-import { confirmUser } from './fixtures/security-signer.mjs';
 
 async function until(fn, ms = 4000) {
   const deadline = Date.now() + ms;
@@ -27,7 +26,7 @@ class Driver {
     await mkdir(dirname(spec.sessionFile), { recursive: true });
     await writeFile(spec.sessionFile, JSON.stringify({ type: 'session', version: 3, id: spec.agoraSessionId }) + '\n', { flag: 'wx' }).catch(error => { if (error.code !== 'EEXIST') throw error; });
     const listeners = new Set(), exits = new Set(); let resolve;
-    const launch = await fetch(spec.env.AGORA_URL + '/v1/auth/launch', { method: 'POST', headers: { 'Agora-Protocol': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket: spec.env.AGORA_LAUNCH_TICKET }) }).then(r => r.json());
+    const launch = await fetch(spec.env.AGORA_URL + '/v1/auth/launch', { method: 'POST', headers: { 'Agora-Protocol': '2', 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket: spec.env.AGORA_LAUNCH_TICKET }) }).then(r => r.json());
     const client = createClient({ url: spec.env.AGORA_URL, token: launch.token });
     const h = { spec, client, commands: [], result: '初次结果', stopCount: 0,
       identity: { pid: 90000 + this.handles.length, startTime: '模拟身份', runId: spec.runId, instanceId: spec.instanceId },
@@ -53,7 +52,7 @@ class Driver {
       },
       async fatal() {
         const response = await fetch(spec.env.AGORA_URL + `/v1/runs/${spec.runId}/fatal`, { method: 'POST',
-          headers: { 'Agora-Protocol': '1', Authorization: `Bearer ${launch.token}`, 'Content-Type': 'application/json' }, body: '{}' });
+          headers: { 'Agora-Protocol': '2', Authorization: `Bearer ${launch.token}`, 'Content-Type': 'application/json' }, body: '{}' });
         assert.equal(response.ok, true);
       },
       crash() {
@@ -374,7 +373,8 @@ test('主代理与子代理同时提问不互相阻塞；孙代理提问逐级�
   await p.client.request('POST', `/v1/requests/${another.id}/escalate`, {});
   assert.equal((await main.request('POST', `/v1/requests/${another.id}/escalate`, {})).targetId, 'user');
   const cli = await f.main('host:cli');
-  assert.equal((await confirmUser(cli, await cli.request('POST', `/v1/requests/${rootQ.id}/answer`, answer))).answeredVia.confirmedBy, 'device');
+  const byUser = await cli.request('POST', `/v1/requests/${rootQ.id}/answer`, answer);
+  assert.equal(byUser.answeredBy, 'user'); assert.deepEqual(byUser.answeredVia, { requestedBy: 'host:cli' });
 });
 
 for (const mode of ['reopen', 'replace']) test(`F5：父任务 ${mode} 后现存下级 ask 与更深下级 escalate 路由当前 principal，迁移的提问递增 revision`, async t => {
@@ -432,47 +432,43 @@ async function userQuestionBeforeMigration(f, main) {
   };
   return { question, revision: escalated.revision, migrate };
 }
-const confirmationsOf = (f, requestId) => f.daemon.store.all('SELECT * FROM pending_confirmations WHERE target=?', requestId);
+const userAudit = async (cli, requestId) => (await cli.request('GET', `/v1/audit?target=${requestId}`)).items.map(row => [row.action, row.requested_by, row.outcome, row.reason]);
 
-for (const action of ['answer', 'cancel']) test(`任务换人迁移提问后，主机按旧 revision ${action} 直接返回 409，不建待确认`, async t => {
+for (const action of ['answer', 'cancel']) test(`任务换人迁移提问后，主机按旧 revision ${action} 返回 409 并写 rejected 审计`, async t => {
   const f = await setup(t), main = await f.main(), cli = await f.main('host:cli');
   const { question, revision, migrate } = await userQuestionBeforeMigration(f, main);
   await migrate('replace');
   const body = { expectedRevision: revision, ...(action === 'answer' ? { answers: [{ id: 'q', selected: [], custom: '旧表单' }] } : {}) };
   await assert.rejects(cli.request('POST', `/v1/requests/${question.id}/${action}`, body, { idempotencyKey: randomUUID() }), e => e.code === 'conflict');
-  assert.equal(confirmationsOf(f, question.id).length, 0);
-  assert.equal((await cli.request('GET', '/v1/confirmations?state=pending')).items.length, 0);
-  // 已处理的提问同样在建待确认之前返回 409。
   const current = await cli.request('GET', `/v1/requests/${question.id}`);
   assert.equal(current.state, 'escalated');
-  await confirmUser(cli, await cli.request('POST', `/v1/requests/${question.id}/cancel`, { expectedRevision: current.revision }));
+  const cancelled = await cli.request('POST', `/v1/requests/${question.id}/cancel`, { expectedRevision: current.revision });
+  assert.equal(cancelled.state, 'cancelled'); assert.deepEqual(cancelled.answeredVia, { requestedBy: 'host:cli' });
   await assert.rejects(cli.request('POST', `/v1/requests/${question.id}/${action}`, { ...body, expectedRevision: current.revision + 1 }), e => e.code === 'already_handled');
-  assert.deepEqual(confirmationsOf(f, question.id).map(row => row.state), ['confirmed']);
+  assert.deepEqual(await userAudit(cli, question.id), [
+    [`agora.request.${action}`, 'host:cli', 'rejected', 'conflict'],
+    ['agora.request.cancel', 'host:cli', 'applied', null],
+    [`agora.request.${action}`, 'host:cli', 'rejected', 'already_handled'],
+  ]);
 });
 
-test('待确认建立后提问被重开迁移，设备签名执行返回 409，待确认结束为 failed 且等待它的操作得到失败结果', async t => {
+test('主机带幂等键答复：迁移后的旧 revision 得 409，同键重放得到同一结果且只执行一次', async t => {
   const f = await setup(t), main = await f.main(), cli = await f.main('host:cli');
   const { question, revision, migrate } = await userQuestionBeforeMigration(f, main);
-  const key = randomUUID(), body = { expectedRevision: revision, answers: [{ id: 'q', selected: [], custom: '迁移前的答复' }] };
-  const waiting = await cli.request('POST', `/v1/requests/${question.id}/answer`, body, { idempotencyKey: key });
-  const confirmationId = waiting.confirmation.confirmationId;
-  assert.equal(confirmationsOf(f, question.id)[0].state, 'pending');
+  const answers = [{ id: 'q', selected: [], custom: '迁移前的答复' }], stale = randomUUID();
   await migrate('reopen');
-  const head = f.daemon.store.get('SELECT COALESCE(MAX(seq),0) AS seq FROM changes').seq;
-  await assert.rejects(confirmUser(cli, waiting), e => e.code === 'conflict');
-  const row = f.daemon.store.get('SELECT * FROM pending_confirmations WHERE id=?', confirmationId);
-  assert.equal(row.state, 'failed'); assert.equal(row.failure_reason, 'conflict');
-  assert.equal((await cli.request('GET', '/v1/confirmations?state=pending')).items.some(item => item.confirmationId === confirmationId), false);
-  assert.ok(f.daemon.store.get("SELECT COUNT(*) AS n FROM changes WHERE object_type='confirmation' AND object_id=? AND seq>?", confirmationId, head).n >= 1, '插件据变更记录重读待处理列表');
-  const audit = f.daemon.store.all('SELECT outcome,reason,confirmed_by FROM security_audit WHERE confirmation_id=? ORDER BY seq', confirmationId);
-  assert.deepEqual({ ...audit.at(-1) }, { outcome: 'failed', reason: 'conflict', confirmed_by: 'device' });
-  // 提问保持迁移后的状态，同一待确认不能再次签名执行。
+  for (let i = 0; i < 2; i++) await assert.rejects(cli.request('POST', `/v1/requests/${question.id}/answer`, { expectedRevision: revision, answers }, { idempotencyKey: stale }), e => e.code === 'conflict' && e.status === 409);
+  assert.equal(f.daemon.store.get('SELECT state FROM operations WHERE key=?', stale).state, 'failed');
   const current = await cli.request('GET', `/v1/requests/${question.id}`);
   assert.equal(current.state, 'escalated'); assert.equal(current.revision, revision + 1);
-  await assert.rejects(confirmUser(cli, waiting), e => e.code === 'already_handled');
-  // 等待该待确认的幂等操作以 409 结束，不再停在 202。
-  await assert.rejects(cli.request('POST', `/v1/requests/${question.id}/answer`, body, { idempotencyKey: key }), e => e.code === 'conflict' && e.status === 409);
-  assert.equal(f.daemon.store.get("SELECT state FROM operations WHERE key=?", key).state, 'failed');
+  const key = randomUUID(), body = { expectedRevision: current.revision, answers };
+  const answered = await cli.request('POST', `/v1/requests/${question.id}/answer`, body, { idempotencyKey: key });
+  assert.equal(answered.state, 'answered'); assert.equal(answered.answeredBy, 'user');
+  assert.deepEqual(await cli.request('POST', `/v1/requests/${question.id}/answer`, body, { idempotencyKey: key }), answered);
+  assert.deepEqual(await userAudit(cli, question.id), [
+    ['agora.request.answer', 'host:cli', 'rejected', 'conflict'],
+    ['agora.request.answer', 'host:cli', 'applied', null],
+  ]);
 });
 
 test('提问校验依赖与自定义答复；取消不算同意；等待答复可回收并由答案重新排队', async t => {
@@ -583,7 +579,7 @@ test('interrupt 先清队列再 abort，以新代 prompt 返工且旧 steer 标�
   assert.equal(current.status, 'completed'); assert.equal(current.resultText, '新代结果');
 });
 
-test('带期限的提问过期不表示同意；转给用户后不再计时；CLI pending/answer 实际走通', async t => {
+test('带期限的提问过期不表示同意；转给用户后不再计时；CLI pending/answer 直接答复', async t => {
   const f = await setup(t), main = await f.main(), task = await f.spawn(main), h = await f.handle(task);
   const q = await h.client.request('POST', '/v1/requests', { questions: [{ id: 'q', question: '带期限的问题' }], expiresAt: new Date(Date.now() + 80).toISOString() });
   await until(() => f.daemon.store.get('SELECT state FROM requests WHERE id=?', q.id).state === 'expired');
@@ -596,12 +592,10 @@ test('带期限的提问过期不表示同意；转给用户后不再计时；CL
   assert.equal(await runCli(['pending', '--home', f.home], io), 0);
   assert.ok(JSON.parse(out.at(-1)).items.some(row => row.id === q2.id));
   assert.equal(await runCli(['answer', q2.id, '--home', f.home, '--answers', JSON.stringify([{ id: 'q', selected: [], custom: '用户答复' }])], io), 0, errors.join('\n'));
-  const pending = JSON.parse(out.at(-1));
-  assert.equal(pending.code, 'confirmation_required');
-  const cli = await f.main('host:cli');
-  const answered = await confirmUser(cli, pending);
-  assert.equal(answered.state, 'answered');
-  assert.equal(answered.answeredVia.confirmedBy, 'device');
+  const answered = JSON.parse(out.at(-1));
+  assert.equal(answered.state, 'answered'); assert.equal(answered.answeredBy, 'user');
+  assert.deepEqual(answered.answeredVia, { requestedBy: 'host:cli' });
+  assert.equal(f.daemon.store.get('SELECT state FROM requests WHERE id=?', q2.id).state, 'answered');
 });
 
 test('配置文件约束子树与名额，非法配置拒绝启动；v3 迁移失败回滚全部树字段并保留 v2 备份', async t => {

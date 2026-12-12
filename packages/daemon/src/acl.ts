@@ -2,9 +2,10 @@ import type { Auth, Connection } from './auth.js';
 import { AgoraError } from './errors.js';
 import type { Store, TaskRow, SessionRow } from './store.js';
 
-import type { UserExecutionProof } from './budgets.js';
-export function confirmationRequired(action: string, target: string, params: Record<string, unknown>): never {
-  throw new AgoraError(403, 'confirmation_required', '此操作需要用户确认', { action, target, params });
+import type { UserAct } from './budgets.js';
+/** 用户级操作的信号：server 对 host 连接以用户身份重新执行并写审计，对 Agent 连接返回 403 user_required。 */
+export function userRequired(action: string, target: string, params: Record<string, unknown>): never {
+  throw new AgoraError(403, 'user_required', '此操作只能由用户在 pi-pane 或 agora CLI 中执行', { action, target, params });
 }
 export function isHost(conn: Connection): boolean { return conn.type.startsWith('host:'); }
 
@@ -67,7 +68,7 @@ export class AccessControl {
     if (principal?.type === 'agent:main') return !!principal.lease_connection_id && (principal.lease_expires_at ?? 0) > Date.now();
     return !!this.store.get("SELECT r.id FROM process_runs r JOIN agora_sessions s ON s.id=r.agora_session_id WHERE s.principal_id=? AND r.state='ready' AND r.exited_at IS NULL LIMIT 1", principalId);
   }
-  task(conn: Connection, task: TaskRow, action: TaskAction, body: Record<string, unknown> = {}, proof?: UserExecutionProof): void {
+  task(conn: Connection, task: TaskRow, action: TaskAction, body: Record<string, unknown> = {}, user?: UserAct): void {
     this.actor(conn);
     this.taskBoundary(conn, task);
     // 整树操作在任何停止或预算副作用前检查接管边界。
@@ -80,13 +81,13 @@ export class AccessControl {
     if (isHost(conn)) {
       if (['status', 'result', 'stop', 'cleanup'].includes(action)) return;
       if (action === 'takeover') {
-        if (!proof) confirmationRequired('agora.task.takeover', task.id, body);
+        if (!user) userRequired('agora.task.takeover', task.id, body);
         return;
       }
       if (action === 'steer' && task.convener_id === 'user') return;
       if (action === 'recover' || action === 'limits') {
         if (task.convener_id !== 'user') throw new AgoraError(403, this.reachable(task.convener_id) ? 'convener_reachable' : 'takeover_required', '请由直接召集人操作，或先由用户显式接管');
-        if (action === 'recover' && !proof) confirmationRequired('agora.task.recover', task.id, body);
+        if (action === 'recover' && !user) userRequired('agora.task.recover', task.id, body);
         return;
       }
     } else {
@@ -96,7 +97,7 @@ export class AccessControl {
     }
     throw new AgoraError(403, 'forbidden', '此操作只允许直接召集人执行');
   }
-  question(conn: Connection, row: QuestionResource, action: 'read' | 'answer' | 'cancel' | 'escalate', body: Record<string, unknown> = {}, proof?: UserExecutionProof, target = ''): void {
+  question(conn: Connection, row: QuestionResource, action: 'read' | 'answer' | 'cancel' | 'escalate', body: Record<string, unknown> = {}, user?: UserAct, target = ''): void {
     const actor = this.actor(conn);
     if (action === 'read' && (isHost(conn) || actor === row.asker_id)) return;
     if (!isHost(conn)) {
@@ -104,12 +105,12 @@ export class AccessControl {
       if (task) this.taskBoundary(conn, task);
     }
     if (action === 'read' && actor === row.target_id) return;
-    if (proof && isHost(conn) && (action === 'answer' || action === 'cancel')) return;
-    if (isHost(conn) && (action === 'answer' || action === 'cancel')) confirmationRequired(`agora.request.${action}`, target, body);
+    if (user && isHost(conn) && (action === 'answer' || action === 'cancel')) return;
+    if (isHost(conn) && (action === 'answer' || action === 'cancel')) userRequired(`agora.request.${action}`, target, body);
     if (!isHost(conn)) {
       if (action === 'cancel' && row.target_id !== 'user' && row.state !== 'escalated' && (actor === row.asker_id || actor === row.target_id)) return;
       if (action !== 'cancel' && action !== 'read' && row.target_id !== 'user' && actor === row.target_id) return;
     }
-    throw new AgoraError(403, 'forbidden', '只有当前接收方可以答复或转交，转给用户的问题须由用户确认处理');
+    throw new AgoraError(403, 'forbidden', '只有当前接收方可以答复或转交，转给用户的问题须由用户处理');
   }
 }

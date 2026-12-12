@@ -33,7 +33,7 @@ export async function extensionWire(root) {
       let result;
       const path = req.url.split('?')[0];
       const fail = (status, code) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: { code, message: '测试拒绝' } })); };
-      if (path === '/v1/health') result = { daemonVersion: '0.1.0', instanceId, protocol: { min: 1, max: 1 } };
+      if (path === '/v1/health') result = { daemonVersion: '0.1.0', instanceId, protocol: { min: 2, max: 2 } };
       else if (path === '/v1/auth/challenge') {
         const challengeId = `challenge-${++sequence}`;
         challenges.set(challengeId, 'server-nonce');
@@ -102,7 +102,7 @@ export async function extensionWire(root) {
   let publication = 0;
   const discovery = async () => {
     const temporary = join(root, 'run', `daemon-${++publication}.tmp`);
-    await writeFile(temporary, JSON.stringify({ port, instanceId, pid: process.pid, protocol: { min: 1, max: 1 } }));
+    await writeFile(temporary, JSON.stringify({ port, instanceId, pid: process.pid, protocol: { min: 2, max: 2 } }));
     for (let attempt = 0; ; attempt++) {
       try { await rename(temporary, join(root, 'run', 'daemon.json')); break; }
       catch (error) {

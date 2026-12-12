@@ -1,6 +1,6 @@
 # 任务（子代理）
 
-> 切片 1c 提供任务核心、多层委派、三个权限档位、worktree、提问与逐级转交、skill 白名单、用量记录、额度暂停、任务树软预算、设备签名确认和显式用户接管。浏览器配对与确认界面在切片 2 接入，1c 由测试签名器验收；仅使用终端时需离线关闭保护。board 和会议按后续切片提供。实现与测试映射见 [development.md](development.md)。
+> 切片 1c 提供任务核心、多层委派、三个权限档位、worktree、提问与逐级转交、skill 白名单、用量记录、额度暂停、任务树软预算、用户级操作和显式用户接管。board 和会议按后续切片提供。实现与测试映射见 [development.md](development.md)。
 
 任务是召集人派给一个协作会话（`kind = task`）的一件工作。它覆盖现有“派子代理”的核心用法：按模型和权限档位派任务、worktree 隔离、完成后叫醒召集人、steer 返工、查看列表和结果、停止、子代理提问并由召集人答复或转给用户。
 
@@ -74,7 +74,7 @@ type AgoraTaskParams =
 - **steer**：见“返工 generation”。
 - **stop**：取消当前运行，包括排队的消息：先 RPC `clear_queue`，再 `abort`（带超时，见 [pi-hostkit 设计文档的“进程树终止”](https://github.com/PosvdM/pi-hostkit/blob/main/docs/design.md#进程树终止)），等旧运行结束；abort 超时则终止进程树。任务进入 `stopped`。`clear_queue` 返回的排队文本中属于 agora 返工消息的，对应的 steer 记录标为 `dropped` 并在 stop 的结果里列出。停止不回滚文件。
 - **cleanup**：清理 worktree，规则见 [architecture.md](architecture.md#worktree)。
-- **limits**：调整自己直接下级的任务树软预算；主 Agent 在封顶内可直接增额，超出封顶发起用户确认。预算暂停后仍须明确 recover resume，不自动恢复下级。
+- **limits**：调整自己直接下级的任务树软预算；主 Agent 在封顶内可直接增额，超出封顶返回 `403 budget_cap_exceeded`，须由用户增额。预算暂停后仍须明确 recover resume，不自动恢复下级。
 
 agora 对任务只提供“取消（含队列）”这一种停止。协作会话的 pi 队列里只有 agora 自己发的消息，被清掉的消息都有记录，召集人可以重新发送。
 
@@ -94,9 +94,9 @@ agora 对任务只提供“取消（含队列）”这一种停止。协作会�
 
 每个任务的 `maxTokens` 限制该任务及全部后代的累计用量，跨 generation、会话替换和 daemon 重启保留。HTTP `POST /v1/tasks` 可指定 `maxTokens`；根任务省略时取数据库 `settings` 中的 `taskLimitDefaults.maxTokens`，子任务省略时继承父任务上限。下级不能超过任何祖先的预算，不单独预留或重复占用每日授予。根任务默认上限为 50,000,000 token，可在派活时显式收紧。
 
-根任务的未签名授予受两项限制：主 Agent 的单树上限为 `taskLimitDefaults.maxTokens × agentLimitCap.perTaskFactor`，host 的单树上限为 `taskLimitDefaults.maxTokens`；所有 principal 共用同一数据目录的 `agentLimitCap.dailyTokens`。`perTaskFactor` 默认为 2，主 Agent 在封顶内可将单树提高到 100,000,000 token；`dailyTokens` 默认为 2,500,000,000 token，按授权额计算。超出任一限制均需设备签名；`userConfirmation = off` 产生的 `confirmedBy: "none"` 仍属于未签名授予，不能绕过封顶。
+预算封顶只约束 Agent（`agent:main`、`agent:child`）对根任务的授予与增额：单树封顶为 `taskLimitDefaults.maxTokens × agentLimitCap.perTaskFactor`，每日封顶为 `agentLimitCap.dailyTokens`，所有 Agent 共用同一数据目录的每日封顶。`perTaskFactor` 默认为 2，主 Agent 在封顶内可将单树提高到 100,000,000 token；`dailyTokens` 默认为 2,500,000,000 token，按授权额计算。超出任一限制返回 `403 budget_cap_exceeded`，须由用户在 pi-pane 或 agora CLI 中授予。`host:cli`、`host:pane` 以用户身份授予，不受封顶限制。
 
-`budget_grants` 按本地日历日记录根任务的预算授予，创建时记全额，提高时只记新旧上限的正差额；调低、停止或清理均不退还当日授予。设备签名授予保留在账本中，但不占未签名日封顶。授予检查、账本与任务写入共用事务，不能通过并发创建或更换 principal 绕过。
+`budget_grants` 按本地日历日记录根任务的预算授予，创建时记全额，提高时只记新旧上限的正差额；调低、停止或清理均不退还当日授予。`granted_as` 记录授予身份：`user`（host 的授予）保留在账本中，但不占每日封顶；`agent` 计入每日封顶。授予检查、账本与任务写入共用事务，不能通过并发创建或更换 principal 绕过。
 
 预算计数使用逐请求去重后的 `treeUsage`，包含提示缓存预热请求的用量。`tokenAccounting: "all"` 计入 `inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens`；`"uncached"` 排除 `cacheReadTokens`。`reasoningTokens` 单独展示，不额外叠加到预算计数中；默认口径为 `"all"`，包含 cacheRead，不按缓存价格折扣。`spawn`、`status`、`result` 和调整上限的响应包含 `budget`：`maxTokens`、`usedTokens`、`remainingTokens`、`tokenAccounting` 与 `ancestors`；`ancestors` 列出每个祖先的上限、用量和暂停标志，剩余值最低为 0，用量不截断。
 
@@ -106,7 +106,7 @@ agora 对任务只提供“取消（含队列）”这一种停止。协作会�
 
 默认值按历史实现树与返工的请求用量校准：普通实现树约 2,900–3,200 万 token，较大实现树可超过 1 亿；每日封顶按创建和增额的授权额计算，不能以当天实际消耗替代。小任务应在派活时收紧预算。
 
-上限可由 `agora_task` 的 `limits`、`POST /v1/tasks/:id/limits`、`{ "maxTokens": <正整数> }` 或 `agora task limits <任务 ID> --max-tokens <数量>` 调整；召集人为 `user` 的任务增额走用户确认。预算配置、签名要求和接管边界见 [security.md](security.md#任务预算与设置)。
+上限可由 `agora_task` 的 `limits`、`POST /v1/tasks/:id/limits`、`{ "maxTokens": <正整数> }` 或 `agora task limits <任务 ID> --max-tokens <数量>` 调整；召集人为 `user` 的任务由 host 以用户身份调整。预算配置、封顶和接管边界见 [security.md](security.md#任务预算与设置)。
 
 用户接管后，尚交给子树外部 Agent 的提问同事务转给用户，保留原 requestId 与 asker 并增加 revision；子树内部的提问继续由内部直接接收方处理。旧 Agent 对这些问题不能继续读取、答复、取消或转交，问题列表也不再返回越过接管边界的记录。
 
@@ -265,11 +265,8 @@ interface AgoraRequest {
   route: string[];               // 已经转交过的直接上级 principal
   answers?: RequestAnswer[];
   answeredBy?: string;
-  answeredVia?: {                // 答复者是 user 时由 daemon 填写，来自可信确认入口
-    confirmedBy: "device" | "none"; // none：userConfirmation = off
-    deviceId?: string;
-    confirmationId?: string;
-    requestedBy: string;         // 发起答复的 principal，如 host:pane、host:cli
+  answeredVia?: {                // 答复者是 user 时由 daemon 填写
+    requestedBy: "host:cli" | "host:pane"; // 实际发起答复的 principal
   };
   expiresAt?: string;            // 可选，ISO 时间
   revision: number;
@@ -291,9 +288,9 @@ interface RequestQuestion {
 interface RequestAnswer { id: string; selected: string[]; custom?: string }
 ```
 
-`RequestQuestion` 的字段与 pane 协议 v1 的 `FormQuestion` 相同（名称、类型和默认值以 pi-pane 仓库的 `docs/plugin-api.md` 为准；`allowCustom` 缺省为 `true`），转给用户时逐字段复制即可渲染；映射方式见 [integration.md](integration.md#表单)。pane 协议以后给 `FormQuestion` 增加的字段，agora 在升级 `paneProtocol` 时再决定是否跟进，未跟进的字段取 pane 的缺省值。daemon 校验 `dependsOn` 指向同一提问中排在前面的题目，`allowCustom: false` 时拒绝带 `custom` 的答复。核心包不引用 pi-pane 的类型，`RequestQuestion` 在 `packages/protocol` 中独立定义。
+`RequestQuestion` 的字段与 pane 协议的 `FormQuestion` 相同（名称、类型和默认值以 pi-pane 仓库的 `docs/plugin-api.md` 为准；`allowCustom` 缺省为 `true`），转给用户时逐字段复制即可渲染；映射方式见 [integration.md](integration.md#表单)。pane 协议以后给 `FormQuestion` 增加的字段，agora 在升级 `paneProtocol` 时再决定是否跟进，未跟进的字段取 pane 的缺省值。daemon 校验 `dependsOn` 指向同一提问中排在前面的题目，`allowCustom: false` 时拒绝带 `custom` 的答复。核心包不引用 pi-pane 的类型，`RequestQuestion` 在 `packages/protocol` 中独立定义。
 
-host 发起的答复和取消都是用户级操作，保护开启时需要设备签名确认并写入审计；保护关闭时仅 CLI 可走 `none` 通路。提问详情和通知的 `answeredVia` 返回实际确认方式、发起方、设备 ID 与确认 ID，证明持久保存在 `requests.answer_proof`，不接受调用方伪造。见 [security.md](security.md#用户确认)。
+host 发起的答复和取消都是用户级操作，以 `user` 身份直接执行并写入审计。提问详情和通知的 `answeredVia` 返回实际发起的 host principal，保存在 `requests.answered_via`，不接受调用方提供。见 [security.md](security.md#用户级操作的执行)。
 
 ### 状态
 
@@ -310,7 +307,7 @@ open ──► answered
 - **取消、过期都不算同意**。提问者收到的结果明确写“未获答复”，任务书要求它停在安全状态，不得自行假设批准。可选 expiresAt 由 daemon 定时裁定；转给用户后停止计时，工具的 waitSeconds 超时只返回 pending，不使提问过期。
 - 同一提问并发答复时只接受一次（按 `revision` 条件更新），其余返回 `409 already_handled`。
 - **重开或换人时迁移提问**：任务 reopen / replace 时，以旧会话为接收方的提问和旧会话提出的未答提问（`open`、`escalated`）在同一事务里改由新会话接收或提出，每条被改动的提问 `revision` 加一、更新 `updatedAt` 并写入变更流，客户端据此重读提问及其关联的当前会话节点。迁移前读到的 `revision` 随之失效：带旧 `expectedRevision` 的答复、取消或转交返回 `409 conflict`，调用方重新读取后再提交。
-- **用户答复与待确认**：host 答复或取消提问要生成待确认。daemon 在生成之前先核对提问状态和 `expectedRevision`：提问已不是 `open`、`escalated` 时返回 `409 already_handled`，版本不符时返回 `409 conflict`，都不生成待确认。host 本就可以读取任何提问，提前核对不暴露额外信息；Agent 的答复仍先经过访问控制。待确认生成后提问又被迁移或在别处处理时，签名执行返回同样的 `409`，该待确认结束为 `failed`（见 [security.md](security.md#验签)），用户按新 `revision` 重新答复。
+- **用户答复**：host 答复或取消提问时，提问已不是 `open`、`escalated` 返回 `409 already_handled`，`expectedRevision` 不符返回 `409 conflict`，用户按新 `revision` 重新答复。
 
 ### `agora_request` 接口
 
@@ -352,7 +349,7 @@ type AgoraRequestParams =
 - 对中断的任务选择恢复、重开、换人或放弃；
 - 接管任务：把任务的召集人改为 user，之后的通知都进入“待处理”。
 
-这些操作使用用户级确认：保护开启时 CLI 生成待确认，由设备签名执行；浏览器界面在切片 2 接入。仅使用终端时，先停止 daemon，再执行 `agora offline set userConfirmation off`；关闭后无法区分用户与 Agent，实际操作记录 `confirmedBy: "none"`。不能把磁盘凭证当作用户身份。
+这些是用户级操作，CLI 和 pi-pane 以用户身份直接执行并写审计（见 [security.md](security.md#用户级操作的执行)）。
 
 召集人恢复后，补送的通知按产生顺序送达；已被用户处理的事项送达一条“已由用户处理”的说明，不再要求召集人决定。
 
@@ -408,7 +405,7 @@ type AgoraRequestParams =
 
 ### 无人值守时的记录
 
-- 下级转给用户的提问和需要用户确认的事项照常进入“待处理”，不阻塞其他任务。
+- 下级转给用户的提问和需要用户决定的事项照常进入“待处理”，不阻塞其他任务。
 - 每次主会话压缩记录时间、触发方式（主动、阈值提醒、pi 自动）、结果（成功、无需压缩、失败、中止）、压缩前的 token 数（`tokensBefore`）、总结请求的用量（`usage`，pi 提供时）和检查点的投递结果，供用户事后查看。压缩条目本身在 pi 会话文件中，随全量存档保存。CLI 和 pane 中的展示位置待定。
 
 ### 配置与可迁移性
@@ -452,8 +449,10 @@ type AgoraRequestParams =
 
 - **入口**：终端中用扩展命令（名称待定）；pi-pane 中用 agora 插件的面板动作。不提供 Agent 可调用的工具。
 - **来源**：正文到时以用户的身份进入主会话，所以只接受两种来源，访问控制见 [security.md](security.md#主会话定时项)：
-  - **扩展命令**：用户在终端或 pi-pane 的输入框里输入命令，由所属主会话里的 agora 扩展创建，不需要设备签名，保护开启时只用终端也能使用。扩展进程内保存一个随机密钥，不写入磁盘，对定时项的 id、revision、正文和触发时间计算 HMAC 标签交给 daemon，投递前重新计算核对。仅凭磁盘凭证或数据库内容无法伪造标签。pi 进程重启后密钥变化，尚未投递的这类定时项进入“待处理”，由用户决定。
-  - **pi-pane 插件**：经设备签名的用户级操作创建。
+  - **扩展命令**：用户在终端或 pi-pane 的输入框里输入命令，由所属主会话里的 agora 扩展经该会话的 `agent:main` 连接创建。
+  - **pi-pane 插件**：以 `host:pane` 身份创建，是用户级操作。
+
+  daemon 不核对定时发送的来源。
 - **注入**：
 
   ```ts
@@ -494,7 +493,7 @@ type AgoraRequestParams =
 - 有几个时序窗口扩展观察不到：排在 agora 之前的 `input` 处理器异步等待、用户提示的预处理时间较长、其他扩展的 `agent_settled` 处理器跨事件循环等待。在这些窗口中注入时，用户的提示可能被 pi 拒绝而需要重新发送，或者多运行一轮。
 - 排在 agora 之前的 `context` 处理器（按消息条数截断、把自定义消息改为用户消息）可能使标记计入截断或无法被识别。
 - 用户在自动重试的等待期间取消重试（终端按 Esc、RPC `abort_retry`）时，pi 不通知扩展，agora 会照常登记暂停。处理办法在实现时确定。
-- 扩展命令的来源证明防不住同一 pi 进程中的其他扩展和借系统自动化输入的命令，见 [security.md](security.md#剩余风险)。
+- daemon 不核对定时发送的来源，能以该会话的 `agent:main` 或 `host:*` 身份调用接口的进程都能创建，见 [security.md](security.md#剩余风险)。
 
 ### 实现前待定
 
@@ -510,13 +509,13 @@ type AgoraRequestParams =
 
 ## 用户接管
 
-`POST /v1/tasks/:id/takeover` 或 `agora task takeover <任务 ID>` 显式将目标任务的召集人改为 `user`。用户可接管召集人仍可达的任务；保护开启时须设备签名，保护关闭时 CLI 可通过可信的 `none` 通路执行。普通 host 即使持有签名，也不能跳过接管直接恢复 Agent 的任务：召集人可达时返回 `convener_reachable`，不可达时返回 `takeover_required`。
+`POST /v1/tasks/:id/takeover` 或 `agora task takeover <任务 ID>` 显式将目标任务的召集人改为 `user`。用户可接管召集人仍可达的任务；接管是用户级操作，只接受 host。host 不能跳过接管直接恢复 Agent 的任务：召集人可达时返回 `convener_reachable`，不可达时返回 `takeover_required`。
 
 接管在同一事务内写入 `tasks.taken_over_from`、更新当前会话召集人与 worktree 所有者，并向原召集人写入 `task:taken_over` outbox 通知，提交后才尝试唤醒。通知按既有至少一次投递规则重投，事务回滚不唤醒。`parent_task_id`、任务层级、用量和祖先预算归属保持不变，接管不会重新授予预算；正常预算耗尽仍可暂停包含接管任务的对应子树。
 
 原 Agent 对目标及其子树的读取和管理返回 `403 task_taken_over`。祖先的 stop、abandon 和调低预算若会跨越接管边界，均在停止、改预算等副作用前拒绝。目标、祖先或后代正在执行控制操作时，接管返回 `409 task_busy`；已排队的旧控制操作在执行时重查权限。祖先 reopen / replace 不能收回已接管下级。
 
-接管不禁止目标任务运行时管理自己的直接下级，也不改变其自身状态的有限读取权限；嵌套接管形成新的边界，外层运行时不能跨越。接管后，目标任务后续通知发给 `user`，恢复及增额按用户任务规则确认。
+接管不禁止目标任务运行时管理自己的直接下级，也不改变其自身状态的有限读取权限；嵌套接管形成新的边界，外层运行时不能跨越。接管后，目标任务后续通知发给 `user`，恢复及增额按用户任务规则处理。
 
 ## 中断任务的处理选项
 

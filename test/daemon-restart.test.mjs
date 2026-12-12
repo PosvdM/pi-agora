@@ -101,7 +101,7 @@ for (const forgetIdentity of [false, true]) test(`真实 daemon 强杀并重启�
     assert.equal(notices[0].visible_after, 0);
     await delay(150);
     assert.equal((await records(requestLog)).filter(row => row.kind === 'request').length, requestCount, '没有自动重放任务书或副作用');
-    const rejected = await fetch(`${restarted.url}/v1/status`, { headers: { Authorization: `Bearer ${client.token}`, 'Agora-Protocol': '1' }, signal: AbortSignal.timeout(3000) });
+    const rejected = await fetch(`${restarted.url}/v1/status`, { headers: { Authorization: `Bearer ${client.token}`, 'Agora-Protocol': '2' }, signal: AbortSignal.timeout(3000) });
     assert.equal(rejected.status, 401, '重启后旧token失效');
     const closed = message(second, 'closed');
     second.send({ type: 'close' });

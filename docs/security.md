@@ -1,13 +1,15 @@
 # 安全模型
 
-> 切片 1c 提供任务与提问的资源访问控制、任务树软预算、待确认、设备签名、离线命令、安全状态与审计；1d 提供会话 ACL 与在线签名删除。浏览器确认界面在切片 2 接入；board 和会议的权限表仍是对应切片的约束，不表示端点已经开放。可选扩展 / MCP 与 saved 项目信任隔离推迟，见 [#10](https://github.com/PosvdM/pi-agora/issues/10)。
+> 切片 1c 提供任务与提问的资源访问控制、任务树软预算、安全设置与审计；1d 提供会话 ACL 与在线删除存档。board 和会议的权限表仍是对应切片的约束，不表示端点已经开放。可选扩展 / MCP 与 saved 项目信任隔离推迟，见 [#10](https://github.com/PosvdM/pi-agora/issues/10)。
 
-本文定义 agora daemon 的身份、鉴权、用户确认、设备配对、资源访问控制、审计和剩余风险。进程与存储见 [architecture.md](architecture.md)，平台相关的实现（密钥目录权限、路径规范化）见 [pi-hostkit 设计文档](https://github.com/PosvdM/pi-hostkit/blob/main/docs/design.md)，HTTP 端点见 [integration.md](integration.md)。
+以前有设备配对与设备签名，用来防止与用户同一系统用户的 Agent 冒充用户，2026-12-04 删除：同类工具都不防本机 Agent 冒充，而这一层的维护成本高。旧实现见 tag `archive/anti-impersonation`。
+
+本文定义 agora daemon 的身份、鉴权、用户级操作、资源访问控制、审计和剩余风险。进程与存储见 [architecture.md](architecture.md)，平台相关的实现（密钥目录权限、路径规范化）见 [pi-hostkit 设计文档](https://github.com/PosvdM/pi-hostkit/blob/main/docs/design.md)，HTTP 端点见 [integration.md](integration.md)。
 
 ## 前提与目标
 
 - 子代理（尤其是开了 `bash` 的 implement 档位）和用户是**同一个操作系统用户**。用户能读的文件，子代理都能读；不存在绝对隔离。
-- 目标是堵住“读一个文件 + 用 curl 调接口”这类低成本冒充：子代理不能仅凭磁盘上的东西以用户身份答复自己的提问、超过封顶给会议加预算、批准设备或关闭保护。
+- agora 不区分“用户本人”和“与用户同一系统用户、能运行 `agora` 命令或读到 `host.key` 的进程”。权限分级约束的是经过 agora 工具和连接 token 的正常路径：子代理用自己的 token 不能做主 Agent 级或用户级操作，主代理用自己的 token 不能做用户级操作。
 - 三个平台使用同一套方案，不依赖系统钥匙串、DPAPI 或浏览器密码管理。
 - 剩余风险照实写在“剩余风险”一节，文档和界面不宣称更强的隔离。
 
@@ -16,24 +18,26 @@
 | 级别 | 谁 | 凭证来源 | 能做什么 |
 | --- | --- | --- | --- |
 | 子 Agent 级 | `agent:child`（任务、参会者、书记） | launch ticket 换来的连接 token | 按档位做自己的工作；任务子代理在限制内派下级，查看、返工、停止及答复自己直接派出的任务；向直接上级提问或逐级转交。不能做主 Agent 级或用户级操作；board 与会议权限随对应切片提供 |
-| 主 Agent 级 | `agent:main`（主代理，用户的代理人）；`host:cli`、`host:pane` | 磁盘凭证（`secret/` 下的文件） | 派任务、召开会议、返工、停止、读取、转发、发起待确认；`agent:main` 还可以答复发给自己的提问，在预算封顶内管理自己召集的任务；会议裁决和会议上限随会议切片提供 |
-| 用户级 | `user` | 已配对浏览器的设备密钥对 daemon 挑战的签名 | 见下表 |
+| 主 Agent 级 | `agent:main`（主代理，用户的代理人） | 磁盘凭证（`secret/` 下的文件） | 派任务、召开会议、返工、停止、读取、转发；答复发给自己的提问，在预算封顶内管理自己召集的任务；会议裁决和会议上限随会议切片提供 |
+| 用户级 | `user`，由 `host:cli`、`host:pane` 代表 | 磁盘上的 `host.key` | 主 Agent 级的操作，加上下表的用户级操作 |
 
-**磁盘上的任何凭证都只有主 Agent 级权限**。daemon 没有用户密钥文件；用户身份只来自浏览器设备签名（或在关闭保护后来自 CLI，见“只用终端”）。`host:cli`、`host:pane` 代表用户的界面，但不代表用户本人：它们发起的用户级操作都要用户确认，也不享有 `agent:main` 的封顶内提高上限的权限。
+`host:cli`（`agora` CLI）和 `host:pane`（pi-pane 里的 agora 插件）是用户操作 agora 的界面。它们发起的用户级操作由 daemon 以 `user` 身份直接执行，返回原操作的结果，审计记录实际发起的 principal（见[用户级操作的执行](#用户级操作的执行)）。`agent:main` 和 `agent:child` 不能做用户级操作，拒绝码因入口和资源状态而异（`forbidden`、`task_taken_over`、`user_required` 或 `budget_cap_exceeded`），见[Agent 的拒绝码](#agent-的拒绝码)。
 
 用户级操作：
 
 | 操作 | 说明 |
 | --- | --- |
-| 超过封顶的预算和上限 | 任务的根预算授予超过单树或每日未签名封顶；召集人为 `user` 的任务增额须确认。会议预算按后续切片的对应规则提供 |
+| 超过封顶的预算和上限 | 根任务的预算超过单树封顶的 spawn 和 limits，见[任务预算与设置](#任务预算与设置)。会议预算按后续切片的对应规则提供 |
 | 以用户身份答复、取消提问 | 主 Agent 明确转给用户（`escalated`）的提问、召集人是 `user` 的提问，以及召集人不可达时转到用户“待处理”的提问 |
-| 用户召集的会议的决定 | 用户召集的会议的 `decide`；召集人不可达时转给用户的会议决策和中断任务的处理（resume / reopen / replace / abandon） |
-| 以 `user` 为作者写 board 条目 | 包括会议插话；条目的权威来自作者身份，所以必须确认 |
-| 设备与安全设置 | 批准、撤销设备；在线重置配对；关闭 `userConfirmation`；调高 `taskLimitDefaults`、`meetingLimitDefaults`、`agentLimitCap` 或改变 `tokenAccounting`；`agora takeover` 强制转移主会话的控制租约；把任务的召集人改为 `user`（接管） |
-| 删除存档 | `agora archive delete` 默认在线发起设备签名确认，即使保护关闭也须签名；离线维护须显式 `--offline` |
-| 主会话定时发送（后续设计） | 从 pi-pane 创建、修改定时发送，以及把错过的定时发送改为立即发送。扩展命令创建的定时发送以扩展进程内密钥计算的标签证明来源，见[主会话定时项](#主会话定时项) |
+| 处理用户的中断任务 | 召集人为 `user` 的任务的 recover（resume / reopen / replace / abandon） |
+| 用户召集的会议的决定（后续切片） | 用户召集的会议的 `decide`；召集人不可达时转给用户的会议决策 |
+| 以 `user` 为作者写 board 条目（后续切片） | 包括会议插话 |
+| 安全设置 | 修改 `taskLimitDefaults`、`meetingLimitDefaults`、`agentLimitCap`、`tokenAccounting`；确认知悉 `budget-config-changed` 警告 |
+| 接管 | `agora takeover` 强制转移主会话的控制租约；把任务的召集人改为 `user` |
+| 删除存档 | `agora archive delete` 在线删除；`--offline` 用于 daemon 停止时的离线维护 |
+| 主会话定时发送（后续设计） | 从 pi-pane 创建、修改定时发送，以及把错过的定时发送改为立即发送，见[主会话定时项](#主会话定时项) |
 
-主 Agent 管理自己召集的任务（返工、停止、处理中断、单树和每日未签名封顶以内的增额）不需要用户确认，但不能跨接管边界。会议裁决与预算规则随会议切片提供。
+主 Agent 管理自己召集的任务（返工、停止、处理中断、单树和每日封顶以内的增额）是主 Agent 级操作，但不能跨接管边界。会议裁决与预算规则随会议切片提供。
 
 ## principal
 
@@ -41,14 +45,14 @@ principal 是 daemon 里的行为主体。所有任务、提问、board 条目�
 
 | 类型 | 说明 | 权限级别 |
 | --- | --- | --- |
-| `user` | 当前操作系统用户，每个数据目录一个；只通过用户确认出现，没有连接 token | 用户级 |
-| `host:cli` | `agora` CLI | 主 Agent 级（不含封顶内提高上限） |
-| `host:pane` | 运行在 pi-pane 服务端的 agora pane 插件 | 主 Agent 级（不含封顶内提高上限） |
+| `user` | 当前操作系统用户，每个数据目录一个；没有自己的连接 token，由 `host:cli`、`host:pane` 代表 | 用户级 |
+| `host:cli` | `agora` CLI | 用户级 |
+| `host:pane` | 运行在 pi-pane 服务端的 agora pane 插件 | 用户级 |
 | `agent:main` | 一个主代理会话（终端或 pi-pane 托管），绑定 pi 的 sessionId | 主 Agent 级 |
 | `agent:child` | daemon 拉起的协作会话（kind = task / meeting-seat / secretary） | 子 Agent 级 |
 
 - 任务的召集人（convener）是直接派出该任务的 `agent:main`、任务 `agent:child` 或 `user`。任务子代理可以成为自己直接下级的召集人；更高层祖先不因任务树关系成为直接召集人。
-- 会议的召集人只能是 `agent:main` 或 `user`。`host:cli` 和 `host:pane` 创建任务和会议时召集人记为 `user`，同时记录实际发起的 principal；创建本身是主 Agent 级操作，之后对这些资源做的用户级决定仍需确认。
+- 会议的召集人只能是 `agent:main` 或 `user`。`host:cli` 和 `host:pane` 创建任务和会议时召集人记为 `user`，同时记录实际发起的 principal。
 - 任务子代理可以在配置和父子树限制内派下级，不得升级档位或放宽层数 / 下级数；不能召开会议。所有子任务管理在 daemon 按 token 的 principal 和任务树核对，不按 cwd 授权。
 
 ## 磁盘凭证与连接 token
@@ -70,7 +74,7 @@ CLI、pane 插件和主会话里的扩展用 `host.key` 与 daemon 双向握手�
 
 连接 token 是不透明随机串，绑定 principalId、connectionId 和权限范围，默认有效期 1 小时，过期前可续期；daemon 重启后全部失效。token 不出现在工具结果、会话内容和日志里。
 
-`host.key` 和恢复凭证被子代理读到时，子代理最多获得主 Agent 级权限，这是设计上接受的（见“剩余风险”）。
+读到 `host.key` 的进程可以以 `host:cli` 身份做用户级操作，读到恢复凭证的进程可以认领对应的主会话，这是设计上接受的（见“剩余风险”）。
 
 ### 主会话注册与恢复
 
@@ -181,156 +185,93 @@ pi 的 RPC 不转发扩展事件 `session_shutdown`，所以会话被替换只�
 
 implement 档位可以用 shell 运行 skill 附带的脚本。shell 不做路径隔离，也不能靠 skill 只读根约束脚本的副作用；名单用于限制自动加载和文件工具授权，不构成操作系统沙箱。若名单外 skill 本身位于原本允许的工作目录，文件工具仍按已有的允许根规则处理；该 skill 不会自动加载。
 
-## 用户确认
+## 用户级操作的执行
 
-保护默认为 `device`。`host:cli` 和 `host:pane` 都只能发起待确认，不能凭 `host.key` 直接以用户身份答复。请求体里的 `user`、`principalId`、`confirmedBy` 等字段没有授权作用。浏览器入口尚未接入时，自动化测试使用独立 P-256 签名器验证同一 HTTP 流程；只用终端的用户按“只用终端”一节离线关闭保护。
+`host:cli`、`host:pane` 发起用户级操作时，daemon 以 `user` 身份直接执行，返回原操作的结果（spawn 为 `201`，其他为 `200`）。请求体里的 `user`、`principalId` 等身份字段没有授权作用，身份只取自连接 token。
 
-用户级操作必须由已配对浏览器对 daemon 下发的一次性挑战签名，daemon 验签后才执行。pi-pane 服务端只转发，无法伪造签名；pi-pane 的 HTTP 接口没有任何 Agent 可用的凭证（pi-pane 的鉴权见其 `docs/architecture.md`）。
+- 业务层判断出一个操作是用户级操作时抛出 `user_required` 信号（`packages/daemon/src/acl.ts` 的 `userRequired`），带上动作名、目标和请求参数。`packages/daemon/src/server.ts` 捕获它：host 连接以 `user` 身份重新执行，并写 `applied` 审计；Agent 连接返回 `403 user_required`，写 `rejected` 审计，`requested_by` 为该 Agent 的 principalId。
+- 接管任务、接管主会话租约和在线删除存档只对 host 开放，路由直接以 `user` 身份执行。
+- 同步动作（提问答复与取消、任务 limits 与接管、租约接管）的业务写入和审计在同一事务内提交；执行失败时业务写入回滚，另写一条 `rejected` 审计，`reason` 为错误码。接管通知也在事务内写 outbox，提交后才唤醒。
+- spawn、recover 和在线删除存档涉及异步的文件或进程操作，执行结束后再写 `applied` 或 `rejected` 审计。在线删除存档另在删除任何文件之前写一条 `executing` 审计；只有 `executing`、没有后续结果的记录，表示 daemon 在删除过程中退出，存档可能已部分删除。
+- 设置修改和确认知悉由 `packages/daemon/src/security.ts` 直接执行，在同一事务里写审计。
+- 业务层的状态检查照常进行：提问已不是 `open`、`escalated` 时返回 `409 already_handled`，`expectedRevision` 不符时返回 `409 conflict`。
+- 幂等键照常生效：操作记录保留期内，同一 `Idempotency-Key` 的操作只执行一次。重试返回什么、何时重新检查，见 [integration.md](integration.md#幂等)。
 
-### 挑战
+### Agent 的拒绝码
 
-```ts
-// 草案，P0 后冻结
-interface UserChallenge {
-  action: string;        // 如 "agora.request.answer"、"agora.meeting.limits"、"agora.device.approve"
-  target: string;        // 目标对象 id，如 "rq_31c0"
-  paramsHash: string;    // 请求参数的 sha256（base64url），参数按规范 JSON 序列化
-  nonce: string;         // 随机，只能用一次
-  expiresAt: string;     // ISO 时间
-}
-```
+`agent:main`、`agent:child` 调用用户级操作，或操作不由自己管理的资源时会被拒绝。本节对下表的每个入口只写可能返回哪些拒绝码、各自在什么条件下出现。
 
-- daemon 在用户级请求到达时生成挑战，并把挑战与完整的请求参数一起存为一条**待确认**（`pending_confirmations` 表）。签名只对这条待确认有效。
-- 浏览器签名的对象是 pi-pane 定义的 `{ domain: "pi-pane/user-presence/v1", payload: <UserChallenge> }` 的 UTF-8 规范 JSON，算法 `ECDSA-P256-SHA256`。规范 JSON 按 RFC 8785（JCS），签名为 IEEE P1363 格式，daemon 用 Node.js 验签时指定 `dsaEncoding: "ieee-p1363"`；细节以 pi-pane `docs/plugin-api.md` 的“签名格式”为准。`paramsHash` 同样对 JCS 规范化的请求参数计算。
-- 有效期：由 pane 当场发起的确认默认 5 分钟；由 CLI 发起、等待用户在浏览器里处理的默认 24 小时。过期后待确认变为 `expired`，不执行。
+表中列出与权限有关的拒绝码（`task_taken_over`、`forbidden`、`user_required`、`budget_cap_exceeded`），以及常与它们同时成立的 `409 conflict` 和 spawn 的 `409 implement_conflict`。参数错误（`400`）、目标不存在（`404 not_found`）、`409 already_handled`、`409 invalid_state`、`503 draining`、层数和下级数限制等其他错误不逐项列出。
 
-### 验签
+| 入口 | 拒绝码 | 出现条件 | 连接 | 审计 |
+| --- | --- | --- | --- | --- |
+| 根任务的 spawn（`POST /v1/tasks`） | `403 budget_cap_exceeded` | 任务预算（`maxTokens`，省略时为根任务默认值）超过单树封顶，或超过每日封顶的当日剩余额度。落库的事务里按当时的配置再核对一次 | `agent:main` | `agora.task.spawn`，`target` 为 `new`，`rejected`，`reason` 为 `budget_cap_exceeded`，`details` 为 `{ maxTokens, cap, dailyRemaining }` |
+| 根任务的 spawn | `409 implement_conflict` | 新任务的档位是 `implement` 且不隔离（`isolation` 省略或为 `none`），并且有未终止（状态不是 `completed`、`failed`、`stopped`、`interrupted`）的 `implement` 任务，它记录的工作目录与新任务工作目录的真实路径相同。隔离任务记录的工作目录是它的 worktree 目录，所以已有任务隔离与否都可能冲突。下级任务的 spawn 和 host 的 spawn 同样检查 | `agent:main` | 不写 |
+| limits（`POST /v1/tasks/:id/limits`） | `403 task_taken_over` | 目标在已被接管的子树里；或请求调低预算，且目标子树里有已被接管、又不是调用方自己所属的任务 | 两者 | 不写 |
+| limits | `403 forbidden` | 目标任务的召集人不是调用方 | 两者 | 不写 |
+| limits | `409 conflict` | 请求带 `expectedRevision` 或 `expectedGeneration`，与任务当前的值不同 | 两者 | 不写 |
+| limits | `403 budget_cap_exceeded` | 目标是根任务且请求增额（`maxTokens` 大于当前预算），新预算超过单树封顶，或增加的量超过每日封顶的当日剩余额度。预算调低或不变时不检查封顶，即使当前预算或新预算高于封顶 | `agent:main` | `agora.task.limits`，`target` 为任务 ID，其余同 spawn |
+| recover（`POST /v1/tasks/:id/recover`，含 `mode: "abandon"`） | `403 task_taken_over` | 目标在已被接管的子树里；`mode` 为 `abandon` 时，另外在目标子树里有已被接管、又不是调用方自己所属的任务时出现 | 两者 | 不写 |
+| recover | `403 forbidden` | 目标任务的召集人不是调用方 | 两者 | 不写 |
+| recover | `409 conflict` | 请求带 `expectedRevision` 或 `expectedGeneration`，与任务当前的值不同 | 两者 | 不写 |
+| 在线删除存档（`POST /v1/sessions/:id/archive/delete`） | `403 task_taken_over` | 会话属于某个任务，该任务在已被接管的子树里 | `agent:main` | `agora.archive.delete`，`target` 为会话 ID，`rejected`，`reason` 为返回的错误码。身份检查和参数检查的拒绝同样记录，例外见表后的“不写审计的情况” |
+| 在线删除存档 | `403 forbidden` | 会话不是调用方自己的会话，调用方也不是会话所属任务或其任一祖先任务的召集人 | `agent:main`；`agent:child` 在身份检查时得到 | 同上 |
+| 在线删除存档 | `409 conflict` | `expectedRevision` 与会话当前的 `revision` 不同 | `agent:main` | 同上 |
+| 在线删除存档 | `403 user_required` | 会话是调用方自己的，或调用方是会话所属任务或其祖先任务的召集人，且版本相符。主 Agent 能读取的存档也只能由用户删除 | `agent:main` | 同上 |
+| 修改设置、确认知悉警告、接管主会话租约、接管任务 | `403 forbidden` | 这些入口只对 host 开放，在身份检查时拒绝 | 两者；未持有租约的 `agent:main` 得到 `409 lease_required` | 对应动作名，`rejected`，`reason` 为返回的错误码，例外见表后的“不写审计的情况” |
+| 答复、取消提问（`POST /v1/requests/:id/answer`、`/cancel`） | `403 task_taken_over` | 提问所属的任务（子代理提问时它所在的任务）在已被接管的子树里。主 Agent 发给用户的提问没有所属任务，不会得到它 | 两者 | 不写 |
+| 答复提问 | `403 forbidden` | 调用方不是提问当前的接收方。转给用户的提问接收方是 `user`，Agent 答复都得到它 | 两者 | 不写 |
+| 取消提问 | `403 forbidden` | 提问的接收方是 `user`，或状态是 `escalated`，或调用方既不是提问方也不是当前接收方 | 两者 | 不写 |
+| 答复、取消提问 | `409 conflict` | 请求带 `expectedRevision`，与提问当前的 `revision` 不同 | 两者 | 不写 |
 
-daemon 收到签名后依次检查，任何一步失败都拒绝并写审计：
+表中用语：
 
-1. 待确认存在、状态为 `pending`、未过期；
-2. `nonce` 未被使用过（使用后立即作废，并发提交只有一次成功，另一次返回 `409 already_handled`）；
-3. `deviceId` 是已配对设备，请求中的 `publicKey` 与配对时记录的公钥一致；
-4. 签名有效；
-5. 挑战的 `action`、`target`、`paramsHash` 与待确认中保存的请求一致；
-6. 目标对象的当前状态仍允许该操作（如提问仍为 `escalated`）。
+- **在已被接管的子树里**：从该任务开始逐级向上查到根任务，途中（含该任务）有已被用户接管的任务，并且它在路径上先于调用方自己所属的任务出现。调用方自己所属的任务被接管不算，它的祖先被接管也不算；调用方自己所属的任务不在这条路径上时（主 Agent 没有自己所属的任务），路径上任何被接管的任务都算。用户接管后，原召集人按旧的任务 ID、会话 ID 或提问 ID 操作，属于这种情况。
+- **调低预算**：请求的 `maxTokens` 是数字且小于任务当前的预算。
+- **目标子树里有已被接管、又不是调用方自己所属的任务**：目标和它的全部后代中，有已被用户接管的任务，且不是调用方自己所属的任务。例如子代理所属的任务是父任务子树里唯一被接管的任务时，它请求调低父任务的预算不满足这个条件，得到的是 `forbidden`（父任务的召集人不是它）。这项检查对调用方自己召集的任务同样适用。
 
-同步动作（提问答复与取消、任务 limits 与 takeover、租约接管、设备和安全设置）在同一事务内完成业务写入、nonce 消费、待确认的 `confirmed` 状态和审计；失败时共同回滚，拒绝审计另行保存。接管通知也在事务内写 outbox，提交后才唤醒。不能在事务回滚前触发停止等外部副作用。
+不写审计的情况：表中写审计的入口，下面这些拒绝也不写审计。
 
-验签通过后，同步动作执行时发现业务状态已变、返回 `409 conflict` 或 `409 already_handled`（如提问在生成待确认后被迁移或已在别处处理）时，签名参数固定，重试不可能成功。业务写入回滚后，daemon 在另一事务里把该待确认标为 `failed`，`failure_reason` 取该错误码，记录签名设备并写 `failed` 审计，把等待它的幂等操作结束为同一错误，并写 `confirmation` 变更记录，客户端据此重读待处理列表。再次签名该待确认返回 `409 already_handled`。签名无效、设备不符、挑战不匹配等拒绝只写拒绝审计，待确认保持 `pending`，可以重新签名。执行时返回 `lease_required`（发起确认的主会话暂时失去租约）同样保持 `pending`：主会话重连并重新取得租约后，同一签名参数仍可能执行成功，待确认按过期或取消结束。
+- 认证失败（`401`），以及请求体不是 JSON 对象、超过大小限制或 `Content-Type` 不是 JSON（`400`、`413`、`415`）。这些检查在进入路由之前。
+- 请求带 `Idempotency-Key`，且连接已绑定 principal（host 连接、协作会话，以及注册或认领成功后未释放租约的主会话连接；租约被接管或过期后连接仍绑定原 principal）。daemon 在幂等处理之前先做身份与租约检查，这一步返回的 `409 lease_required`、`403 run_not_ready` 不写审计，也不保存操作记录；幂等键无效（`400 invalid_params`）和同键参数不同（`409 idempotency_mismatch`）同样不写。例如用户经 host 的接管入口转移或清空主会话租约后，原连接带新的幂等键请求在线删除存档或只对 host 开放的入口，得到 `409 lease_required`，不留审计；同一连接不带幂等键时得到同样的错误码，写 `rejected` 审计，`requested_by` 为该主会话的 principalId。
+- 主会话连接释放租约后不再绑定 principal，它带的幂等键被忽略，请求按不带幂等键处理，表中写审计的入口照常写，`requested_by` 为 `agent:main`。
+- 同键重试返回保存的结果或 `202` 时不执行，也不写审计。
 
-spawn、recover 和 archive delete 涉及异步文件或进程操作，HTTP 签名入口使用 `signAsync`：先在短事务内验签、消费 nonce 并写 `executing`，再在事务外执行，最后持久化 `confirmed` 与结果或 `failed` 与受控失败原因。nonce 消费后，即使执行失败也不能重放；daemon 重启将遗留的 `executing` 标为 `failed`、`operation_interrupted`，不自动执行。同步动作使用 `sign`，不把异步回调放入 SQLite 事务。
+多个条件同时成立时返回哪一个，只保证下面两条，其余不作承诺：
 
-### 经 pi-pane 确认
+1. **身份与租约检查在表中的拒绝码之前。** daemon 先认证连接（`401 unauthenticated`、`401 token_expired`），再检查身份与租约，可能返回 `409 lease_required`（`agent:main` 未持有租约）、`403 run_not_ready`（`agent:child` 未通过最终就绪核对）或 `403 forbidden`（入口只对主会话或 host 开放）。请求到达时这些检查不通过，就返回其中的错误码，不会返回表中的拒绝码。spawn 和 recover 在异步步骤之后还会再检查一次，期间失去租约或运行退出时，也会在其他检查之后得到这些错误码。对所有请求都相同的检查不在此列：带 `Origin` 头（`403 forbidden`）、`Host` 不符（`400 invalid_host`）和协议版本不符（`426`）在认证之前；请求体不是 JSON 对象或超过大小限制（`400`、`413`、`415`）在认证之后、身份检查之前。
+2. **已被接管的资源先返回 `task_taken_over`。** limits、recover、在线删除存档、答复和取消提问中，`task_taken_over` 的第一个条件（目标、会话所属的任务或提问所属的任务在已被接管的子树里）成立时，身份与租约检查之后返回 `403 task_taken_over`，不会返回表中该入口的其他拒绝码。这一条只针对这个条件：“目标子树里有已被接管的任务”与其他拒绝码同时成立时返回哪一个不作承诺；参数错误、目标不存在与它的先后也不作承诺。只对 host 开放的入口按第 1 条在身份检查时返回 `forbidden`。
 
-以下浏览器流程为切片 2 的集成约束；1c 验收使用测试签名器，不提供正式浏览器界面。
+带 `Idempotency-Key` 的请求按 [integration.md](integration.md#幂等) 的规则处理。与本节有关的是：
 
-```text
-浏览器点击动作 ─► pane 插件 invoke（带 RequestOrigin）
-  ─► daemon 用户级端点（Agora-Act-As: user）─► 202 { confirmationId, challenge, title, summary }
-  ─► ctx.userPresence.confirm({ title, summary, payload: challenge, origin }) ─► 浏览器弹出确认，用户点击后签名
-  ─► POST /v1/confirmations/:id/sign { deviceId, publicKey, alg, signature } ─► 执行，返回原操作的结果
-```
+- 身份与租约检查总在查找操作记录之前，第 1 条照常适用。
+- 找到同键、同参数的记录且第一次请求已结束时，返回保存的状态码和响应体，不做表中的检查，第 2 条不适用。例如主 Agent 带幂等键调整预算成功后，用户接管了该任务，主 Agent 用同一键、同一请求重试，仍得到第一次的 `200`。
+- 第一次请求仍在执行时，返回 `202` 和操作的当前状态，不是最终结果。
+- 记录在 daemon 插入它 24 小时后过期，插入在身份与键检查之后、执行操作之前。过期记录不主动清理，daemon 在之后处理带幂等键的请求时删除它们，同一键不会再读到过期记录。过期之后，同一键的请求按新请求处理，重新做表中的全部检查；上例这时得到 `403 task_taken_over`。
 
-- `title` 和 `summary` 由 daemon 根据请求参数生成，描述实际要执行的操作（如“答复提问 rq_31c0：选择‘方案 B’”），不使用调用方提供的文字。
-- 待处理区里的持久表单（如转给用户的提问）走同样的流程，只是入口是 `forms.submit`，确认框出现在提交的标签页（见 [integration.md](integration.md#表单)）。
-- `userPresence.confirm` 的接口、签名格式和 `UserPresenceError` 的取值以 pi-pane `docs/plugin-api.md` 为准。pane 插件的处理：`rejected` → 调用 `POST /v1/confirmations/:id/cancel`；`timeout`、`noDevice`、`unsupported` → 待确认保留到过期，并在 pi-pane 的“待处理”区以持久表单列出，用户可以稍后再确认。
-- 动作调用的 `idempotencyKey` 原样作为 `Idempotency-Key` 头传给 daemon，同一次点击的重试不会生成第二条待确认。
+提问由用户答复后，`answeredBy` 为 `user`，`answeredVia` 为 `{ requestedBy: "host:cli" | "host:pane" }`，保存在 `requests.answered_via`，不接受调用方提供。
 
-### 经 CLI 发起
+## 安全警告
 
-保护开启时，CLI 执行用户级操作，daemon 只生成一条待确认并返回 `202 confirmation_required`，CLI 显示“已提交，请在已配对的浏览器中确认（confirmationId）”。pane 插件收到 `confirmation:<id>:created` 通知后，用 `ctx.formAdded()` 在“待处理”区列出，表单写明操作内容、发起方（如“由 CLI 发起，无法区分是你本人还是 Agent”）和过期时间；用户提交时再走上面的签名流程。CLI 可以用 `agora confirmations` 查看状态，用 `--wait` 等待结果；等待超时不代表操作取消，应查询原确认，不应重新发起。
+daemon 在 `security_alerts` 表里保存安全警告。唯一的警告是 `budget-config-changed`：启动导入磁盘预算配置后，根默认、单树因子或日封顶比当前生效值更宽松（移除字段恢复默认导致放宽也算），见[磁盘预算配置](#磁盘预算配置)。
 
-host 可读取全部待确认，主 Agent 只能读取 `requestedBy` 为自己的记录。host 可取消其他 host 或主 Agent 发起的待确认，以支持浏览器拒绝 CLI 请求；主 Agent 只能取消自己发起的待确认。已取消或过期的确认不能执行。
-
-“发起待确认”是主 Agent 级操作；子代理自己的 token 不能发起，但读到 `host.key` 的子代理可以经 CLI 发起。待确认的表单必须显示真实的发起 principal，用户不认识的待确认应当拒绝。
-
-## 设备配对
-
-设备是浏览器里由 pi-pane 前端生成并保存的不可导出签名密钥（WebCrypto，存于 IndexedDB），`deviceId` 和公钥由 `userPresence.confirm` 和 `ctx.userPresence.devices()` 提供（以 pi-pane `docs/plugin-api.md` 为准）。
-
-### 配对状态
-
-daemon 在 `settings` 表里持久记录两个独立的状态：
-
-| 状态 | 含义 | 何时变化 |
-| --- | --- | --- |
-| `everPaired` | 是否曾有设备配对成功 | 第一次配对成功后置为 `true`，之后永不回到 `false`（撤销、重置都不改它） |
-| `reTofuArmed` | 下一次配对是否可以不经批准直接接受 | 只由离线重置（`agora offline pair-reset`）置为 `true`；下一次配对成功时，在同一个事务里消费（置回 `false`） |
-
-配对端点（`POST /v1/devices/pair`）按下面三种情况处理，判断和写入在同一个事务里完成，两个浏览器同时配对时只有一个能消费 TOFU 或 `reTofuArmed`：
-
-| 情况 | 处理 |
-| --- | --- |
-| `everPaired = false`（从未配对） | TOFU：直接配对，`everPaired` 置为 `true` |
-| `everPaired = true` 且 `reTofuArmed = true`（离线重置后） | 直接配对并消费 `reTofuArmed`；写审计；设备重置的安全警告保持，直到被确认知悉（见下文） |
-| 其他（普通新增） | 进入“待批准设备”，由已配对设备签名批准（用户级操作 `agora.device.approve`） |
-
-- **配对动作的签名**：前两种情况下没有已配对设备，daemon 只能验证新设备持有自己的私钥：配对挑战（`action: "agora.device.pair"`）由新设备自己的密钥签名，daemon 用请求里附带的公钥验证。这种“自签”只对配对动作本身有效；其他所有用户级操作（包括批准设备）仍然只接受已配对设备的签名，不放宽。
-- **待批准设备**：新设备提交配对后进入待批准时，pane 插件提示“已提交配对请求，请在已配对的设备上批准”，不提示已配对。pane 插件在“待处理”区列出待批准设备，写明新设备的标签、公钥指纹和请求时间。未配对浏览器提交的批准签名无效。pane 插件可以用 `ctx.userPresence.devices()` 发现新登录的浏览器并提示配对。
-- **源变化即新设备**：IndexedDB 按源（协议 + 主机 + 端口）隔离。pi-pane 只服务 `http://127.0.0.1:<port>`（默认 4319，可配置），端口或源改变后浏览器里是另一份密钥，按普通新增处理。
-- 已配对设备可以在 pi-pane 或 CLI 里查看。
-
-### 撤销与重置
-
-| 操作 | 方式 | 结果 |
-| --- | --- | --- |
-| 撤销设备 | 用户级，已配对设备签名 | 被撤销的设备失效。撤销的是最后一台设备时，确认框写明“撤销后没有设备可以批准新设备，只能离线重置后再配对”；撤销后 `reTofuArmed` 仍为 `false`，新设备的配对请求只能停在待批准 |
-| 在线重置（`agora pair --reset` 经 API） | 用户级，已配对设备签名 | 清掉除签名设备以外的全部设备，签名设备保持配对，不出现无人可批准的空档；不改 `reTofuArmed` |
-| 离线重置（`agora offline pair-reset`） | 只能在 daemon 停止时执行 | 清空设备记录，`reTofuArmed` 置为 `true`，写 `via: "offline"` 的审计；下次启动触发设备重置警告 |
-| 手动删除数据库里的设备记录 | 绕过 agora | 不会置位 `reTofuArmed`；启动检查发现设备记录变化，触发警告，并提示“需要运行 `agora offline pair-reset` 才能重新配对” |
-
-- 离线命令先取得 daemon 的单实例锁，确认 daemon 没有运行，再直接修改数据库。
-- **不提供在线旁路**：pi-pane 的终端配对码等通道只用于 pi-pane 自己的登录，agora 无法验证它们（pane 插件连 daemon 的凭证 `host.key` 只有主 Agent 级），所以不能用来在线重置配对或关闭保护。
-
-### 启动检查与安全警告
-
-daemon 启动时、以及在线检测到状态变化时，检查以下情况，每种情况对应一条安全警告（`security_alerts` 表）：
-
-| 警告 | 判定 | 清除方式 |
-| --- | --- | --- |
-| `devices-reset` | `everPaired = true`，且设备记录与 daemon 记下的指纹不一致（离线重置、手动删除或修改记录）。daemon 在线执行的、经签名的设备变更会同时更新记下的指纹，不触发 | 用户级确认知悉（见下文） |
-| `budget-config-changed` | 启动导入磁盘预算配置后，根默认、单树因子或日封顶比当前生效值更宽松；移除字段恢复默认导致放宽也触发 | 用户级签名确认知悉；再次放宽增加 revision |
-| `protection-off` | `userConfirmation = off` | 只能通过重新开启保护清除，不能“确认知悉” |
-
-- 每条警告有 `alertId` 和 `revision`。同一情况再次被检测到新的差异（如又一次离线修改）时，`revision` 加 1，警告内容更新。
+- 警告有 `alertId` 和 `revision`。再次放宽时 `revision` 加 1，内容更新，已有的知悉被清除。
 - 警告产生和更新都写审计（`action: "security.state_alert"`，附检测到的差异）。
-- pane 插件以持久横幅显示，见 [integration.md](integration.md#安全状态横幅)；`agora status` 和 CLI 每次执行用户级相关命令时显示同样的警告。
+- pane 插件以持久横幅显示，见 [integration.md](integration.md#安全状态横幅)；`agora status` 的 `security.alerts` 列出未知悉的警告（含 `alertId` 和 `revision`），CLI 执行 `answer`、`task`、`config`、`takeover`、`alert` 命令后也在标准错误里列出。
 
-**确认知悉**（适用于 `devices-reset` 和 `budget-config-changed`，即使保护关闭也必须设备签名）：
-
-1. pane 插件调用 `POST /v1/security/alerts/:alertId/acknowledge`，带用户看到的 `revision`；daemon 生成待确认和挑战（`action: "agora.security.acknowledge"`、`target: alertId`，`paramsHash` 覆盖 `revision`），返回 `202`。
-2. 浏览器签名后，插件走通用的 `POST /v1/confirmations/:id/sign`。签名设备必须是已配对设备（离线重置后重新配对的设备也算）。
-3. daemon 在同一个事务里：校验警告仍为未确认、`revision` 未变；记录已知悉（设备、时间）；消费 nonce；写审计；产生变更事件。`revision` 已变时返回 `409 conflict`，旧知悉的待确认结束为 `failed`（见[验签](#验签)），用户需要按新内容重新确认，旧的确认不能清掉新的警告。
-4. pane 插件收到警告状态变为已知悉的变更后，才清除横幅。
-
-## 只用终端
-
-配置项 `userConfirmation`（存在 daemon 数据库里，用 `agora config get|set userConfirmation` 读写）：
-
-| 值 | 行为 |
-| --- | --- |
-| `device`（默认） | CLI 的用户级操作只生成待确认，在已配对浏览器里确认后生效 |
-| `off` | CLI 的非强制签名用户级操作可直接以 `user` 身份执行，审计记录 `confirmedBy: "none"`；未签名预算封顶及安全动作的强制签名要求仍有效 |
-
-- 关闭（`off`）后，**daemon 无法区分用户与 Agent**：任何能运行 `agora` 命令的子代理都能以用户身份操作。
-- **在线关闭**：经 API 从 `device` 改为 `off` 是用户级操作，必须由已配对设备签名。
-- **离线关闭**：没有已配对浏览器（包括从未配对过、只用终端的用户）时，只能停掉 daemon 后运行 `agora offline set userConfirmation off`。离线命令的执行方式和审计同“撤销与重置”中的离线重置。
-- 在线删除存档仍强制设备签名，`off` 不能绕过；没有可用签名设备时，须停 daemon 并显式使用 `archive delete --offline`，见 [archive.md](archive.md#保留策略)。
-- 改回 `device` 随时可以，不需要确认。
-- 保护关闭期间，pi-pane 所有标签页常驻警告横幅，见“启动检查与安全警告”。
+**确认知悉**是用户级操作：`host:cli`（`agora alert ack <警告 ID> --revision <版本>`）或 `host:pane`（横幅上的“我已知悉”）调用 `POST /v1/security/alerts/:alertId/acknowledge`，带用户看到的 `revision`。daemon 在同一个事务里校验警告仍未知悉、`revision` 未变，记录知悉的时间和发起方，写审计并产生变更事件。警告已知悉或 `revision` 已变时返回 `409 conflict`，旧的知悉不能清掉新的警告。pane 插件收到警告状态变为已知悉的变更后清除横幅。
 
 ## 资源级访问控制
 
-统一入口按“动作 × 调用方级别 × 资源关系”授权：`packages/daemon/src/acl.ts` 处理任务、提问及会话关系，服务在读取、列表、状态迁移及异步操作后的复核中使用同一规则；HTTP 身份取自连接 token。下列任务、提问、存档、设备与设置表对应已实现资源，board 和会议表对应后续切片的约束。
+统一入口按“动作 × 调用方级别 × 资源关系”授权：`packages/daemon/src/acl.ts` 处理任务、提问及会话关系，服务在读取、列表、状态迁移及异步操作后的复核中使用同一规则；HTTP 身份取自连接 token。下列任务、提问、存档与安全设置表对应已实现资源，board 和会议表对应后续切片的约束。
 
-`user` 没有连接 token，用户级操作经获准的主 Agent 级连接发起，确认后执行。CLI 或 pane 插件使用 `host:*`（`host:cli` 和 `host:pane`）；主 Agent 可发起的确认仍受动作和资源 ACL 限制，签名不能使其越过接管边界。下表中：✔ 为允许；✘ 为拒绝；“确认”为用户级操作，需要用户确认（见“用户确认”）；“召集人”指资源的 convener；“成员”指 board 成员或会议席位。
+`user` 没有连接 token，由 `host:*`（`host:cli` 和 `host:pane`）代表。下表中：✔ 为允许；✘ 为拒绝；“用户”为用户级操作，host 以 `user` 身份直接执行并写审计（见[用户级操作的执行](#用户级操作的执行)）；“召集人”指资源的 convener；“成员”指 board 成员或会议席位。
 
 ### 任务
 
 | 操作 | host:* | 召集人（agent:main） | 其他 agent:main | agent:child |
 | --- | --- | --- | --- | --- |
-| spawn | ✔（召集人记为 user） | — | ✔（成为新任务的召集人） | ✔，层数、下级数、档位不得放宽 |
+| spawn | ✔（召集人记为 user；超过单树封顶时为用户级操作） | — | ✔（成为新任务的召集人），受预算封顶限制 | ✔，层数、下级数、档位不得放宽 |
 | list `scope: "mine"` | ✔（召集人为 user 的任务） | ✔ | ✔ | 仅直接下级 |
 | list `scope: "all"` | ✔ 全部 | 只返回摘要 | 只返回摘要 | ✘ |
 | 读详情、结果 | ✔ | ✔，包含自己任务树，受接管边界限制 | ✘ | 直接下级；另可有限读取自己所属任务的状态 |
@@ -338,9 +279,9 @@ daemon 启动时、以及在线检测到状态变化时，检查以下情况，�
 | cleanup | ✔ | 仅直接下级 | ✘ | 仅直接下级 |
 | stop | ✔，整个目标子树 | ✔，整个目标子树，不能跨接管边界 | ✘ | 仅直接下级及其子树，不能跨接管边界 |
 | recover（召集人为 Agent） | ✘，须先显式用户接管 | 仅直接下级 | ✘ | 仅直接下级 |
-| recover（召集人为 `user`） | 确认 | ✘ | ✘ | ✘ |
-| 调整任务预算 | 仅召集人为 `user` 的任务；增额须确认 | 仅直接下级；增额受预算封顶限制 | ✘ | 仅直接下级；不得超过祖先上限 |
-| 接管（召集人改为 `user`） | 确认，召集人可达时也允许 | ✘ | ✘ | ✘ |
+| recover（召集人为 `user`） | 用户 | ✘ | ✘ | ✘ |
+| 调整任务预算 | 仅召集人为 `user` 的任务；不受封顶限制，超过单树封顶时为用户级操作 | 仅直接下级；增额受预算封顶限制 | ✘ | 仅直接下级；不得超过祖先上限 |
+| 接管（召集人改为 `user`） | 用户，召集人可达时也允许 | ✘ | ✘ | ✘ |
 
 `scope: "all"` 对 `host:*` 返回全部任务；对 `agent:main` 只返回摘要（id、标题、状态、召集人显示名），不返回任务书、结果和对话，用于了解并行中的其他工作。
 
@@ -352,18 +293,18 @@ daemon 启动时、以及在线检测到状态变化时，检查以下情况，�
 | --- | --- | --- | --- |
 | ask | ✘ | ✔，主代理发给用户 | ✔，发给直接上级 |
 | 列表、读取 | ✔ 全部 | 发给自己的 | 自己提的 |
-| answer（`open`，召集人为 agent:main） | 确认 | ✔ | ✘ |
-| answer、cancel（`escalated`，或召集人为 user） | 确认 | ✘ | ✘ |
+| answer（`open`，召集人为 agent:main） | 用户 | ✔ | ✘ |
+| answer、cancel（`escalated`，或召集人为 user） | 用户 | ✘ | ✘ |
 | escalate | ✘ | ✔，主代理转给用户 | 作为直接召集人时逐级向上转交 |
-| cancel（`open`，当前接收方为 Agent） | 确认 | ✔ | ✔（自己提的，且尚未转给用户） |
+| cancel（`open`，当前接收方为 Agent） | 用户 | ✔ | ✔（自己提的，且尚未转给用户） |
 
 ### 主会话定时项
 
 主会话的额度暂停、定时项和续跑是后续设计，尚未实现，功能规则见 [tasks.md](tasks.md#主会话的额度暂停定时发送与续跑)。只有定时项所属主会话的 `agent:main`（持有该会话的租约）和 `host:*` 能操作它，其他 `agent:main` 和 `agent:child` 都不能。
 
-- **定时发送**：正文到时以用户的身份进入主会话，daemon 不能只凭主 Agent 级凭证接受它。来源只有两种：所属主会话里的 agora 扩展执行用户输入的命令，以扩展进程内密钥计算的 HMAC 标签证明来源；`host:*` 经设备签名创建或修改。仅凭磁盘凭证或数据库内容无法伪造标签，伪造的定时发送到时不会注入，以“来源无法确认”进入“待处理”。这条路径不受 `userConfirmation` 影响，只用终端时不需要关闭保护。
-- **续跑**：不向会话加入新的用户发言，效果与用户发一句“继续”相同，因此立即续跑、定时续跑和取消定时项是主 Agent 级操作。一次续跑是一次完整的运行，模型可能多次请求、执行工具并消耗额度。持有主 Agent 级凭证的进程不能以用户身份发言，但可以对自己能操作的主会话发起续跑。
-- **扩展命令的调用者**：daemon 和扩展都无法区分扩展命令是用户输入的，还是其他扩展用 `sendUserMessage(..., { expandPromptTemplates: true })` 触发的。用户加载的扩展与 agora 扩展同样可信，这一点列入剩余风险。
+- **定时发送**：正文到时以用户的身份进入主会话。来源有两种：所属主会话里的 agora 扩展执行用户输入的命令，经该会话的 `agent:main` 连接创建；`host:*` 以用户身份创建或修改。daemon 不核对定时发送的来源；agora 不给模型提供创建定时发送的工具。
+- **续跑**：不向会话加入新的用户发言，效果与用户发一句“继续”相同，因此立即续跑、定时续跑和取消定时项是主 Agent 级操作。一次续跑是一次完整的运行，模型可能多次请求、执行工具并消耗额度。
+- **扩展命令的调用者**：daemon 和扩展都无法区分扩展命令是用户输入的，还是其他扩展用 `sendUserMessage(..., { expandPromptTemplates: true })` 触发的。用户加载的扩展与 agora 扩展同样可信。
 
 ### board（后续切片）
 
@@ -371,7 +312,7 @@ daemon 启动时、以及在线检测到状态变化时，检查以下情况，�
 | --- | --- | --- | --- | --- |
 | 读公开条目 | ✔ | ✔ | ✔ | ✔ |
 | 读密封草稿 | ✘ | ✘ | 仅自己的 | ✘ |
-| post（作者为 user，任何 kind） | 确认 | — | — | — |
+| post（作者为 user，任何 kind） | 用户 | — | — | — |
 | post（非 `decision`） | — | ✔ | ✔ | 书记只能写 `summary` |
 | post `decision` | — | ✔ | ✘ | ✘ |
 | 新建独立 board | ✔ | ✔ | ✘ | ✘ |
@@ -381,14 +322,14 @@ daemon 启动时、以及在线检测到状态变化时，检查以下情况，�
 
 | 操作 | host:* | 召集人（agent:main） | 参会者 | 书记 |
 | --- | --- | --- | --- | --- |
-| convene | ✔（召集人记为 user；超出 `meetingLimitDefaults` 或每日封顶需确认） | ✔（超出单会议封顶或每日封顶需确认） | ✘ | ✘ |
+| convene | ✔（召集人记为 user，不受封顶限制） | ✔（超出单会议封顶或每日封顶时拒绝） | ✘ | ✘ |
 | status、result | ✔ | ✔ | 只能读自己会议的阶段和要求 | 同参会者 |
-| interject（作者为 user） | 确认 | — | ✘ | ✘ |
+| interject（作者为 user） | 用户 | — | ✘ | ✘ |
 | interject（作者为召集人） | — | ✔ | ✘ | ✘ |
 | decide（召集人为 agent:main 且可达） | ✘ | ✔（含封顶以内的提高上限） | ✘ | ✘ |
-| decide（召集人为 user，或已转给用户） | 确认 | ✘ | ✘ | ✘ |
-| 提高预算和时长上限（`agentLimitCap` 的单会议和每日封顶以内） | 确认 | ✔ | ✘ | ✘ |
-| 提高预算和时长上限（超出封顶） | 确认 | 发起待确认 | ✘ | ✘ |
+| decide（召集人为 user，或已转给用户） | 用户 | ✘ | ✘ | ✘ |
+| 提高预算和时长上限（`agentLimitCap` 的单会议和每日封顶以内） | 用户 | ✔ | ✘ | ✘ |
+| 提高预算和时长上限（超出封顶） | 用户 | ✘ | ✘ | ✘ |
 | stop | ✔ | ✔ | ✘ | ✘ |
 | endorse | ✘ | ✘ | ✔（自己的席位） | ✘ |
 
@@ -397,29 +338,33 @@ daemon 启动时、以及在线检测到状态变化时，检查以下情况，�
 | 操作 | host:* | agent:main | agent:child |
 | --- | --- | --- | --- |
 | 列表、详情、快照、历史、诊断、SSE、verify | ✔ 全部 | 自己的会话及自己召集的任务树，不跨接管边界 | ✘，包括自己的全量会话视图 |
-| 在线删除存档 | 强制设备签名确认 | 可见范围内发起强制设备签名确认 | ✘ |
+| 在线删除存档 | 用户 | ✘（通常为 `403 user_required`，见[Agent 的拒绝码](#agent-的拒绝码)） | ✘ |
 
-在线删除仅接受 `expectedRevision`，绑定会话、版本及挑战参数；执行前重新检查 ACL 与删除条件。删除与任务控制队列串行，无任务关联时返回 `archive_offline_required`，不绕过控制边界。锁、全部 run 退出、cleanup 与路径条件见 [archive.md](archive.md#保留策略)。保护关闭仍强制签名，离线维护必须显式 `--offline`；普通存档读取权限不等于免签删除权限。
+在线删除仅接受 `expectedRevision`，绑定会话和版本；执行前重新检查 ACL 与删除条件。删除与任务控制队列串行，无任务关联时返回 `archive_offline_required`，不绕过控制边界。锁、全部 run 退出、cleanup 与路径条件见 [archive.md](archive.md#保留策略)。daemon 停止时的离线维护必须显式 `--offline`。
 
-### 设备与安全设置
+### 安全设置
 
 | 操作 | host:* | agent:main | agent:child |
 | --- | --- | --- | --- |
-| 首台设备配对（`everPaired = false`）、离线重置后的配对（`reTofuArmed = true`） | ✔（新设备自签） | ✘ | ✘ |
-| 新设备配对请求 | ✔（进入待批准） | ✘ | ✘ |
-| 批准、撤销设备；在线重置配对 | 确认 | ✘ | ✘ |
-| 关闭 `userConfirmation`；调高预算默认值或封顶；改变 `tokenAccounting` | 确认 | ✘ | ✘ |
-| 开启 `userConfirmation`；调低预算默认值或封顶 | ✔ | ✘ | ✘ |
-| 确认知悉 `devices-reset`、`budget-config-changed` 警告 | 确认 | ✘ | ✘ |
-| 离线重置、离线关闭保护 | 只能在 daemon 停止时用离线命令 | — | — |
+| 读取设置、审计 | ✔ | ✘ | ✘ |
+| 读取安全状态（`GET /v1/security/state`） | ✔ | ✔ | ✘ |
+| 修改 `taskLimitDefaults`、`meetingLimitDefaults`、`agentLimitCap`、`tokenAccounting`（调高调低都直接生效） | 用户 | ✘ | ✘ |
+| 确认知悉 `budget-config-changed` 警告 | 用户 | ✘ | ✘ |
 
-用户接管任务时，子树中当前交给外部 Agent 的未处理提问在同一事务内转给 `user`，增加 revision 并写用户 outbox；目标仍在接管子树内部的协作提问保留原目标。旧 Agent 对相关提问的读取、答复、取消和转交同样经过接管边界检查，即使携带旧 revision 也返回 `task_taken_over`。设备签名的旧 revision 答复不能覆盖接管后的问题状态。
+用户接管任务时，子树中当前交给外部 Agent 的未处理提问在同一事务内转给 `user`，增加 revision 并写用户 outbox；目标仍在接管子树内部的协作提问保留原目标。旧 Agent 对相关提问的读取、答复、取消和转交同样经过接管边界检查，即使携带旧 revision 也返回 `task_taken_over`。用户带旧 revision 的答复不能覆盖接管后的问题状态。
 
 ## 任务预算与设置
 
-任务软预算的授予、计数、暂停和恢复以 [tasks.md](tasks.md#任务树软预算) 为准。预算检查在 daemon 内执行；子代理携带请求体中的 proof 或用户字段不能提高权限，`none` 证明不能免除未签名单树及每日封顶。
+任务软预算的授予、计数、暂停和恢复以 [tasks.md](tasks.md#任务树软预算) 为准。预算检查在 daemon 内执行，按连接 token 的身份判断；请求体里的身份字段不能提高权限。
 
-有效安全设置保存在数据库 `settings`；在线修改不回写 `config.json`。`GET /v1/settings` 返回扁平的有效配置，`agora config get` 查询同一结果；通过 `POST /v1/settings/:key`（或 `PUT`）及 `agora config set` 写入。任务相关字段严格按下表校验，不接受未知字段或不完整对象：
+预算封顶只约束 `agent:main` 和 `agent:child` 的授予与增额，检查在 `packages/daemon/src/budgets.ts` 的 `checkGrant`，对象是根任务；下级任务受祖先预算约束：
+
+- **单树封顶**：`taskLimitDefaults.maxTokens × agentLimitCap.perTaskFactor`，出厂为 100,000,000 token。根任务的 spawn，或根任务 limits 增额后的预算超过它时返回 `403 budget_cap_exceeded`（降额不检查），`details` 为 `{ maxTokens, cap, dailyRemaining }`，任务预算不变，并写一条 `rejected` 审计（见[Agent 的拒绝码](#agent-的拒绝码)）。
+- **每日封顶**：`agentLimitCap.dailyTokens`，出厂为 2,500,000,000 token。只统计当天 Agent 的授予（`budget_grants.granted_as = 'agent'`），按数据目录统一计账，不因 principal 数量而放宽。本次授予超过当日剩余额度时同样返回 `403 budget_cap_exceeded`。
+- `host:cli`、`host:pane` 的授予以 `user` 身份记账（`granted_as = 'user'`），不受两项封顶限制，也不占每日封顶；超过单树封顶的授予是用户级操作，写 `agora.task.spawn` 或 `agora.task.limits` 审计。spawn 只在创建 worktree 之前判定一次是否超过封顶，之后封顶被调低也按原判定落库，不重跑 spawn。
+- 下级任务的预算不得超过任何祖先（`403 budget_limit_exceeded`），这条规则对所有身份相同。
+
+有效安全设置保存在数据库 `settings`；在线修改不回写 `config.json`。`GET /v1/settings` 返回扁平的有效配置，`agora config get` 查询同一结果；通过 `POST /v1/settings/:key`（或 `PUT`）及 `agora config set` 写入，只接受 host，调高调低都直接生效并写审计。字段严格按下表校验，不接受未知字段或不完整对象，未知配置键返回 `400 invalid_params`：
 
 | 配置键 | 字段与约束 |
 | --- | --- |
@@ -428,13 +373,13 @@ daemon 启动时、以及在线检测到状态变化时，检查以下情况，�
 | `tokenAccounting` | `"all"` 或 `"uncached"` |
 | `meetingLimitDefaults` | `maxTokens`、`maxModelCalls`、`maxDurationMinutes`、`maxCycles`、`diagnosticReserveTokens` 五项；前四项为正的安全整数，预留可为 0，但不得超过 `maxTokens`。会议端点尚未开放 |
 
-出厂默认值为根任务 50,000,000 token、`perTaskFactor: 2`、`dailyTokens: 2,500,000,000`、`tokenAccounting: "all"`。调高任何预算默认值或封顶、增加维度或移除限制均不能作为调低处理，须设备签名；完整保留原字段且各项不增加时可直接设置。改变计数口径须签名，同值写入无需签名。关闭保护不能绕过这些强制签名规则。修改配置不重写已有任务的 `max_tokens`，授予和用量计算读取有效设置。
+出厂默认值为根任务 50,000,000 token、`perTaskFactor: 2`、`dailyTokens: 2,500,000,000`、`tokenAccounting: "all"`。修改配置不重写已有任务的 `max_tokens`，授予和用量计算读取有效设置。
 
 ### 磁盘预算配置
 
 `config.json` 可设置 `taskLimitDefaults.maxTokens`、`agentLimitCap.perTaskFactor` 和 `agentLimitCap.dailyTokens`，均为正的安全整数；允许只写需要覆盖的字段。daemon 取得独占锁后，按字段与 `settings.budgetFileSource` 记录的上次文件值比较：首次明确提供或文件值变化时导入；文件未变时保留在线设置；删除曾提供的字段则恢复出厂默认值。无关启动配置变化不会重置预算。文件不热读，重启后生效。
 
-导入的配置、来源快照、离线审计和警告在同一事务提交。只收紧时记录 `via: "offline"` 审计；任一值比当前生效值放宽时产生 `budget-config-changed` 常驻警告，包含前后值及 revision，只有设备签名知悉后才消失。后续收紧或重启不会静默清除这条警告；再次放宽增加 revision，旧确认不能清除新警告。`userConfirmation: "off"` 不能绕过警告签名。
+导入的配置、来源快照、离线审计和警告在同一事务提交。只收紧时记录 `via: "offline"` 审计；任一值比当前生效值放宽时产生 `budget-config-changed` 常驻警告，包含前后值及 revision，用户确认知悉后才消失（见[安全警告](#安全警告)）。后续收紧或重启不会静默清除这条警告；再次放宽增加 revision，旧的知悉不能清除新警告。
 
 ```json
 {
@@ -445,30 +390,30 @@ daemon 启动时、以及在线检测到状态变化时，检查以下情况，�
 
 ## 审计
 
-待确认的创建与处理、签名拒绝、用户级业务执行、HTTP 任务预算调整、设备配对和重置、安全设置修改、离线命令及安全状态警告写入 `security_audit`。实际字段如下：
+用户级操作的执行与拒绝（含 Agent 超过预算封顶被拒）、HTTP 任务预算调整、安全设置修改、确认知悉、磁盘预算配置的导入及安全警告写入 `security_audit`。Agent 被拒绝时哪些情况写、哪些不写，见[Agent 的拒绝码](#agent-的拒绝码)。实际字段如下：
 
 | 字段 | 说明 |
 | --- | --- |
 | `seq` | 自增序号，供分页查询使用 |
-| `action`、`target` | 操作和目标 |
-| `requested_by` | 发起请求的 principal，如 `host:cli`、`host:pane` 或主 Agent ID；系统或离线记录使用对应标识 |
-| `confirmed_by` | `device` 或 `none`；`none` 也用于待确认创建和拒绝记录，不只表示保护关闭 |
-| `device_id`、`confirmation_id` | 可空，关联实际签名设备和待确认 |
-| `outcome`、`reason` | 处理结果与受控原因码；结果包括 `requested`、`executing`、`confirmed`、`failed`、`rejected`、`cancelled`、`expired`、`applied`、`alert` |
+| `action`、`target` | 操作和目标，动作名见下文 |
+| `requested_by` | 实际发起请求的 principal，如 `host:cli`、`host:pane` 或主 Agent ID；系统和离线记录使用 `system`、`offline` |
+| `outcome`、`reason` | 处理结果与受控原因码。结果有 `executing`（在线删除存档开始执行）、`applied`（已执行）、`rejected`（被拒绝或执行失败，`reason` 为错误码）、`alert`（产生或更新警告）、`cleared`（警告被清除）；数据库升级时结束的旧记录为 `cancelled` 或 `failed` |
 | `via` | `online` 或 `offline` |
-| `details` | 可空的规范 JSON，保存警告差异或离线设置等附加信息 |
+| `details` | 可空的规范 JSON，保存设置值、警告差异等附加信息 |
 | `created_at` | 创建时间 |
 
-`GET /v1/audit?target=&limit=&cursor=` 仅供 host 查询，返回 `{ items }`；`cursor` 为序号水位，`limit` 默认 50，最大 200。审计不保存签名、凭证、回调异常原文或完整答复。提问的实际确认来源通过 `answeredVia` 返回，浏览器展示在切片 2 接入。
+用户级操作的动作名：`agora.request.answer`、`agora.request.cancel`、`agora.task.recover`、`agora.task.takeover`、`agora.principal.takeover`、`agora.task.spawn`、`agora.task.limits`、`agora.archive.delete`、`agora.settings.set`、`agora.security.acknowledge`。`POST /v1/tasks/:id/limits` 每次成功都写一条 `agora.task.limits` 审计，包括主 Agent 在封顶内的增额。
 
-## 其他降低冒充成本的措施
+`GET /v1/audit?target=&limit=&cursor=` 仅供 host 查询，返回 `{ items, nextCursor }`；`cursor` 为序号水位，`limit` 默认 50，最大 200。审计不保存凭证、回调异常原文或完整答复。提问由用户答复时的发起方通过 `answeredVia` 返回。
+
+## 其他限制措施
 
 - **受保护目录**：所有档位的文件类工具（`read`、`grep`、`find`、`ls`、`edit`、`write`）的路径校验都拒绝 `AGORA_HOME/secret` 及其下的路径，以及配置项 `protectedPaths` 列出的目录。`bash` 和 `powershell` 只有工具级限制（是否提供），不检查命令内容，也不做路径隔离。规则见 [architecture.md](architecture.md#路径校验)。
 - **Git 对象与执行入口**：`agora_git` 和 worktree 管理共用下文的 [Git 安全调用层](#git-安全调用层)。提交类型、路径、配置、隐式下载和子进程继承必须同时受限；只禁用 diff 或 filter 不能覆盖这些边界。路径规范化、字面 pathspec 与 cwd 限定见 [architecture.md](architecture.md#agora_git-的加固)。
 - **不给路径提示**：daemon 拉起子进程时从环境变量里去掉 `AGORA_HOME`（以及 `PI_PANE_HOME`），只传 `AGORA_URL` 和 `AGORA_LAUNCH_TICKET`；任务书、工具结果和错误信息里不出现密钥目录的路径。
 - **网络边界**：daemon 只监听 `127.0.0.1`；浏览器不直接连 daemon，daemon 拒绝带 `Origin` 头的请求。
 
-这些措施只提高门槛，`bash` 仍然可以读 `secret/` 下的文件，读到的也只是主 Agent 级凭证。
+这些措施只提高门槛：`bash` 仍然可以读 `secret/` 下的文件，读到 `host.key` 就能以用户身份操作，见[剩余风险](#剩余风险)。
 
 ## Git 安全调用层
 
@@ -538,19 +483,13 @@ CI 的 `git-minimum` job 在 Ubuntu 22.04 容器中安装发行版 Git 2.34.1 �
 
 ## 剩余风险
 
-本设计不做沙箱。它只拦住两类事：低成本冒充（读一个文件 + 用 curl 调接口）和误操作。存心冒充用户需要多个步骤，过程通常可见，也通常留下痕迹，但无法阻止。
+本设计不做沙箱，也不防止与用户同一系统用户的进程冒充用户。权限分级约束的是经过 agora 工具和连接 token 的正常路径，防止 Agent 在正常工作中越权或误操作。
 
-- **同一系统用户、同一桌面会话**：Agent（主代理和子代理）与用户是同一个系统用户，处在同一个桌面会话里，可以借系统自动化替用户操作：
-  - 向终端输入命令：macOS 的 `osascript` / System Events、Windows 的 SendKeys / UI Automation、Linux X11 下的 `xdotool`；
-  - 操作浏览器替用户点确认：同样的自动化手段，Chrome 打开“允许 Apple 事件中的 JavaScript”时可以直接在页面里执行脚本，开启远程调试端口时可以经调试协议控制页面。
-- **停 daemon 改数据**：Agent 可以停掉 daemon，用离线命令或直接修改数据库来删设备记录、关闭保护、删除审计日志。设备记录变化和保护关闭会在下次启动时触发常驻警告；审计日志被删则无从追查。
-- **浏览器密钥可从磁盘挖出**：设备密钥“不可导出”只针对网页脚本。Chrome 等浏览器把 IndexedDB 中的密钥数据保存在用户配置目录里，同一系统用户的程序理论上可以取出并在别处使用。
-- **抢先配对**：从未配对过时的首台设备（TOFU），以及离线重置之后的下一台设备（`reTofuArmed`），如果被 Agent 抢先完成配对，Agent 就能以用户身份操作。后者会触发常驻警告。
-- **磁盘凭证的主 Agent 级权限**：子代理能读到 `host.key`，可以用它以 `host:cli` 身份操作，或注册一个新的主会话 principal，获得主 Agent 级权限。任务预算的每日未签名授予按数据目录统一计账，覆盖根任务创建和增额，不因 principal 数量或保护关闭而放宽；设备签名授予单独记录。host 的未签名单树上限为任务默认值，主 Agent 的上限受 `perTaskFactor` 限制；更换身份不能绕过共用日账本。会议预算随会议切片提供。
-- **用户在不知情时确认**：用户确认能区分“用户点了确认”和“Agent 发起了请求”，不能防止用户确认一条 Agent 发起的待确认。待确认的表单写明真实的发起方。
-- **磁盘预算配置**：有 shell 权限的 Agent 可以停止 daemon、修改 `config.json` 后重启并放宽预算；正规导入路径一定写离线审计并留下 `budget-config-changed` 常驻警告，需设备签名知悉。Agent 仍能同时删除数据库、警告和审计，这属于同用户恶意程序的剩余风险。
-- **关闭保护**：`userConfirmation = off` 时无法区分用户与 Agent。
-- **主会话定时发送**（后续设计）：扩展命令创建的定时发送以扩展进程内的密钥证明来源。仅读取磁盘凭证或数据库的 Agent 无法伪造，以下情况不在保护范围内：同一 pi 进程中的其他扩展触发扩展命令，或直接读取 `globalThis` 上的密钥；借系统自动化向终端输入命令；附加调试器或转储 pi 进程的内存；Agent 修改磁盘上的 agora 扩展代码，等待 reload 后执行。见[主会话定时项](#主会话定时项)。
+- **能运行 `agora` 命令或读到 `host.key` 的进程都能以用户身份操作**：`host:cli` 以用户身份执行用户级操作，daemon 不区分用户本人和其他进程。implement 档位的子代理可以用 `bash` 运行 `agora` 命令，或读取 `secret/host.key` 后自己握手，从而答复转给用户的提问、给任务超封顶增额、接管任务、修改预算设置、删除存档。审计记录 `requested_by = host:cli`，看不出实际是哪个进程。
+- **主会话的恢复凭证**：读到 `secret/principals/<principalId>.key` 的进程可以认领对应的主会话，或用 `host.key` 注册新的主会话 principal，获得主 Agent 级权限。Agent 授予的每日封顶按数据目录统一计账，不因 principal 数量而放宽。
+- **同一系统用户、同一桌面会话**：Agent（主代理和子代理）与用户是同一个系统用户，处在同一个桌面会话里，可以借系统自动化（macOS 的 `osascript` / System Events、Windows 的 SendKeys / UI Automation、Linux X11 下的 `xdotool`）向终端输入命令或操作浏览器。pi-pane 的浏览器页面以 `host:pane` 身份操作，同样代表用户。
+- **停 daemon 改数据**：Agent 可以停掉 daemon，直接修改数据库或 `config.json`，删除审计日志。经正规导入路径放宽磁盘预算配置会写离线审计并留下 `budget-config-changed` 常驻警告；直接改数据库和删审计则无从追查。
+- **主会话定时发送**（后续设计）：daemon 不核对定时发送的来源，能以 `host:*` 或所属主会话的 `agent:main` 身份调用接口的进程都能创建以用户身份发言的定时发送。见[主会话定时项](#主会话定时项)。
 - **工具层权限**：路径校验和工具白名单不是沙箱，见 [architecture.md](architecture.md#权限档位)。
 - **pi 运行时核对的边界**（见[运行时核对](#运行时核对)）：
   - 跳过 `tool_call` 的执行要等 `tool_result` 才能发现。工具一直不返回，或 pi 不为它调用 `tool_result` 处理器时，扩展发现不了；执行期间 pi 经 RPC 发出的 `tool_execution_update` 部分输出会到达 daemon，替换不掉。

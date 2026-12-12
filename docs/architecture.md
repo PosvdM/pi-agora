@@ -1,12 +1,12 @@
 # 总体架构
 
-> 本文同时说明已实现的任务核心与后续架构目标。切片 1c 提供任务核心、任务树软预算、资源访问控制与用户签名安全；1d 提供存档与会话视图。可选扩展 / MCP 及其他领域功能按 [roadmap.md](roadmap.md) 推进。当前配置、源码和测试见 [development.md](development.md)。
+> 本文同时说明已实现的任务核心与后续架构目标。切片 1c 提供任务核心、任务树软预算、资源访问控制与用户级操作；1d 提供存档与会话视图。可选扩展 / MCP 及其他领域功能按 [roadmap.md](roadmap.md) 推进。当前配置、源码和测试见 [development.md](development.md)。
 
 pi-agora 是 pi 的协作引擎：一个每用户单实例的后台进程（daemon）负责拉起和监管所有协作会话（子代理、参会者、书记），并持久保存任务、提问、共享桌面（board）、会议和全部对话。主代理通过 pi 扩展调用它，用户通过 CLI 或 pi-pane 插件调用它。
 
 本文覆盖组件、进程模型、daemon 生命周期、存储、权限档位、worktree、崩溃与恢复、资源与回收和平台注意事项。其他内容见：
 
-- 安全模型（身份、用户确认、设备配对、访问控制、剩余风险）：[security.md](security.md)
+- 安全模型（身份、用户级操作、访问控制、审计、剩余风险）：[security.md](security.md)
 - 平台相关能力（pi 定位、RPC 传输、进程树终止、锁、路径规范化）：[pi-hostkit 设计文档](https://github.com/PosvdM/pi-hostkit/blob/main/docs/design.md)
 - 任务（子代理）：[tasks.md](tasks.md)
 - 共享桌面：[board.md](board.md)
@@ -21,7 +21,7 @@ pi-agora 是 pi 的协作引擎：一个每用户单实例的后台进程（daem
 - **每个会话一个 `pi --mode rpc` 子进程**。某个会话里的工具卡死或进程崩溃，不影响其他会话和 daemon。
 - **单一驱动**：MVP 只实现 RPC 子进程这一种会话驱动，保留 `SessionDriver` 接口，不同时维护进程内 SDK 驱动。
 - **协作状态只有一个写者**：任务、提问、board、会议、outbox 都由 daemon 写。终端、pi-pane、CLI 都是客户端，不各自运行调度器。
-- **可以单独使用**：不装 pi-pane 时，主代理在 pi 终端里通过扩展使用全部主 Agent 级功能。用户级操作在只用终端时的处理见 [security.md](security.md#只用终端)。
+- **可以单独使用**：不装 pi-pane 时，主代理在 pi 终端里通过扩展使用全部主 Agent 级功能，用户级操作用 `agora` CLI 执行（见 [security.md](security.md#用户级操作的执行)）。
 - **权限只到工具层**，不是沙箱，详见“权限档位”。
 
 ## 组件
@@ -43,9 +43,9 @@ pi-agora 是 pi 的协作引擎：一个每用户单实例的后台进程（daem
 
 | 组件 | 包（草案） | 职责 |
 | --- | --- | --- |
-| daemon | `packages/daemon` | 进程监管、鉴权与用户确认、任务/提问/board/会议状态机、outbox、存档、HTTP API |
+| daemon | `packages/daemon` | 进程监管、鉴权与用户级操作、任务/提问/board/会议状态机、outbox、存档、HTTP API |
 | pi 扩展 | `packages/extension` | 装进主代理和每个协作会话；按 token 的权限注册工具，收取通知并注入会话，执行工具层权限检查 |
-| CLI | `packages/cli` | 启停 daemon、列出和查看所有会话、发起用户级操作（生成待确认）、设备与配置管理 |
+| CLI | `packages/cli` | 启停 daemon、列出和查看所有会话、以用户身份执行用户级操作、配置管理 |
 | archive adapter | `packages/archive` | 版本化只读存档读取库与用户聊天视图投影，daemon 不运行时也能用，详见 [archive.md](archive.md) |
 | 共享 pi 适配 | `packages/harness-pi` | 多个包共用的 pi 专有实现，包括只读会话文件解析；不依赖 daemon |
 | pane 插件 | `packages/pane-plugin` | 运行在 pi-pane 服务端，把 daemon 的数据映射成 pi-pane 的树节点、面板、动作、表单，详见 [integration.md](integration.md) |
@@ -249,9 +249,9 @@ pi 专有的 skill 解析与启动参数位于 `packages/daemon/src/harness/pi/d
 完整定义见 [security.md](security.md)。要点：
 
 - daemon 只信任自己签发的连接 token，请求体里的身份字段一律忽略。
-- 权限分三级：子 Agent 级（协作会话，凭 launch ticket）、主 Agent 级（主代理及 CLI、pane 插件，凭磁盘上的 `secret/host.key` 和主会话恢复凭证）、用户级。
+- 权限分三级：子 Agent 级（协作会话，凭 launch ticket）、主 Agent 级（主代理，凭主会话恢复凭证）、用户级（CLI 和 pane 插件，凭磁盘上的 `secret/host.key`）。
 - 主代理是用户的代理人：可以裁决自己召集的会议，在 `agentLimitCap` 以内提高自己会议的上限。
-- 用户级操作（超过封顶的预算、答复转给用户的提问、用户召集的会议的决定、以用户为作者的 board 条目、设备与安全设置等）必须由已配对浏览器的设备密钥对 daemon 的挑战签名；CLI 只能发起待确认。
+- 用户级操作（超过封顶的预算、答复转给用户的提问、用户召集的会议的决定、以用户为作者的 board 条目、安全设置等）由 CLI 和 pane 插件以 `user` 身份直接执行并写审计；Agent 调用时被拒绝。
 - 身份由 token 决定，不看工作目录：worktree 里的会话和主目录里的一样通信。
 
 ## 存储
@@ -264,7 +264,20 @@ pi 专有的 skill 解析与启动参数位于 `packages/daemon/src/harness/pi/d
 | 对话 | pi JSONL | 由 pi 自己写，daemon 不复制到数据库 |
 | 流片段、退出诊断 | `sessions/<id>/` 下的文件 | 见 [archive.md](archive.md) |
 
-数据库 schema v7 保留多会话继承与每代所属会话、任务树与限制、返工、提问、worktree、skill、额度和逐请求用量。v5 的设备、待确认、安全警告、审计与预算授予表与 v6 的归档证据按顺序叠加；`archive_observed_messages` 按会话和最终消息摘要去重，`agora_sessions` 保存最后可信文件哈希、字节数、校验时间与可见错误；v7 为变更流增加按对象查询的索引。旧库依次迁移到 v7，已有任务的历史关系不重建。迁移前执行一致性备份，保留数据、显式索引和触发器，提交前执行 foreign_key_check；失败回滚。首代分配会话时即记录代数到会话的关联。
+数据库 schema v8 保留多会话继承与每代所属会话、任务树与限制、返工、提问、worktree、skill、额度和逐请求用量，以及安全警告、审计、预算授予、归档证据和变更流索引。`archive_observed_messages` 按会话和最终消息摘要去重，`agora_sessions` 保存最后可信文件哈希、字节数、校验时间与可见错误。首代分配会话时即记录代数到会话的关联。
+
+### 数据库迁移
+
+旧库启动时依次迁移到当前版本，已有任务的历史关系不重建。迁移前在 `backups/` 下做一致性备份（文件名以 `agora-<旧版本>-` 开头），保留数据、显式索引和触发器，DDL 在同一事务内执行，提交前执行 `foreign_key_check`；失败回滚原库。迁移 SQL 在 `packages/daemon/src/store.ts`。
+
+v8 删除设备配对与用户确认留下的数据，daemon 启动时自动完成，不需要用户操作。同一版本的 daemon 协议升到 2，不再接受协议 1 的客户端，升级时要先用新 CLI 运行 `agora shutdown` 停止旧 daemon（见 [integration.md](integration.md#版本协商)）。迁移内容：
+
+- 仍为 `pending` 的待确认结束为 `cancelled`、`confirmation_removed`，正在执行的（`executing`）结束为 `failed`、`operation_interrupted`，各写一条 `via: "offline"` 的审计，`details` 记录原待确认编号。迁移不执行也不重试这些操作；正在执行的那些，旧 daemon 可能已经完成了副作用。
+- 等待确认的幂等操作记录：对应的确认已执行的，取其结果；对应的确认正在执行的，结束为 `409 operation_interrupted`，说明“可能已经执行，重试前请先核对结果”；其余结束为 `409 confirmation_removed`。记录保留期内（从原操作记录创建时起 24 小时，迁移不改创建时间，见 [integration.md](integration.md#幂等)），用同一幂等键重放都不会执行。
+- 删除 `devices-reset`、`protection-off` 警告（未知悉的各写一条 `cleared` 审计）、待确认通知和变更记录，以及设置项 `userConfirmation`、`everPaired`、`reTofuArmed`、`devicesFingerprint`、`devicesObservedFingerprint`。
+- 删除 `devices`、`pending_confirmations` 表。审计表的 `confirmed_by`、`device_id`、`confirmation_id` 三列并入 `details`（`confirmedBy`、`deviceId`、`confirmationId`）后删除。
+- `budget_grants.confirmed_by` 改名为 `granted_as`：设备签名的授予和 host 的授予记为 `user`，其余记为 `agent`。
+- `requests.answer_proof` 改名为 `answered_via`，只保留 `requestedBy`。
 
 不做通用事件溯源：业务状态用普通表，board 条目追加，状态变更和 outbox 在同一事务里完成。代价是不能重放任意历史时刻的业务状态；需要追溯的信息（board、对话、状态变更时间）都单独保存。
 
@@ -285,11 +298,10 @@ pi 专有的 skill 解析与启动参数位于 `packages/daemon/src/harness/pi/d
 | `meetings`、`meeting_seats`、`meeting_revisions`、`meeting_endorsements`、`meeting_objections`、`budget_ledger` | 见 [meetings.md](meetings.md) |
 | `outbox` | id、recipient_id、dedupe_key（唯一）、kind、payload、created_at、visible_after、delivered_at、persisted_at、acked_at、processed_at（业务已处理）、attempts |
 | `changes` | seq、epoch、object_type、object_id、tombstone、created_at（供 `/v1/changes`，见 [integration.md](integration.md#变更流)） |
-| `pending_confirmations` | id、action、target、params、params_hash、nonce、requested_by、expires_at、state、result |
-| `devices` | device_id、public_key、alg、label、state（pending / paired / revoked）、paired_at、approved_by |
-| `security_audit` | 用户级操作、设备、安全配置、离线修改和拒绝尝试；字段见 [security.md](security.md#审计) |
-| `settings` | key、value（如 `userConfirmation`、`everPaired`、`reTofuArmed`、`meetingLimitDefaults`、`agentLimitCap`、daemon 记下的设备记录指纹） |
-| `security_alerts` | alert_id、kind（devices-reset / protection-off）、revision、details、state（open / acknowledged / resolved）、acknowledged_by、updated_at |
+| `budget_grants` | id、resource_id、principal_id、day、tokens、granted_as（user / agent）、created_at；见 [tasks.md](tasks.md#任务树软预算) |
+| `security_audit` | 用户级操作、安全配置、离线修改和拒绝尝试；字段见 [security.md](security.md#审计) |
+| `settings` | key、value（如 `taskLimitDefaults`、`agentLimitCap`、`tokenAccounting`、`meetingLimitDefaults`、`budgetFileSource`） |
+| `security_alerts` | id、kind（`budget-config-changed`）、revision、details、acknowledged_at、acknowledged_by、created_at |
 | `schema_version` | version、migrated_at |
 
 ## 权限档位

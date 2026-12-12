@@ -12,9 +12,16 @@ const FILE_BYTES = 32 * 1024 * 1024;
 const RESULT_BYTES = 64 * 1024;
 const fingerprint = createHash("sha256").update('{"a":1}').digest("hex");
 const row = (key, at = Date.now(), result = { status: "accepted" }) => ({ key, fingerprint, at, ...(result === undefined ? {} : { result }) });
+// t.after 按注册顺序执行；插件要先停用、不再写数据目录，再删除目录，所以清理按后进先出执行。
+const cleanups = new WeakMap();
+function defer(t, fn) {
+  let list = cleanups.get(t);
+  if (!list) { list = []; cleanups.set(t, list); t.after(async () => { for (const cleanup of list.reverse()) await cleanup(); }); }
+  list.push(fn);
+}
 async function directory(t) {
   const value = await mkdtemp(path.join(tmpdir(), "agora-pane-id-limit-"));
-  t.after(() => rm(value, { recursive: true, force: true }));
+  defer(t, () => rm(value, { recursive: true, force: true }));
   return value;
 }
 async function seed(t, rows) {
@@ -226,19 +233,17 @@ test("登记及完成写盘失败不发布 Map 改动、不删除过期记录，
   assert.equal((await readdir(dir)).length, 1);
 });
 
-const origin = { client: "browser", connectionId: "tab", deviceId: "device", receivedAt: "2026-01-01T00:00:00Z" };
+const origin = { client: "browser", connectionId: "tab", receivedAt: "2026-01-01T00:00:00Z" };
 const submission = key => ({ formId: "agora:request:rq-one", revision: 1, idempotencyKey: key,
   outcome: { status: "submitted", values: { answers: [{ id: "q", selected: ["甲"] }] } } });
-const pairing = key => ({ actionId: "agora.device.pair", target: { type: "global" }, idempotencyKey: key });
+// 确认知悉预算警告是插件自己处理的全局动作，经身份保护但不进入 ActionStore。
+const acknowledging = key => ({ actionId: "agora.security.acknowledge-budget", target: { type: "global" }, formId: "agora:ack:alert-one:1", formRevision: 1, idempotencyKey: key });
 async function pluginFixture(t, dir, handler = () => undefined) {
   const calls = [], polls = new Set();
-  let confirmations = 0;
   const context = {
-    paneProtocol: 1, dataDir: dir, log: { info() {}, warn() {}, error() {} },
+    paneProtocol: 2, dataDir: dir, log: { info() {}, warn() {}, error() {} },
     notify() {}, panelChanged() {}, formAdded() {}, formRemoved() {}, setBanner() {}, clearBanner() {}, listBanners: () => [],
     mainSessions: { list: () => [], get: () => undefined, onChange: () => () => {}, hold: () => () => {} },
-    userPresence: { devices: () => [{ deviceId: "device", publicKey: "key", label: "设备", connected: true }],
-      onDevicesChange: () => () => {}, async confirm() { confirmations++; throw new Error("不应在此请求用户确认"); } },
   };
   const api = {
     async request(method, requestPath, body, options) {
@@ -254,29 +259,27 @@ async function pluginFixture(t, dir, handler = () => undefined) {
   };
   const plugin = createPlugin({ connect: async () => api, retryMs: 600_000 });
   await plugin.activate(context);
-  t.after(() => plugin.deactivate());
-  return { plugin, calls, get confirmations() { return confirmations; } };
+  defer(t, () => plugin.deactivate());
+  return { plugin, calls };
 }
 
 test("forms 和安全动作绕过 ActionStore 仍受身份条数上限保护，业务前拒绝且旧终态可重放", async t => {
   const dir = await directory(t), file = path.join(dir, "operation-identities.json");
   const identities = new OperationIdentities(); await identities.open(dir);
-  const oldForm = submission("old-form"), oldPair = pairing("old-pair");
+  const oldForm = submission("old-form"), oldAck = acknowledging("old-ack");
   await identities.check(oldForm.idempotencyKey, { type: "form", ...oldForm });
   await identities.finish(oldForm.idempotencyKey, { status: "accepted" });
-  await identities.check(oldPair.idempotencyKey, { type: "action", ...oldPair });
-  await identities.finish(oldPair.idempotencyKey, { status: "ok" });
+  await identities.check(oldAck.idempotencyKey, { type: "action", ...oldAck });
+  await identities.finish(oldAck.idempotencyKey, { status: "ok" });
   const saved = JSON.parse(await readFile(file, "utf8"));
   await writeFile(file, JSON.stringify([...saved, ...Array.from({ length: 4094 }, (_, i) => row(`final-${i}`))]));
   const f = await pluginFixture(t, dir);
   await assert.rejects(f.plugin.forms.submit(submission("new-form"), origin), /容量不足/);
-  await assert.rejects(f.plugin.actions.invoke(pairing("new-pair"), origin), /容量不足/);
-  await assert.rejects(f.plugin.actions.invoke({ actionId: "agora.security.acknowledge", idempotencyKey: "new-ack", formId: "agora:ack:alert:1", formRevision: 1 }, origin), /容量不足/);
+  await assert.rejects(f.plugin.actions.invoke(acknowledging("new-ack"), origin), /容量不足/);
   assert.deepEqual(await f.plugin.forms.submit(oldForm, origin), { status: "accepted" });
-  assert.deepEqual(await f.plugin.actions.invoke(oldPair, origin), { status: "ok" });
+  assert.deepEqual(await f.plugin.actions.invoke(oldAck, origin), { status: "ok" });
   assert.equal((await f.plugin.forms.submit({ ...oldForm, revision: 2 }, origin)).status, "idempotencyConflict");
   assert.equal(f.calls.filter(call => call.method === "POST").length, 0);
-  assert.equal(f.confirmations, 0);
   assert.ok(!(await readdir(dir)).includes("actions.json"), "业务没有进入 ActionStore");
 });
 
@@ -298,7 +301,7 @@ test("forms 和安全动作的字节预留在业务前生效，旧 pending 在�
     if (method === "POST" && requestPath === "/v1/requests/rq-one/answer") { writes++; return { status: 200, body: {} }; }
   });
   await assert.rejects(f.plugin.forms.submit(submission("new-form"), origin), /容量不足/);
-  await assert.rejects(f.plugin.actions.invoke(pairing("new-pair"), origin), /容量不足/);
+  await assert.rejects(f.plugin.actions.invoke(acknowledging("new-ack"), origin), /容量不足/);
   assert.equal(writes, 0);
   assert.deepEqual(await f.plugin.forms.submit(request, origin), { status: "accepted" });
   assert.deepEqual(await f.plugin.forms.submit(request, origin), { status: "accepted" });
@@ -312,7 +315,7 @@ test("guard 首次返回规范化 message，与重放及重启结果一致", asy
   const first = await pluginFixture(t, dir, method => {
     if (method === "POST") { writes++; return { status: 503, body: { error: { message: "后台错误😀".repeat(100_000) } } }; }
   });
-  const inv = pairing("large-error");
+  const inv = acknowledging("large-error");
   const result = await first.plugin.actions.invoke(inv, origin);
   assert.equal(result.status, "failed");
   assert.ok(Buffer.byteLength(JSON.stringify(result.message)) <= 4096);
@@ -334,7 +337,7 @@ test("guard 的完成落盘失败返回明确 pending，保留身份并允许同
     if (writes === 1) { await rename(file, backup); await mkdir(file); }
     return { status: 200, body: {} };
   });
-  const inv = pairing("finish-io-error");
+  const inv = acknowledging("finish-io-error");
   const result = await f.plugin.actions.invoke(inv, origin);
   assert.equal(result.status, "pending");
   assert.match(result.message, /可能已执行.*结果未能保存.*原幂等键/);

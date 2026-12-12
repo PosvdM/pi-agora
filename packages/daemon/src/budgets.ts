@@ -1,14 +1,11 @@
 import type { Connection } from './auth.js';
-import { confirmationRequired, isHost } from './acl.js';
+import { userRequired, isHost } from './acl.js';
 import { AgoraError, invalid } from './errors.js';
 import { id, now, type Store, type TaskRow, type UsageSummary } from './store.js';
 
-// 只接受服务端验签后传入的证明；请求 body 中的同名字段没有授权意义。
-export interface UserExecutionProof {
-  deviceId: string;
-  confirmationId: string;
-  requestedBy: string;
-  confirmedBy: 'device' | 'none';
+// 以用户身份执行的来源，只由 server 为 host 连接构造；请求 body 中的同名字段没有授权意义。
+export interface UserAct {
+  requestedBy: 'host:cli' | 'host:pane';
 }
 export interface BudgetOptions {
   taskLimitDefaults?: { maxTokens?: number };
@@ -68,17 +65,25 @@ export class Budgets {
     if (this.lineage(parent).some(row => maxTokens > this.max(row))) throw new AgoraError(403, 'budget_limit_exceeded', '下级预算不能超过任何祖先预算');
   }
   // 调用方必须将检查、授予与任务写入放在同一个 BEGIN IMMEDIATE 事务中。
-  checkGrant(conn: Connection, taskId: string, maxTokens: number, delta: number, body: Record<string, unknown>, action: 'spawn' | 'limits', proof?: UserExecutionProof) {
+  // 单树封顶和每日封顶只约束 agent:main 与 agent:child 的授予与增额。host 连接的授予都以用户身份记账，不受封顶限制，
+  // 也不占用每日封顶；超过单树封顶的授予是用户级操作，交给 server 以用户身份执行并写审计。
+  // hostDecided：host 的用户级判定已在产生副作用（如创建 worktree）之前做过，落库时不再按当时的封顶重新判定，
+  // 否则封顶在中途被调低会让 server 以用户身份重跑整个 spawn，留下第二个 worktree。
+  checkGrant(conn: Connection, taskId: string, maxTokens: number, delta: number, body: Record<string, unknown>, action: 'spawn' | 'limits', user?: UserAct, hostDecided = false) {
     const config = budgetConfig(this.store, this.options);
-    const signed = conn.type !== 'agent:child' && proof?.confirmedBy === 'device';
-    const day = localBudgetDay();
-    const daily = this.store.get<{ tokens: number }>("SELECT COALESCE(SUM(tokens),0) AS tokens FROM budget_grants WHERE day=? AND confirmed_by!='device'", day)!.tokens;
-    const cap = config.defaults.maxTokens * (isHost(conn) ? 1 : config.cap.perTaskFactor);
-    if (!signed && (maxTokens > cap || delta > config.cap.dailyTokens - daily)) confirmationRequired(`agora.task.${action}`, action === 'spawn' ? 'new' : taskId, body);
-    return { signed, day };
+    const day = localBudgetDay(), cap = config.defaults.maxTokens * config.cap.perTaskFactor;
+    if (isHost(conn)) {
+      if (!user && !hostDecided && maxTokens > cap) userRequired(`agora.task.${action}`, action === 'spawn' ? 'new' : taskId, body);
+      return { grantedAs: 'user' as const, day };
+    }
+    const daily = this.store.get<{ tokens: number }>("SELECT COALESCE(SUM(tokens),0) AS tokens FROM budget_grants WHERE day=? AND granted_as='agent'", day)!.tokens;
+    if (maxTokens > cap || delta > config.cap.dailyTokens - daily) {
+      throw new AgoraError(403, 'budget_cap_exceeded', '超过单树或每日预算封顶，须由用户在 pi-pane 或 agora CLI 中授予', { maxTokens, cap, dailyRemaining: Math.max(0, config.cap.dailyTokens - daily) });
+    }
+    return { grantedAs: 'agent' as const, day };
   }
-  grant(conn: Connection, taskId: string, maxTokens: number, delta: number, body: Record<string, unknown>, action: 'spawn' | 'limits', proof?: UserExecutionProof): void {
-    const { signed, day } = this.checkGrant(conn, taskId, maxTokens, delta, body, action, proof);
-    this.store.run('INSERT INTO budget_grants(id,resource_id,principal_id,day,tokens,confirmed_by,created_at) VALUES(?,?,?,?,?,?,?)', id('bg'), taskId, conn.principalId!, day, delta, signed ? 'device' : 'none', now());
+  grant(conn: Connection, taskId: string, maxTokens: number, delta: number, body: Record<string, unknown>, action: 'spawn' | 'limits', user?: UserAct, hostDecided = false): void {
+    const { grantedAs, day } = this.checkGrant(conn, taskId, maxTokens, delta, body, action, user, hostDecided);
+    this.store.run('INSERT INTO budget_grants(id,resource_id,principal_id,day,tokens,granted_as,created_at) VALUES(?,?,?,?,?,?,?)', id('bg'), taskId, conn.principalId!, day, delta, grantedAs, now());
   }
 }

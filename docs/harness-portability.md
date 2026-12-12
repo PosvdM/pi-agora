@@ -48,8 +48,8 @@
 
 | 位置 | pi 依赖 | 更换 Harness 时的工作 | 代价 |
 | --- | --- | --- | --- |
-| `packages/daemon/src/budgets.ts`、`acl.ts`、`security.ts`、`offline.ts` | 预算、资源关系、设备签名、JCS、SQLite 和实例锁不依赖 pi。预算暂停只调用既有 `DriverHandle.stop()`；取消队列、停止推理和清理进程由适配器完成。 | 复用安全与预算规则；新驱动必须保留停止和停止后尾量记账的合同。 | 低 |
-| `test/task-security-1c.test.mjs`、`security-http-1c.test.mjs`、`security-core.test.mjs` | 安全服务与 HTTP 用测试签名器验收；任务模拟器仍构造 pi RPC 事件和停止队列。 | 替换任务夹具的 Harness 事件，安全签名与迁移测试可复用。 | 安全低；任务夹具中 |
+| `packages/daemon/src/budgets.ts`、`acl.ts`、`security.ts` | 预算、资源关系、用户级操作、JCS 和 SQLite 不依赖 pi。预算暂停只调用既有 `DriverHandle.stop()`；取消队列、停止推理和清理进程由适配器完成。 | 复用安全与预算规则；新驱动必须保留停止和停止后尾量记账的合同。 | 低 |
+| `test/task-security-1c.test.mjs`、`security-http-1c.test.mjs`、`security-core.test.mjs` | 安全服务与 HTTP 经真实 daemon 验收；任务模拟器仍构造 pi RPC 事件和停止队列。 | 替换任务夹具的 Harness 事件，安全与迁移测试可复用。 | 安全低；任务夹具中 |
 
 `test/cache-warming-e2e.test.mjs` 与 `test/fixtures/warm-provider.ts` 依赖 pi 的 `promptCache` 模型字段、预热请求以 `maxTokens: 1` 重放上一次请求，以及默认 `cacheWarming` 和 `cache_warming_decision` 语义；迁移时须按目标 Harness 的缓存预热机制重写，或在其没有该机制时删除。
 
