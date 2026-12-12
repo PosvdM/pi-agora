@@ -227,7 +227,8 @@ test("不存在的 home 或数据库不会建目录；未知版本和未支持�
     else process.env.AGORA_HOME = previousHome;
   }
   const reader = await f.open();
-  await assert.rejects(reader.listBoardEntries("sealed"), { code: "unsupported" });
+  // v9 之前的库没有 board 表：按 board 不存在处理。
+  await assert.rejects(reader.listBoardEntries("sealed"), { code: "board_not_found" });
   await assert.rejects(reader.getMeeting("meeting"), { code: "unsupported" });
   reader.close();
   f.db.exec("UPDATE schema_version SET version=99");

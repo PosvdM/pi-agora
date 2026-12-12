@@ -54,6 +54,7 @@ test('旧数据目录升级后 daemon 正常启动，遗留待确认被结束并
   assert.ok((await readdir(path.join(home, 'backups'))).some(name => name.startsWith('agora-7-')), '迁移前保存了备份');
   const tables = rows(home, "SELECT name FROM sqlite_master WHERE type='table'").map(row => row.name);
   assert.ok(!tables.includes('devices') && !tables.includes('pending_confirmations'), '设备与待确认表已删除');
+  for (const table of ['boards', 'board_members', 'board_entries', 'board_links', 'board_drafts']) assert.ok(tables.includes(table), `v9 建了 ${table}`);
 
   // 遗留待确认没有执行：设置仍是升级前的值。
   const settings = await client.request('GET', '/v1/settings');
