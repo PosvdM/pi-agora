@@ -60,7 +60,8 @@ export interface BoardEntryQuery {
 export interface PostBoardEntryParams {
   kind: BoardEntryKind; body: string; refs?: BoardRef[]; supersedes?: string[];
   basedOnSeq: number; meta?: Record<string, unknown>; artifactRefs?: string[];
-  sealed?: boolean; phaseEpoch?: number; targetRevision?: string;
+  /** 只在会议的密封阶段可用；条目属于哪个阶段由 daemon 按投递标识判定，请求体不带阶段号。 */
+  sealed?: boolean;
 }
 
 export type AgoraBoardParams =

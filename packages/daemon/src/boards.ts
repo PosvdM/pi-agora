@@ -19,7 +19,7 @@ interface BoardRow {
   head_seq: number; revision: number; created_at: string;
 }
 const USER_LABEL = "用户";
-const POST_KEYS = new Set(["kind", "body", "refs", "supersedes", "basedOnSeq", "meta", "artifactRefs", "sealed", "phaseEpoch", "targetRevision"]);
+const POST_KEYS = new Set(["kind", "body", "refs", "supersedes", "basedOnSeq", "meta", "artifactRefs", "sealed"]);
 
 function summary(row: BoardRow): BoardSummary {
   return { id: row.id, title: row.title, ownerId: row.owner_id, meetingId: row.meeting_id, headSeq: row.head_seq, revision: row.revision, createdAt: row.created_at };
@@ -128,7 +128,6 @@ export class Boards {
     if (board.meeting_id) throw new AgoraError(409, "invalid_state", "会议 board 不能直接发条目，请使用会议插话");
     if (body.sealed !== undefined && typeof body.sealed !== "boolean") invalid("sealed 必须是布尔值");
     if (body.sealed) throw new AgoraError(409, "invalid_state", "密封草稿只在会议的密封阶段可用");
-    if (body.phaseEpoch !== undefined || body.targetRevision !== undefined) invalid("phaseEpoch 和 targetRevision 只用于会议 board");
     if (!(BOARD_ENTRY_KINDS as readonly unknown[]).includes(body.kind)) invalid(`kind 只能是 ${BOARD_ENTRY_KINDS.join("、")}`);
     const kind = body.kind as BoardEntry["kind"];
     const content = text(body.body, "body", BOARD_LIMITS.bodyBytes);
