@@ -6,7 +6,7 @@ import { AgoraError } from "./errors.js";
 import { archiveSchemaV6 } from "./archive-schema.js";
 import type { SessionMetadata, SessionParent } from "@pi-agora/protocol";
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 export const schemaMigrations: readonly string[] = [String.raw`
 CREATE TABLE principals (
   id TEXT PRIMARY KEY, type TEXT NOT NULL, label TEXT NOT NULL DEFAULT '',
@@ -185,6 +185,76 @@ UPDATE budget_grants SET granted_as=CASE WHEN granted_as='device' OR principal_i
 -- 用户答复提问时只记录实际发起的 host principal。
 UPDATE requests SET answer_proof=json_object('requestedBy',json_extract(answer_proof,'$.requestedBy')) WHERE answer_proof IS NOT NULL;
 ALTER TABLE requests RENAME COLUMN answer_proof TO answered_via;
+`, String.raw`
+-- 切片 3a：board。条目只追加；refs 和 supersedes 另存一份反查索引，供当前视图计算。
+CREATE TABLE boards (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  meeting_id TEXT,
+  head_seq INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX boards_owner ON boards(owner_id);
+CREATE TABLE board_members (
+  board_id TEXT NOT NULL REFERENCES boards(id),
+  principal_id TEXT NOT NULL,
+  role TEXT NOT NULL CHECK(role IN ('owner','writer','reader')),
+  label TEXT NOT NULL,
+  PRIMARY KEY (board_id, principal_id)
+);
+CREATE INDEX board_members_principal ON board_members(principal_id);
+CREATE TABLE board_entries (
+  id TEXT PRIMARY KEY,
+  board_id TEXT NOT NULL REFERENCES boards(id),
+  seq INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  author_id TEXT NOT NULL,
+  author_label TEXT NOT NULL,
+  body TEXT NOT NULL,
+  refs TEXT NOT NULL DEFAULT '[]',
+  supersedes TEXT NOT NULL DEFAULT '[]',
+  based_on_seq INTEGER NOT NULL,
+  meta TEXT NOT NULL DEFAULT '{}',
+  artifact_refs TEXT NOT NULL DEFAULT '[]',
+  hash TEXT NOT NULL,
+  phase_epoch INTEGER,
+  stale INTEGER NOT NULL DEFAULT 0,
+  requested_by TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (board_id, seq)
+);
+CREATE TABLE board_links (
+  board_id TEXT NOT NULL REFERENCES boards(id),
+  from_entry TEXT NOT NULL REFERENCES board_entries(id),
+  to_entry TEXT NOT NULL REFERENCES board_entries(id),
+  rel TEXT NOT NULL CHECK(rel IN ('responds','cites','objects','answers','implements','supersedes')),
+  PRIMARY KEY (from_entry, to_entry, rel)
+);
+CREATE INDEX board_links_to ON board_links(to_entry, rel);
+-- 密封草稿：每个作者每个阶段一行，同一阶段再次提交替换原草稿；揭示时转为公开条目并删除。
+CREATE TABLE board_drafts (
+  id TEXT PRIMARY KEY,
+  board_id TEXT NOT NULL REFERENCES boards(id),
+  author_id TEXT NOT NULL,
+  author_label TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  body TEXT NOT NULL,
+  refs TEXT NOT NULL DEFAULT '[]',
+  supersedes TEXT NOT NULL DEFAULT '[]',
+  based_on_seq INTEGER NOT NULL,
+  meta TEXT NOT NULL DEFAULT '{}',
+  phase_epoch INTEGER NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (board_id, author_id, phase_epoch)
+);
+CREATE TRIGGER board_entries_no_update BEFORE UPDATE ON board_entries BEGIN SELECT RAISE(ABORT, 'board 条目只追加'); END;
+CREATE TRIGGER board_entries_no_delete BEFORE DELETE ON board_entries BEGIN SELECT RAISE(ABORT, 'board 条目只追加'); END;
+CREATE TRIGGER board_links_no_update BEFORE UPDATE ON board_links BEGIN SELECT RAISE(ABORT, 'board 引用只追加'); END;
+CREATE TRIGGER board_links_no_delete BEFORE DELETE ON board_links BEGIN SELECT RAISE(ABORT, 'board 引用只追加'); END;
 `];
 
 export interface PrincipalRow {

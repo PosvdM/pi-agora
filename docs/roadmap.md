@@ -72,6 +72,8 @@ pi-agora 和 pi-pane 的 MVP 按同样的三个切片推进，两仓的 roadmap 
 
 ### 切片 3：board 与会议
 
+> 进度：3a（独立 board 的存储、接口、`agora_board`、CLI 与存档读取）已实现；会议（3b–3d）进行中，实施计划见设计仓库的交接文档。
+
 - 第一步：board（条目、引用与替代、密封草稿、投递位置与增量、`agora_board`）；define-plan 流程的两席会议、`final-only` 书记；阶段 fencing、反对意见的关闭与重开、并发到达的处理；软上限的预算账本（尽力记账）、主 Agent 封顶内提高上限和独立时长定时器；会议崩溃处理；用户召开会议（CLI）；循环次数上限交给召集人。
 - 第二步：`checkpoint` 书记模式（中途纪要）、三到四席会议、僵局启发式（3-gram Jaccard 等）。
 - pane 插件的会议部分：`steps`、`timeline` 面板，召集、插话、决定、调整上限等动作和表单。

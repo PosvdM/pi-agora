@@ -3,6 +3,7 @@ export * from "./client.js";
 export * from "./ports.js";
 export * from "./git.js";
 export * from "./sessions.js";
+export * from "./board.js";
 
 export const VERSION = "0.1.0";
 export const EXPLORE_TOOLS = ["read", "grep", "find", "ls"] as const;

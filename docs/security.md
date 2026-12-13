@@ -1,6 +1,6 @@
 # 安全模型
 
-> 切片 1c 提供任务与提问的资源访问控制、任务树软预算、安全设置与审计；1d 提供会话 ACL 与在线删除存档。board 和会议的权限表仍是对应切片的约束，不表示端点已经开放。可选扩展 / MCP 与 saved 项目信任隔离推迟，见 [#10](https://github.com/PosvdM/pi-agora/issues/10)。
+> 切片 1c 提供任务与提问的资源访问控制、任务树软预算、安全设置与审计；1d 提供会话 ACL 与在线删除存档。board 表中独立 board 的部分已在切片 3a 实现（见该表说明），会议表仍是后续切片的约束，不表示端点已经开放。可选扩展 / MCP 与 saved 项目信任隔离推迟，见 [#10](https://github.com/PosvdM/pi-agora/issues/10)。
 
 以前有设备配对与设备签名，用来防止与用户同一系统用户的 Agent 冒充用户，2026-12-04 删除：同类工具都不防本机 Agent 冒充，而这一层的维护成本高。旧实现见 tag `archive/anti-impersonation`。
 
@@ -31,7 +31,7 @@
 | 以用户身份答复、取消提问 | 主 Agent 明确转给用户（`escalated`）的提问、召集人是 `user` 的提问，以及召集人不可达时转到用户“待处理”的提问 |
 | 处理用户的中断任务 | 召集人为 `user` 的任务的 recover（resume / reopen / replace / abandon） |
 | 用户召集的会议的决定（后续切片） | 用户召集的会议的 `decide`；召集人不可达时转给用户的会议决策 |
-| 以 `user` 为作者写 board 条目（后续切片） | 包括会议插话 |
+| 以 `user` 为作者写 board 条目 | 独立 board 的发条目（切片 3a）；会议插话随会议切片提供 |
 | 安全设置 | 修改 `taskLimitDefaults`、`meetingLimitDefaults`、`agentLimitCap`、`tokenAccounting`；确认知悉 `budget-config-changed` 警告 |
 | 接管 | `agora takeover` 强制转移主会话的控制租约；把任务的召集人改为 `user` |
 | 删除存档 | `agora archive delete` 在线删除；`--offline` 用于 daemon 停止时的离线维护 |
@@ -187,11 +187,11 @@ implement 档位可以用 shell 运行 skill 附带的脚本。shell 不做路�
 
 ## 用户级操作的执行
 
-`host:cli`、`host:pane` 发起用户级操作时，daemon 以 `user` 身份直接执行，返回原操作的结果（spawn 为 `201`，其他为 `200`）。请求体里的 `user`、`principalId` 等身份字段没有授权作用，身份只取自连接 token。
+`host:cli`、`host:pane` 发起用户级操作时，daemon 以 `user` 身份直接执行，返回原操作的结果（spawn 和 board 发条目为 `201`，其他为 `200`）。请求体里的 `user`、`principalId` 等身份字段没有授权作用，身份只取自连接 token。
 
 - 业务层判断出一个操作是用户级操作时抛出 `user_required` 信号（`packages/daemon/src/acl.ts` 的 `userRequired`），带上动作名、目标和请求参数。`packages/daemon/src/server.ts` 捕获它：host 连接以 `user` 身份重新执行，并写 `applied` 审计；Agent 连接返回 `403 user_required`，写 `rejected` 审计，`requested_by` 为该 Agent 的 principalId。
 - 接管任务、接管主会话租约和在线删除存档只对 host 开放，路由直接以 `user` 身份执行。
-- 同步动作（提问答复与取消、任务 limits 与接管、租约接管）的业务写入和审计在同一事务内提交；执行失败时业务写入回滚，另写一条 `rejected` 审计，`reason` 为错误码。接管通知也在事务内写 outbox，提交后才唤醒。
+- 同步动作（提问答复与取消、任务 limits 与接管、租约接管、board 发条目）的业务写入和审计在同一事务内提交；执行失败时业务写入回滚，另写一条 `rejected` 审计，`reason` 为错误码。接管通知也在事务内写 outbox，提交后才唤醒。
 - spawn、recover 和在线删除存档涉及异步的文件或进程操作，执行结束后再写 `applied` 或 `rejected` 审计。在线删除存档另在删除任何文件之前写一条 `executing` 审计；只有 `executing`、没有后续结果的记录，表示 daemon 在删除过程中退出，存档可能已部分删除。
 - 设置修改和确认知悉由 `packages/daemon/src/security.ts` 直接执行，在同一事务里写审计。
 - 业务层的状态检查照常进行：提问已不是 `open`、`escalated` 时返回 `409 already_handled`，`expectedRevision` 不符时返回 `409 conflict`。
@@ -257,7 +257,7 @@ daemon 在 `security_alerts` 表里保存安全警告。唯一的警告是 `budg
 
 - 警告有 `alertId` 和 `revision`。再次放宽时 `revision` 加 1，内容更新，已有的知悉被清除。
 - 警告产生和更新都写审计（`action: "security.state_alert"`，附检测到的差异）。
-- pane 插件以持久横幅显示，见 [integration.md](integration.md#安全状态横幅)；`agora status` 的 `security.alerts` 列出未知悉的警告（含 `alertId` 和 `revision`），CLI 执行 `answer`、`task`、`config`、`takeover`、`alert` 命令后也在标准错误里列出。
+- pane 插件以持久横幅显示，见 [integration.md](integration.md#安全状态横幅)；`agora status` 的 `security.alerts` 列出未知悉的警告（含 `alertId` 和 `revision`），CLI 执行 `answer`、`task`、`config`、`takeover`、`alert`、`board post` 命令时，先在标准输出写操作结果，再查询并在标准错误里列出警告；查询失败或超过 5 秒只在标准错误提示，退出码仍为 0，避免已生效的操作被当成失败重试。
 
 **确认知悉**是用户级操作：`host:cli`（`agora alert ack <警告 ID> --revision <版本>`）或 `host:pane`（横幅上的“我已知悉”）调用 `POST /v1/security/alerts/:alertId/acknowledge`，带用户看到的 `revision`。daemon 在同一个事务里校验警告仍未知悉、`revision` 未变，记录知悉的时间和发起方，写审计并产生变更事件。警告已知悉或 `revision` 已变时返回 `409 conflict`，旧的知悉不能清掉新的警告。pane 插件收到警告状态变为已知悉的变更后清除横幅。
 
@@ -306,7 +306,9 @@ daemon 在 `security_alerts` 表里保存安全警告。唯一的警告是 `budg
 - **续跑**：不向会话加入新的用户发言，效果与用户发一句“继续”相同，因此立即续跑、定时续跑和取消定时项是主 Agent 级操作。一次续跑是一次完整的运行，模型可能多次请求、执行工具并消耗额度。
 - **扩展命令的调用者**：daemon 和扩展都无法区分扩展命令是用户输入的，还是其他扩展用 `sendUserMessage(..., { expandPromptTemplates: true })` 触发的。用户加载的扩展与 agora 扩展同样可信。
 
-### board（后续切片）
+### board
+
+切片 3a 已实现：新建独立 board（owner 为主会话，或 host 新建时为 `user`）、读公开条目、owner 发条目、host 以 `user` 为作者发条目（用户级，审计动作 `agora.board.post`）。无权访问的 board 一律返回 `404 not_found`，不区分是否存在。writer、reader 成员管理和把 board 绑定到任务尚未提供，下表其余各行是后续切片的约束。
 
 | 操作 | host:* | 召集人（owner） | writer 成员 | reader 成员、书记 |
 | --- | --- | --- | --- | --- |
@@ -402,7 +404,7 @@ daemon 在 `security_alerts` 表里保存安全警告。唯一的警告是 `budg
 | `details` | 可空的规范 JSON，保存设置值、警告差异等附加信息 |
 | `created_at` | 创建时间 |
 
-用户级操作的动作名：`agora.request.answer`、`agora.request.cancel`、`agora.task.recover`、`agora.task.takeover`、`agora.principal.takeover`、`agora.task.spawn`、`agora.task.limits`、`agora.archive.delete`、`agora.settings.set`、`agora.security.acknowledge`。`POST /v1/tasks/:id/limits` 每次成功都写一条 `agora.task.limits` 审计，包括主 Agent 在封顶内的增额。
+用户级操作的动作名：`agora.request.answer`、`agora.request.cancel`、`agora.task.recover`、`agora.task.takeover`、`agora.principal.takeover`、`agora.task.spawn`、`agora.task.limits`、`agora.archive.delete`、`agora.settings.set`、`agora.security.acknowledge`、`agora.board.post`。`POST /v1/tasks/:id/limits` 每次成功都写一条 `agora.task.limits` 审计，包括主 Agent 在封顶内的增额。
 
 `GET /v1/audit?target=&limit=&cursor=` 仅供 host 查询，返回 `{ items, nextCursor }`；`cursor` 为序号水位，`limit` 默认 50，最大 200。审计不保存凭证、回调异常原文或完整答复。提问由用户答复时的发起方通过 `answeredVia` 返回。
 
@@ -485,7 +487,7 @@ CI 的 `git-minimum` job 在 Ubuntu 22.04 容器中安装发行版 Git 2.34.1 �
 
 本设计不做沙箱，也不防止与用户同一系统用户的进程冒充用户。权限分级约束的是经过 agora 工具和连接 token 的正常路径，防止 Agent 在正常工作中越权或误操作。
 
-- **能运行 `agora` 命令或读到 `host.key` 的进程都能以用户身份操作**：`host:cli` 以用户身份执行用户级操作，daemon 不区分用户本人和其他进程。implement 档位的子代理可以用 `bash` 运行 `agora` 命令，或读取 `secret/host.key` 后自己握手，从而答复转给用户的提问、给任务超封顶增额、接管任务、修改预算设置、删除存档。审计记录 `requested_by = host:cli`，看不出实际是哪个进程。
+- **能运行 `agora` 命令或读到 `host.key` 的进程都能以用户身份操作**：`host:cli` 以用户身份执行用户级操作，daemon 不区分用户本人和其他进程。implement 档位的子代理可以用 `bash` 运行 `agora` 命令，或读取 `secret/host.key` 后自己握手，从而答复转给用户的提问、给任务超封顶增额、接管任务、修改预算设置、删除存档、以用户为作者发 board 条目。审计记录 `requested_by = host:cli`，看不出实际是哪个进程。
 - **主会话的恢复凭证**：读到 `secret/principals/<principalId>.key` 的进程可以认领对应的主会话，或用 `host.key` 注册新的主会话 principal，获得主 Agent 级权限。Agent 授予的每日封顶按数据目录统一计账，不因 principal 数量而放宽。
 - **同一系统用户、同一桌面会话**：Agent（主代理和子代理）与用户是同一个系统用户，处在同一个桌面会话里，可以借系统自动化（macOS 的 `osascript` / System Events、Windows 的 SendKeys / UI Automation、Linux X11 下的 `xdotool`）向终端输入命令或操作浏览器。pi-pane 的浏览器页面以 `host:pane` 身份操作，同样代表用户。
 - **停 daemon 改数据**：Agent 可以停掉 daemon，直接修改数据库或 `config.json`，删除审计日志。经正规导入路径放宽磁盘预算配置会写离线审计并留下 `budget-config-changed` 常驻警告；直接改数据库和删审计则无从追查。

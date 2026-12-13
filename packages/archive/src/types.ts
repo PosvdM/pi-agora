@@ -1,6 +1,6 @@
-import type { SessionEntry, Page, PermissionProfile, SessionKind, SessionParent, SessionMetadata } from "@pi-agora/protocol";
+import type { SessionEntry, Page, PermissionProfile, SessionKind, SessionParent, SessionMetadata, BoardEntry, BoardEntryPage } from "@pi-agora/protocol";
 
-export type { SessionEntry, Page, SessionParent, SessionMetadata };
+export type { SessionEntry, Page, SessionParent, SessionMetadata, BoardEntry, BoardEntryPage };
 export type ArchiveState = "ok" | "partial" | "suspect" | "missing";
 
 export interface ArchivedSessionSummary extends SessionMetadata {
@@ -54,6 +54,14 @@ export interface SessionQuery {
   cursor?: string;
 }
 
+/** 公开条目分页：afterSeq 向后读，beforeSeq 向前读，都不给时取最新一页；结果按 seq 升序。 */
+export interface BoardEntryListQuery {
+  afterSeq?: number;
+  beforeSeq?: number;
+  kinds?: string[];
+  limit?: number;
+}
+
 export interface ArchiveReaderV1 {
   readonly apiVersion: 1;
   readonly schemaVersion: number;
@@ -66,7 +74,7 @@ export interface ArchiveReaderV1 {
   readPartials(id: string): Promise<PartialFragment[]>;
   readDiagnostics(id: string): Promise<RunDiagnostics[]>;
   verifySession(id: string): Promise<VerificationResult>;
-  listBoardEntries(boardId: string, q?: { afterSeq?: number; limit?: number }): Promise<Page<never>>;
+  listBoardEntries(boardId: string, q?: BoardEntryListQuery): Promise<BoardEntryPage>;
   getMeeting(meetingId: string): Promise<never>;
   close(): void;
 }

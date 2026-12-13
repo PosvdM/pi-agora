@@ -11,7 +11,7 @@
 
 存档查询包括快照、历史分页、SSE、流片段、运行诊断和完整性校验；daemon 离线时通过只读 adapter 查询。在线删除是用户级操作；只有显式 `--offline` 才使用独立维护入口。无任务关联的存档在线删除返回 `archive_offline_required`。
 
-尚未提供：board 和会议；pane 插件不包含浏览器前端。MCP 白名单及 `implement.projectTrust: "saved"` 推迟至 [#10](https://github.com/PosvdM/pi-agora/issues/10)；生产子会话固定 `-ne --no-mcp --no-approve`，用 `-e` 显式加载 agora 和按用户设置解析出的扩展（见 [security.md](security.md#子会话加载的扩展)），不引入 SDK 或额外 pi 依赖。测试 driver 可以独立注入假 provider，不开放生产 HTTP 注入。
+board 只提供独立 board（切片 3a：新建、读、写，见 [board.md](board.md)）；会议、成员管理和把 board 绑定到任务尚未提供；pane 插件不包含浏览器前端。MCP 白名单及 `implement.projectTrust: "saved"` 推迟至 [#10](https://github.com/PosvdM/pi-agora/issues/10)；生产子会话固定 `-ne --no-mcp --no-approve`，用 `-e` 显式加载 agora 和按用户设置解析出的扩展（见 [security.md](security.md#子会话加载的扩展)），不引入 SDK 或额外 pi 依赖。测试 driver 可以独立注入假 provider，不开放生产 HTTP 注入。
 
 
 ## 环境与构建
@@ -33,13 +33,15 @@ npm test
 | 路径 | 职责 |
 | --- | --- |
 | `packages/protocol/src/index.ts`、`sessions.ts` | 协议类型、工具 schema、版本及中立会话快照、事件与块类型 |
+| `packages/protocol/src/board.ts` | board 类型、上限、`agora_board` schema、当前视图说明文字和条目文本排版 |
 | `packages/harness-pi/src/session-parser.ts`、`json-prefix.ts`、`session-messages.ts` | pi v1/v2/v3 的只读流式解析、内存迁移、临时 ID、叶子、截断分类及中立消息证据 |
-| `packages/archive/src/` | 只读数据库与文件读取、活动分支和中断块投影、分页及完整性校验 |
+| `packages/archive/src/` | 只读数据库与文件读取、活动分支和中断块投影、分页及完整性校验；`board.ts` 是 board 公开条目查询与当前视图投影，daemon 在线接口和存档读取器共用 |
 | `packages/protocol/src/client.ts` | 发现、双向握手、连接、请求总期限与有界重试 |
 | `packages/protocol/src/git.ts` | 共用 Git 安全调用层、配置与环境清理、字面路径和只读查询白名单 |
 | `packages/daemon/src/index.ts`、`main.ts` | 配置、单实例、启动恢复、排空与入口 |
+| `packages/daemon/src/boards.ts` | board 的新建、列表、读取和发条目，访问控制与用户级发帖 |
 | `packages/daemon/src/server.ts`、`auth.ts` | HTTP、幂等记录、以用户身份执行用户级操作、principal、租约、launch ticket |
-| `packages/daemon/src/store.ts`、`archive-schema.ts` | schema v8、一致性备份、迁移、条件更新、outbox、逐请求用量和归档证据 |
+| `packages/daemon/src/store.ts`、`archive-schema.ts` | schema v9、一致性备份、迁移、条件更新、outbox、逐请求用量和归档证据 |
 | `packages/daemon/src/acl.ts` | 任务、提问和会话的统一资源授权、可见会话分页、直接召集关系与接管边界；用户级操作的 `user_required` 信号 |
 | `packages/daemon/src/budgets.ts` | 有效预算配置、计数口径、祖先预算、Agent 授予的单树和每日封顶、授予账本 |
 | `packages/daemon/src/security.ts` | JCS、设置、磁盘预算配置导入、警告与确认知悉、审计 |
@@ -112,9 +114,9 @@ node packages/cli/dist/main.js alert ack <警告 ID> --revision <版本> --home 
 node packages/cli/dist/main.js shutdown --timeout 600 --home <目录>
 ```
 
-只有 daemon start 自动启动 daemon。存档查询仅在没有发现记录或健康连接传输不可达时降级，不因身份、权限、协议或业务错误读取本地库。`tail` 在 `resync` 后重新取快照，凭证到期前按最后 cursor 续期重订阅；确认退出且流排空后退出，不明 cleanup 保持 `stopping`。离线只显示快照。CLI 输出 JSON，命令错误返回非零；校验结论以结果 `state` 为准，离线校验不写数据库。无 ID 的 `verify-archive` 自动跟随分页；在线端点接受 `limit` / `cursor`，默认及上限为 200，返回 `nextCursor`。
+只有 daemon start 自动启动 daemon。存档查询仅在没有发现记录或健康连接传输不可达时降级，不因身份、权限、协议或业务错误读取本地库。`tail` 在 `resync` 后重新取快照，凭证到期前按最后 cursor 续期重订阅；确认退出且流排空后退出，不明 cleanup 保持 `stopping`。离线只显示快照。CLI 输出 JSON，命令错误返回非零。带值的选项写成 `--名称 <值>` 或 `--名称=<值>`，值不能为空，空值在连接 daemon 前报错，不会把空的 `--home` 解析成当前目录。空格分隔的写法不接受以 `--` 开头的值，按缺少参数报错，避免变量为空被 shell 省略后把后面的选项当成值；以 `--` 开头的值只能写成 `--名称=<值>`。校验结论以结果 `state` 为准，离线校验不写数据库。无 ID 的 `verify-archive` 自动跟随分页；在线端点接受 `limit` / `cursor`，默认及上限为 200，返回 `nextCursor`。
 
-用户级命令（`answer`、`task recover|limits|takeover`、`takeover`、`config set`、`alert ack`、`archive delete`）以用户身份直接执行，输出原操作的结果。`archive delete` 默认只连接已运行的 daemon；显式 `--offline` 才进入维护，在线连接、鉴权或业务错误不会自动离线删除。原生 PowerShell 中 JSON 参数按当前 shell 的引号规则传入；机器可直接使用 HTTP API，避免 shell 转义。
+用户级命令（`answer`、`task recover|limits|takeover`、`takeover`、`config set`、`alert ack`、`archive delete`、`board post`）以用户身份直接执行，输出原操作的结果。`archive delete` 默认只连接已运行的 daemon；显式 `--offline` 才进入维护，在线连接、鉴权或业务错误不会自动离线删除。原生 PowerShell 中 JSON 参数按当前 shell 的引号规则传入；机器可直接使用 HTTP API，避免 shell 转义。
 
 
 shutdown 默认排空，超时后保留 daemon；force 中断并清理运行。停止固定先 clear_queue，再 abort 和 hostkit 清理；无法确认时保锁和诊断，不自动 assumeNoWriter。成功的重复 stop 不改已有终态结果、业务 revision 和更新时间。
@@ -129,7 +131,7 @@ shutdown 默认排空，超时后保留 daemon；force 中断并清理运行。�
 - **任务软预算**：Agent 对根任务的授予受单树和共享日封顶限制，host 以用户身份授予不受限制，子树不重复占日授予；用量按请求去重并计入祖先。达到任一祖先上限先持久化对应子树的 `budget_paused`，再 clear_queue、abort、停止进程；合法尾量可超过上限。调度、返工、唤醒、额度自动恢复和 recover 都不能绕过；增额不自动恢复任何任务，显式恢复父任务也不恢复下级。计数与授予规则见 [tasks.md](tasks.md#任务树软预算)。
 - **用户接管**：显式接管允许目标召集人仍可达；普通 host 不能直接 recover Agent 资源。持久化 `taken_over_from` 与 outbox，保留 parent_task_id 和用量归属；展示挂载则移到用户任务根，并在事务内用持久 tree/all marker 使原父、用户根及子树重建。pane 的显式接管表单说明后果，未接管的 Agent 任务不开放输入和恢复。原 Agent 的目标 / 子树管理返回 task_taken_over；祖先停止和调低预算在副作用前检查边界，相关控制执行中返回 task_busy，排队请求重新授权。内部任务运行时保留管理自身下级的权限。
 - **用户级操作**：业务层以 `user_required` 信号标出用户级操作，server 对 host 连接以 `user` 身份重新执行，对 Agent 连接返回 403 并写 rejected 审计。同步的 takeover、limits、提问及租约接管与审计共用事务；spawn、recover、archive delete 执行结束后写审计，archive delete 另在删除文件前写 `executing`。实际审计表为 security_audit，字段见 [security.md](security.md#审计)。
-- **迁移**：schema v3 为任务树、限制、返工、提问和 worktree 增加字段与表；v4 保存 skill、额度及逐请求用量；v5 保存设备、待确认、安全警告、审计与预算授予；v6 增加可信哈希、字节数、校验时间和消息观察账本。v7 仅新增 changes 对象类型、对象 ID 与 seq 的查询索引。v8 删除设备与待确认表，结束遗留的待确认且不执行，见 [architecture.md](architecture.md#数据库迁移)。旧库依次升级到 v8，已有 v2 任务按第一层、默认两层回填。迁移前从同一 SQLite 连接做一致性 backup、只读 integrity_check，DDL 同事务，提交前 foreign_key_check；失败回滚原库。
+- **迁移**：schema v3 为任务树、限制、返工、提问和 worktree 增加字段与表；v4 保存 skill、额度及逐请求用量；v5 保存设备、待确认、安全警告、审计与预算授予；v6 增加可信哈希、字节数、校验时间和消息观察账本。v7 仅新增 changes 对象类型、对象 ID 与 seq 的查询索引。v8 删除设备与待确认表，结束遗留的待确认且不执行，见 [architecture.md](architecture.md#数据库迁移)。v9 新建 board 的五张表（`boards`、`board_members`、`board_entries`、`board_links`、`board_drafts`），条目和引用由触发器保证只追加。旧库依次升级到 v9，已有 v2 任务按第一层、默认两层回填。迁移前从同一 SQLite 连接做一致性 backup、只读 integrity_check，DDL 同事务，提交前 foreign_key_check；失败回滚原库。
 - **只读归档**：不用 `SessionManager.open()`，原会话文件哈希不变；v1 在内存迁移，ID 不持久化，raw 游标绑定 reader + generation，追加、新 reader 以及观察到的 A→B→A 变化使旧游标失效；中间与尾部截断不直接判为可疑。会话文件、附属文件和目录的真实路径必须位于 AGORA_HOME 内。读取和投影分批让出事件循环，adapter 页面默认 50、上限 200。
 - **会话元数据与 ACL**：在线和离线共用 `SessionMetadata` 形状；任务有接管来源列时返回 `takenOver`，普通任务为 `false`，缺列旧库及非任务省略。`convenerId = user` 优先展示用户父节点，保留预算的 `parent_task_id`。host 全读，主 Agent 只读自己的会话与任务树且不跨接管边界，child 没有 full-view 权限；列表、详情、快照、历史、诊断、SSE、verify 使用同一 ACL。
 - **显式删除**：在线仅接受 `expectedRevision`，是用户级操作，经任务控制队列排空归档并设置视图删除屏障。在线与离线都核验终态、全部 run 已退出且 cleanup 无误、写锁释放与真实路径；部分文件删除失败记录 suspect / archive_delete_failed。离线还持有实例锁，不停止未知写者，不自动清理。
@@ -170,7 +172,8 @@ shutdown 默认排空，超时后保留 daemon；force 中断并清理运行。�
 | `test/security-core.test.mjs` | JCS、严格设置、磁盘预算配置导入与警告、确认知悉的 revision、审计、迁移的一致性备份和 DDL 回滚 |
 | `test/agent-refusals.test.mjs` | 真实 daemon / HTTP：[security.md](security.md#agent-的拒绝码)“Agent 的拒绝码”表中每个入口 × 拒绝码在其条件成立时返回该码，以及表中写明的审计；含已被接管的资源带旧版本时先返回 `task_taken_over`；主会话租约被用户清空后带幂等键的拒绝不写审计；同键重试在用户接管后返回第一次的结果、记录清理后重新检查、未结束时得到 `202`；操作执行期间释放租约，原请求仍得到结果，重新认领后同键重试得到保存的结果 |
 | `test/security-http-1c.test.mjs` | 真实 daemon / HTTP / CLI：host 以用户身份答复、取消、接管和修改设置并写审计，主 Agent 与子代理的 token 和伪造身份字段不能做用户级操作，已删除的端点返回 404，幂等与 revision 冲突 |
-| `test/legacy-db-upgrade.test.mjs` | 用 `ccdc301` 的 daemon 生成的 v7 数据库（`test/fixtures/legacy-db/`，生成脚本同目录）升级到 v8：启动正常，遗留待确认结束并写审计、不执行，等待确认的幂等操作重放得 409，再次启动不重复迁移 |
+| `test/legacy-db-upgrade.test.mjs` | 用 `ccdc301` 的 daemon 生成的 v7 数据库（`test/fixtures/legacy-db/`，生成脚本同目录）升级到当前版本：启动正常，board 表已建，遗留待确认结束并写审计、不执行，等待确认的幂等操作重放得 409，再次启动不重复迁移 |
+| `test/board-3a.test.mjs`、`cli-board-3a.test.mjs` | 真实 daemon / HTTP：seq 连续、hash 规范、条目只追加、变更流；引用、替代与类型校验，上限与未开放字段；当前视图（替代、合并、按替代链末端判定的冲突、基于旧版本）；`beforeSeq`/`afterSeq`/`kinds`/`ids` 分页；无权访问返回 404、host 以用户身份发帖并写审计；存档读取器与在线接口结果一致且不返回草稿；主会话 `agora_board` 工具走真实 daemon、toolCallId 作幂等键，替代者很多时按 id 读单条仍带正文，受管子会话不注册；CLI `board` 命令，`--based-on` 必填；选项值规则（`--名称=<值>` 接受以 `--` 开头的值，空格分隔的写法拒绝，空值一律报错，`--title` 不吞掉后面的 `--home=`）；先输出操作结果再查询安全警告，查询失败仍按成功输出；20,000 条顺次替代时读最早一页的耗时上限，随机分叉替代图的末端与逐条遍历一致 |
 | `test/task-security-1c.test.mjs` | main / child / host 资源矩阵、提问 ACL 与答复来源、可达召集人显式接管、host 超封顶授予与 Agent 封顶拒绝、接管边界 / 排队复核 / task_busy / outbox 回滚与重投、祖先替换保留接管；共享日授予与增额差额、settings 优先级和计数口径、整子树预算暂停与尾量去重、同代逐次暂停事件及分别确认、回滚立即重试、单名额与回收后的上级唤醒、quota 自动恢复门禁、逐项显式恢复及重启账本 |
 | `test/task-1b.test.mjs` | generation、幂等 steer / answer、送达追踪、中断旧代结果与用量、D14 七项规则、失败与额度通知唤醒、静默投递、直接停止孙任务、恢复后的提问路由及迁移提问的 revision 递增、父提交 worktree、回收、看门狗、配置及 v2 旧库至当前版本迁移 |
 | `test/task-d15.test.mjs`、`driver-d15.test.mjs`、`d15-e2e.test.mjs` | 子代理标记、skill 白名单与只读授权、同项目双主会话的提问路由、任务 / 代 / 树用量及 stop / interrupt 收尾记账、静默终态唤醒与未知重置时间提示的持久化恢复、相同重置时间下同代多次暂停通知、额度暂停与通知 / 自动恢复、v3 旧库备份和迁移回滚；真实 pi 的本地 429 与 skill 加载 |

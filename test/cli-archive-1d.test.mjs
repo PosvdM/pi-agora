@@ -374,7 +374,7 @@ for (const version of [4, 5]) test(`离线删除真实 v${version} 旧库不依�
     assert.deepEqual(f.db.prepare("PRAGMA table_info(agora_sessions)").all().map(row => row.name), columns);
   } finally { await f.cleanup(); }
 });
-for (const version of [6, 7, 8]) test(`离线删除真实迁移的 v${version} 库，写入归档诊断字段，不迁移数据库`, async () => {
+for (const version of [6, 7, 8, 9]) test(`离线删除真实迁移的 v${version} 库，写入归档诊断字段，不迁移数据库`, async () => {
   const f = await maintenanceFixture(version, true);
   try {
     await releasedWriter(f.file);
@@ -389,12 +389,12 @@ for (const version of [6, 7, 8]) test(`离线删除真实迁移的 v${version} �
 test("离线删除拒绝未知的更高 schema 版本，不删除文件也不改库", async () => {
   const f = await maintenanceFixture(7, true);
   try {
-    f.db.exec("UPDATE schema_version SET version=9");
+    f.db.exec("UPDATE schema_version SET version=10");
     await releasedWriter(f.file);
     await assert.rejects(deleteArchiveOffline({ home: f.home, sessionId: f.id }), /维护接口核对/);
     await access(f.file);
     assert.equal(f.db.prepare("SELECT archive_state FROM agora_sessions").get().archive_state, "ok");
-    assert.equal(f.db.prepare("SELECT version FROM schema_version").get().version, 9);
+    assert.equal(f.db.prepare("SELECT version FROM schema_version").get().version, 10);
   } finally { await f.cleanup(); }
 });
 test("离线删除持有两类锁、保留元数据并发布 upsert", async () => {
