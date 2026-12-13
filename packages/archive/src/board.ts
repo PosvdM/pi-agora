@@ -9,7 +9,8 @@ interface EntryRow {
   refs: string; supersedes: string; based_on_seq: number; meta: string; artifact_refs: string; hash: string;
   phase_epoch: number | null; stale: number; requested_by: string | null; created_at: string;
 }
-interface SupersederRow { target: string; id: string; author_id: string; live: number }
+interface SupersederRow { target: string; id: string; author_id: string }
+interface HeadRow { root: string; id: string }
 interface TargetRow { entry: string; target_seq: number; superseder_seq: number | null }
 
 function rows<T>(db: DatabaseSync, sql: string, ...args: SQLInputValue[]): T[] {
@@ -58,11 +59,22 @@ function projectEntries(db: DatabaseSync, list: EntryRow[]): BoardEntry[] {
   if (!list.length) return [];
   const ids = JSON.stringify(list.map(row => row.id));
   const superseders = new Map<string, SupersederRow[]>();
-  for (const row of rows<SupersederRow>(db, `SELECT l.to_entry AS target,e.id,e.author_id,
-    NOT EXISTS(SELECT 1 FROM board_links x WHERE x.to_entry=e.id AND x.rel='supersedes') AS live
+  for (const row of rows<SupersederRow>(db, `SELECT l.to_entry AS target,e.id,e.author_id
     FROM board_links l JOIN board_entries e ON e.id=l.from_entry
     WHERE l.rel='supersedes' AND l.to_entry IN (SELECT value FROM json_each(?)) ORDER BY e.seq`, ids)) {
     superseders.set(row.target, [...superseders.get(row.target) ?? [], row]);
+  }
+  // 沿 supersedes 反向传递，求每条的替代链末端（自身没有再被替代的替代条目）。
+  // 替代目标必须是已有条目，链上的 seq 严格递增，不会成环；UNION 去掉菱形路径上的重复。
+  const heads = new Map<string, string[]>();
+  for (const row of rows<HeadRow>(db, `WITH RECURSIVE chain(root,id) AS (
+      SELECT to_entry,from_entry FROM board_links WHERE rel='supersedes' AND to_entry IN (SELECT value FROM json_each(?))
+      UNION
+      SELECT chain.root,l.from_entry FROM chain JOIN board_links l ON l.to_entry=chain.id AND l.rel='supersedes')
+    SELECT chain.root,chain.id FROM chain JOIN board_entries e ON e.id=chain.id
+    WHERE NOT EXISTS(SELECT 1 FROM board_links x WHERE x.to_entry=chain.id AND x.rel='supersedes')
+    ORDER BY e.seq`, ids)) {
+    heads.set(row.root, [...heads.get(row.root) ?? [], row.id]);
   }
   // 每条引用目标的 seq，以及替代该目标的条目 seq；用来判断作者写这条时是否看到了最新版本。
   const targets = new Map<string, TargetRow[]>();
@@ -87,7 +99,8 @@ function projectEntries(db: DatabaseSync, list: EntryRow[]): BoardEntry[] {
       phaseEpoch: row.phase_epoch, stale: !!row.stale,
       supersededBy: by.map(item => item.id),
       supersededByOther: by.some(item => item.author_id !== row.author_id),
-      conflict: by.filter(item => item.live).length > 1,
+      conflict: (heads.get(row.id)?.length ?? 0) > 1,
+      conflictHeads: (heads.get(row.id)?.length ?? 0) > 1 ? heads.get(row.id)! : [],
       basedOnOutdated: outdated,
     };
   });

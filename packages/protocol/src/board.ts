@@ -17,6 +17,8 @@ export const BOARD_LIMITS = {
   toolPageDefault: 30,
   toolPageMax: 100,
   formatChars: 24_000,
+  /** 当前视图说明里最多列出的条目 id 数，超出的部分只写总数。 */
+  noteIds: 10,
 } as const;
 
 export interface BoardRef { entryId: string; rel: BoardRefRel }
@@ -43,8 +45,10 @@ export interface BoardEntry {
   supersededBy: string[];
   /** 替代者中有不是原作者的条目。 */
   supersededByOther: boolean;
-  /** 被两条以上本身仍有效（没有再被替代）的条目替代，需要 decision 或新的合并条目解决。 */
+  /** 替代链分叉：沿 supersedes 传递得到的替代条目中，自身没有再被替代的末端有两条以上，需要 decision 或新的合并条目解决。 */
   conflict: boolean;
+  /** conflict 为 true 时的各个末端 id，按 seq 升序；否则为空数组。 */
+  conflictHeads: string[];
   /** 作者写这条时没有看到引用目标或其替代版本。 */
   basedOnOutdated: boolean;
 }
@@ -68,12 +72,18 @@ export type AgoraBoardParams =
   | { action: "get"; boardId?: string; ids: string[] }
   | ({ action: "post"; boardId?: string } & PostBoardEntryParams);
 
+/** 列出条目 id；超过 noteIds 条时只列前几条并写明总数，替代者再多，说明的长度也有上限。 */
+function idList(ids: readonly string[]): string {
+  if (ids.length <= BOARD_LIMITS.noteIds) return ids.join("、");
+  return `${ids.slice(0, BOARD_LIMITS.noteIds).join("、")} 等 ${ids.length} 条`;
+}
+
 /** 当前视图在条目旁显示的说明；pane 的 timeline 和 Agent 读到的文本用同一套说法。 */
-export function boardEntryNotes(entry: Pick<BoardEntry, "authorId" | "supersededBy" | "supersededByOther" | "conflict" | "basedOnOutdated" | "stale">): string[] {
+export function boardEntryNotes(entry: Pick<BoardEntry, "authorId" | "supersededBy" | "supersededByOther" | "conflict" | "conflictHeads" | "basedOnOutdated" | "stale">): string[] {
   const notes: string[] = [];
   if (entry.stale) notes.push("旧阶段产物，不计入");
-  if (entry.conflict) notes.push(`冲突：被 ${entry.supersededBy.join("、")} 分别替代`);
-  else if (entry.supersededBy.length) notes.push(entry.supersededByOther ? `已被 ${entry.supersededBy.join("、")} 合并` : `已被 ${entry.supersededBy.join("、")} 替代`);
+  if (entry.conflict) notes.push(`冲突：存在多个最新版本 ${idList(entry.conflictHeads)}`);
+  else if (entry.supersededBy.length) notes.push(entry.supersededByOther ? `已被 ${idList(entry.supersededBy)} 合并` : `已被 ${idList(entry.supersededBy)} 替代`);
   if (entry.basedOnOutdated) notes.push("基于旧版本");
   return notes;
 }
@@ -89,6 +99,7 @@ function entryHeader(entry: BoardEntry): string {
 
 /**
  * 把一页条目排成 Agent 读的文本。超过 maxChars 的部分只列序号、类型、作者和 id，由 Agent 用 get 读取正文。
+ * 第一条总是带正文输出，按 id 读单条时不会因条目头过长而读不到正文。
  * 正文是不可信的协作数据，原样放在条目头之后。
  */
 export function formatBoardEntries(boardId: string, page: Pick<BoardEntryPage, "items" | "headSeq" | "hasMoreBefore" | "hasMoreAfter">, maxChars: number = BOARD_LIMITS.formatChars): string {
@@ -101,7 +112,7 @@ export function formatBoardEntries(boardId: string, page: Pick<BoardEntryPage, "
   const omitted: BoardEntry[] = [];
   for (const entry of items) {
     const block = `${entryHeader(entry)}\n${entry.body}`;
-    if (omitted.length || used + block.length + 1 > maxChars) { omitted.push(entry); continue; }
+    if (omitted.length || lines.length > 1 && used + block.length + 1 > maxChars) { omitted.push(entry); continue; }
     lines.push(block);
     used += block.length + 1;
   }

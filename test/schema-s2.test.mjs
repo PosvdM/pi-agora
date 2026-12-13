@@ -143,6 +143,44 @@ test('v7 索引 DDL 失败回滚 v5→v6→v7 整个事务', async t => {
   assert.equal((await backups(home)).length, 1);
 });
 
+test('v8→v9 先备份 v8 库，保留全部旧数据，只新增空的 board 表', async t => {
+  const { home, db } = await fixture(t, 8);
+  const before = snapshot(db);
+  const store = await openStore(home);
+  try {
+    assert.equal(store.get('SELECT version FROM schema_version').version, 9);
+    const after = snapshot(store.db);
+    for (const table of addedTables) assert.deepEqual(after[table], [], table);
+    assert.deepEqual(retained(after), retained(before));
+    assert.deepEqual(store.all('PRAGMA foreign_key_check'), []);
+  } finally { store.close(); }
+  const files = await backups(home);
+  assert.equal(files.length, 1);
+  assert.match(files[0], /^agora-8-/);
+  const copy = new DatabaseSync(join(home, 'backups', files[0]), { readOnly: true });
+  try {
+    assert.equal(copy.prepare('SELECT version FROM schema_version').get().version, 8);
+    assert.deepEqual(snapshot(copy), before);
+    assert.equal(copy.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+    assert.equal(copy.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name LIKE 'board%'").get().n, 0);
+  } finally { copy.close(); }
+});
+
+test('v9 DDL 失败回滚整段迁移：已建的 board 表、触发器和版本都不留下，原库与备份一致', async t => {
+  const { home, db } = await fixture(t, 8);
+  // v9 最后建 board_drafts；预先占用这个表名，让前面几张表建好之后失败。
+  db.exec("CREATE TABLE board_drafts(sentinel TEXT); INSERT INTO board_drafts VALUES('原数据')");
+  const before = snapshot(db);
+  await assert.rejects(openStore(home), /already exists/);
+  assert.equal(db.prepare('SELECT version FROM schema_version').get().version, 8);
+  assert.deepEqual(snapshot(db), before);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name LIKE 'board%' AND name<>'board_drafts'").get().n, 0);
+  const files = await backups(home);
+  assert.equal(files.length, 1);
+  const copy = new DatabaseSync(join(home, 'backups', files[0]), { readOnly: true });
+  try { assert.deepEqual(snapshot(copy), before); } finally { copy.close(); }
+});
+
 test('archive 只读打开当前版本数据库且不改库，拒绝未知更高版本', async t => {
   const home = await mkdtemp(join(tmpdir(), 'agora-archive-schema-s2-'));
   t.after(() => rm(home, { recursive: true, force: true }));

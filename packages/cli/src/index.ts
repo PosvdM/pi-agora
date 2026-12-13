@@ -27,8 +27,9 @@ export const HELP = `agora：pi 协作引擎
   agora board ls [--limit <数量>] [--cursor <游标>] [--home <目录>]
   agora board create --title <标题> [--home <目录>]
   agora board show <board ID> [--before <序号> | --after <序号>] [--limit <数量>] [--json] [--home <目录>]
-  agora board post <board ID> --kind <类型> (--body <正文> | --body-file <文件>) [--refs <JSON 数组>] [--supersedes <JSON 数组>] [--based-on <序号>] [--home <目录>]
+  agora board post <board ID> --kind <类型> (--body <正文> | --body-file <文件>) --based-on <序号> [--refs <JSON 数组>] [--supersedes <JSON 数组>] [--home <目录>]
 
+board post 的 --based-on 填你读过的最新条目序号。--body 和 --title 的下一个参数总是取作值，以 -- 开头也可以；带值的选项都可写成 --名称=<值>。
 查询和任务控制不自动启动 daemon。归档查询仅在健康连接不可达时读取离线存档。
 CLI 以用户身份执行答复提问、超过封顶的增额、接管、修改设置、删除存档和发 board 条目等操作，直接生效并写审计。
 任何能运行 agora 命令或读到 host.key 的进程都能以用户身份操作。
@@ -36,16 +37,29 @@ CLI 以用户身份执行答复提问、超过封顶的增额、接管、修改�
 
 export interface CliIo { out(text: string): void; error(text: string): void }
 
+const FLAG_OPTIONS = ["--force", "--help", "--discard", "--tree", "--offline", "--json"];
+const VALUE_OPTIONS = ["--home", "--timeout", "--limit", "--cursor", "--before", "--after", "--answers", "--revision", "--mode", "--max-tokens",
+  "--title", "--kind", "--body", "--body-file", "--refs", "--supersedes", "--based-on"];
+// 自由文本的选项：下一个参数总是取作值。Markdown 正文可能以 --- 分隔线或 YAML front matter 开头。
+const TEXT_OPTIONS = ["--title", "--body"];
+
 function parseArgs(argv: string[]): { words: string[]; options: Map<string, string | true> } {
   const words: string[] = [], options = new Map<string, string | true>();
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (!arg.startsWith("--")) { words.push(arg); continue; }
-    if (["--force", "--help", "--discard", "--tree", "--offline", "--json"].includes(arg)) { options.set(arg, true); continue; }
-    if (!["--home", "--timeout", "--limit", "--cursor", "--before", "--after", "--answers", "--revision", "--mode", "--max-tokens",
-      "--title", "--kind", "--body", "--body-file", "--refs", "--supersedes", "--based-on"].includes(arg)) throw new Error(`未知选项：${arg}`);
+    const equals = arg.indexOf("=");
+    if (equals > 0) {
+      // --name=value 的写法：值原样保留，可以为任意文字。
+      const name = arg.slice(0, equals);
+      if (!VALUE_OPTIONS.includes(name)) throw new Error(`未知选项：${name}`);
+      options.set(name, arg.slice(equals + 1));
+      continue;
+    }
+    if (FLAG_OPTIONS.includes(arg)) { options.set(arg, true); continue; }
+    if (!VALUE_OPTIONS.includes(arg)) throw new Error(`未知选项：${arg}`);
     const value = argv[++i];
-    if (!value || value.startsWith("--")) throw new Error(`选项 ${arg} 缺少参数`);
+    if (value === undefined || !TEXT_OPTIONS.includes(arg) && (!value || value.startsWith("--"))) throw new Error(`选项 ${arg} 缺少参数`);
     options.set(arg, value);
   }
   return { words, options };
@@ -118,10 +132,13 @@ export async function runCli(argv: string[], io: CliIo = { out: console.log, err
         const kind = options.get("--kind"), inline = options.get("--body"), file = options.get("--body-file");
         if (typeof kind !== "string") throw new Error("请提供 --kind");
         if ((inline === undefined) === (file === undefined)) throw new Error("--body 和 --body-file 必须且只能给一个");
+        // 依据序号只能由用户给出：CLI 不知道用户读到了哪一条，用当前最新序号会把没读过的新版本记成依据。
+        if (!options.has("--based-on")) {
+          const latest = await client.request<Board>("GET", `/v1/boards/${encode(rest[0]!)}`).then(board => `；board 当前最新序号为 #${board.headSeq}，仅供参考`, () => "");
+          throw new Error(`请用 --based-on 给出你读过的最新条目序号${latest}`);
+        }
+        const basedOnSeq = numberOption(options, "--based-on", 0, 0, Number.MAX_SAFE_INTEGER);
         const body = typeof file === "string" ? await readFile(path.resolve(file), "utf8") : String(inline);
-        // 不给 --based-on 时按当前最新序号填写：用户刚在 CLI 看过 board。
-        const basedOnSeq = options.has("--based-on") ? numberOption(options, "--based-on", 0, 0, Number.MAX_SAFE_INTEGER)
-          : (await client.request<Board>("GET", `/v1/boards/${encode(rest[0]!)}`)).headSeq;
         const refs = jsonArray(options, "--refs"), supersedes = jsonArray(options, "--supersedes");
         result = await post(`/v1/boards/${encode(rest[0]!)}/entries`, { kind, body, basedOnSeq, ...(refs ? { refs } : {}), ...(supersedes ? { supersedes } : {}) });
       }
@@ -158,8 +175,13 @@ export async function runCli(argv: string[], io: CliIo = { out: console.log, err
       result = await client.request("POST", "/v1/admin/shutdown", { force: options.has("--force"), timeoutMs }, { idempotencyKey: randomUUID(), timeoutMs: timeoutMs + 30_000 });
     }
     if (["answer", "task", "config", "takeover", "alert"].includes(command!) || command === "board" && operand === "post") {
-      const state = await client.request<{ alerts?: unknown[] }>("GET", "/v1/security/state");
-      if (state.alerts?.length) io.error(`安全警告：${JSON.stringify(state.alerts)}`);
+      // 操作已经完成；查询安全警告失败只提示，不能把已生效的操作报告成失败，否则用户重试会再执行一次。
+      try {
+        const state = await client.request<{ alerts?: unknown[] }>("GET", "/v1/security/state");
+        if (state.alerts?.length) io.error(`安全警告：${JSON.stringify(state.alerts)}`);
+      } catch (error) {
+        io.error(`操作已完成，但查询安全警告失败：${error instanceof Error ? error.message : String(error)}`);
+      }
     }
     io.out(JSON.stringify(result, null, 2));
     return 0;

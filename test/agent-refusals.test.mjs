@@ -373,3 +373,21 @@ test('答复、取消提问：task_taken_over、forbidden、conflict', async t =
     f.refused(await f.http(f.m1, 'POST', `/v1/requests/${pending.id}/${action}`, { answers: [], expectedRevision: pending.revision }), 403, 'task_taken_over');
   }
 });
+
+test('board：agent:child 新建得 forbidden，读写主会话的 board 得 404，列表为空', async t => {
+  const f = await setup(t);
+  const root = await f.spawn(f.m1);
+  const board = await f.http(f.m1, 'POST', '/v1/boards', { title: '主会话的 board' });
+  assert.equal(board.status, 201, JSON.stringify(board.body));
+  const entry = await f.http(f.m1, 'POST', `/v1/boards/${board.body.id}/entries`, { kind: 'proposal', body: '方案', basedOnSeq: 0 });
+  assert.equal(entry.status, 201, JSON.stringify(entry.body));
+  f.refused(await f.http(root.child, 'POST', '/v1/boards', { title: '子代理的 board' }), 403, 'forbidden');
+  for (const [method, route, body] of [['GET', `/v1/boards/${board.body.id}`], ['GET', `/v1/boards/${board.body.id}/entries`],
+    ['GET', `/v1/boards/${board.body.id}/entries?ids=${entry.body.id}`], ['POST', `/v1/boards/${board.body.id}/entries`, { kind: 'evidence', body: '子代理', basedOnSeq: 1 }]]) {
+    f.refused(await f.http(root.child, method, route, body), 404, 'not_found');
+  }
+  const listed = await f.http(root.child, 'GET', '/v1/boards');
+  assert.equal(listed.status, 200, JSON.stringify(listed.body)); assert.deepEqual(listed.body.items, []);
+  assert.equal(f.daemon.store.get("SELECT COUNT(*) AS n FROM boards").n, 1);
+  assert.equal(f.daemon.store.get("SELECT head_seq FROM boards WHERE id=?", board.body.id).head_seq, 1);
+});

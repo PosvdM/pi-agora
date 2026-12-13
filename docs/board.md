@@ -72,10 +72,10 @@ type EntryKind =
 - 修改通过追加新条目并在 `supersedes` 里列出旧条目表达，旧条目永远保留。
 - 作者替代自己的条目：旧条目在“当前视图”中折叠到新条目下。
 - 替代别人的条目（如会议合并人用合并稿替代各方原方案）：允许，但旧条目在当前视图中仍然单独显示并标注“已被 be_xxx 合并”。替代不抹掉原观点的有效性，原作者可以继续引用或反对。
-- 同一条目被两条新条目分别替代时，当前视图显示为冲突，需要一条 `decision` 或新的合并条目解决。
+- 替代链分叉时，当前视图显示为冲突，需要一条 `decision` 或新的合并条目解决。从一条条目出发，沿 `supersedes` 反向传递找到的替代条目中，自身没有再被替代的称为末端；末端有两条以上就是冲突。B、C 分别替代 A，D 只替代 B 时，A 的末端是 C 和 D，仍是冲突；一条条目同时替代 C 和 D 后末端只剩它，冲突消失。
 - `basedOnSeq` 让读者看到作者依据的是哪个版本。界面上对 `basedOnSeq` 落后于其引用目标的条目标注“基于旧版本”。
 
-“当前视图”是根据条目计算出的投影，不单独存储，可以随时重算。读取接口给每条附上 `supersededBy`、`supersededByOther`、`conflict`、`basedOnOutdated`。`basedOnOutdated` 的判定：某个引用目标的 `seq` 大于本条的 `basedOnSeq`，或该目标的某个替代条目的 `seq` 落在 `basedOnSeq` 与本条 `seq` 之间（作者写这条时没有看到更新的版本）。`conflict` 只数本身没有再被替代的替代条目，合并条目替代了冲突双方后冲突消失。说明文字由 `boardEntryNotes()` 统一生成。
+“当前视图”是根据条目计算出的投影，不单独存储，可以随时重算。读取接口给每条附上 `supersededBy`（直接替代本条的条目）、`supersededByOther`、`conflict`、`conflictHeads`（冲突时的各个末端，否则为空）、`basedOnOutdated`。`basedOnOutdated` 的判定：某个引用目标的 `seq` 大于本条的 `basedOnSeq`，或该目标的某个替代条目的 `seq` 落在 `basedOnSeq` 与本条 `seq` 之间（作者写这条时没有看到更新的版本）。说明文字由 `boardEntryNotes()` 统一生成：冲突时列出末端，否则列出直接替代者；超过 10 条时只列前 10 条并写明总数。
 
 ## 可见性与密封草稿
 
@@ -140,12 +140,12 @@ type AgoraBoardParams =
 类型和 schema 在 `packages/protocol/src/board.ts`（`AgoraBoardParams`、`agoraBoardSchema`）。请求里没有密封参数：会议中条目是否写成密封草稿，由 daemon 按该条目所属的阶段判定。切片 3a 只给主会话注册这个工具；主会话没有绑定的 board，必须给 `boardId`。
 
 - 会话只绑定一个 board 时 `boardId` 可省略。
-- `read` 只返回公开条目，不推进投递位置（投递位置只由投递确认推进）。`afterSeq` 向后读，`beforeSeq` 向前读，都不给时读最新一页；结果按 `seq` 升序，文本由 `formatBoardEntries()` 排版，超过 24 000 字符的部分只列条目 id。
+- `read` 只返回公开条目，不推进投递位置（投递位置只由投递确认推进）。`afterSeq` 向后读，`beforeSeq` 向前读，都不给时读最新一页；结果按 `seq` 升序，文本由 `formatBoardEntries()` 排版，超过 24 000 字符的部分只列条目 id。第一条总是带正文，`get` 按 id 读单条时一定能读到正文。
 - `post` 用工具调用的 `toolCallId` 作 HTTP 幂等键，同一调用重试返回第一次的结果，不产生重复条目。
 - `basedOnSeq` 必填，由 Agent 填写它最后看到的序号。daemon 不校验它是否真实，只用于展示。会议中判断条目是否属于当前阶段用的是 daemon 自己记录的 `phaseEpoch`，不是 `basedOnSeq`。
 - **不提供阻塞等待（wait）**。需要等别人发言时，Agent 结束本轮，由 daemon 在有新条目时唤醒。
 
-召集人和用户在 CLI 或 pi-pane 里发条目时走同一个 HTTP 接口，作者是对应的 principal。以 user 为作者的条目是用户级操作，只能由 `host:cli`、`host:pane` 以用户身份写入（见 [security.md](security.md#用户级操作的执行)）。各角色的读写权限见 [security.md](security.md#board)。
+召集人和用户在 CLI 或 pi-pane 里发条目时走同一个 HTTP 接口，作者是对应的 principal。CLI 的 `agora board post` 必须用 `--based-on` 给出用户读过的最新序号：CLI 不知道用户读到了哪一条，用当前最新序号会把没读过的新版本记成依据，所以缺少时报错退出，提示里附上当前最新序号供参考。正文用 `--body` 或 `--body-file` 给出，`--body` 后的参数总是取作正文，以 `---` 开头也可以，也可写成 `--body=<正文>`。以 user 为作者的条目是用户级操作，只能由 `host:cli`、`host:pane` 以用户身份写入（见 [security.md](security.md#用户级操作的执行)）。各角色的读写权限见 [security.md](security.md#board)。
 
 会议中的条目还要通过阶段 fencing 检查（`phaseEpoch`、目标修订），旧阶段的晚到条目照常追加但标为过时，见 [meetings.md](meetings.md#阶段-fencing)。
 

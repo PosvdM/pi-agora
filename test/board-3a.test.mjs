@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { startDaemon } from '../packages/daemon/dist/index.js';
@@ -123,19 +123,52 @@ test('当前视图：自己替代折叠、他人替代标为合并、两条替�
   assert.equal(byId[o1.id].basedOnOutdated, true, '#3 引用的 #1 在 #2 已被替代，作者依据的是 #1');
   assert.equal(byId[o2.id].basedOnOutdated, false);
   assert.equal(byId[c1.id].conflict, true); assert.equal(byId[c1.id].supersededBy.length, 2);
-  assert.deepEqual(boardEntryNotes(byId[c1.id]), [`冲突：被 ${byId[c1.id].supersededBy.join('、')} 分别替代`]);
+  assert.deepEqual(byId[c1.id].conflictHeads, byId[c1.id].supersededBy);
+  assert.deepEqual(boardEntryNotes(byId[c1.id]), [`冲突：存在多个最新版本 ${byId[c1.id].supersededBy.join('、')}`]);
+  assert.deepEqual(byId[p1.id].conflictHeads, []);
   assert.deepEqual(boardEntryNotes(byId[p2.id]), [`已被 ${merged.body.id} 合并`]);
   assert.deepEqual(boardEntryNotes(byId[o1.id]), ['基于旧版本']);
   // 合并条目替代了冲突的两方之后，冲突消失。
   const resolved = await f.post(f.cli, board.id, entryPost('contract', '约定甲合并', 8, { supersedes: [ids[5], c3.id] }));
   assert.equal(resolved.status, 201, JSON.stringify(resolved.body));
   const after = (await f.main.request('GET', `/v1/boards/${board.id}/entries?ids=${c1.id}`)).items[0];
-  assert.equal(after.conflict, false); assert.equal(after.supersededBy.length, 2);
+  assert.equal(after.conflict, false); assert.equal(after.supersededBy.length, 2); assert.deepEqual(after.conflictHeads, []);
   const text = formatBoardEntries(board.id, page);
   assert.match(text, /#3 objection {2}主会话甲 {2}be_\S+ {2}基于 #1 {2}objects be_\S+ {2}〔基于旧版本〕\n对 v1 的反对/);
   const short = formatBoardEntries(board.id, page, 200);
   assert.match(short, /已省略；用 agora_board get 读取/);
   assert.ok(short.includes(ids[ids.length - 1]), '省略的条目列出 id');
+});
+
+test('当前视图：冲突按替代链末端判定，只推进一条分支时冲突仍在，在线与存档读取一致', async t => {
+  const f = await setup(t);
+  const board = (await f.http(f.main, 'POST', '/v1/boards', { title: '替代链' })).body;
+  const add = async body => { const r = await f.post(f.main, board.id, body); assert.equal(r.status, 201, JSON.stringify(r.body)); return r.body; };
+  const a = await add(entryPost('contract', '约定 A', 0));                            // #1
+  const b = await add(entryPost('contract', 'A 改成 B', 1, { supersedes: [a.id] }));   // #2
+  const c = await add(entryPost('contract', 'A 改成 C', 1, { supersedes: [a.id] }));   // #3
+  const d = await add(entryPost('contract', 'B 再改成 D', 3, { supersedes: [b.id] })); // #4：只推进 B 这一支
+  const read = async id => (await f.main.request('GET', `/v1/boards/${board.id}/entries?ids=${id}`)).items[0];
+  let entry = await read(a.id);
+  assert.equal(entry.conflict, true, 'A 的末端是 C 和 D，仍是冲突');
+  assert.deepEqual(entry.conflictHeads, [c.id, d.id]);
+  assert.deepEqual(entry.supersededBy, [b.id, c.id], 'supersededBy 仍只列直接替代者');
+  assert.deepEqual(boardEntryNotes(entry), [`冲突：存在多个最新版本 ${c.id}、${d.id}`]);
+  assert.equal((await read(b.id)).conflict, false, 'B 只有 D 一个末端');
+  const reader = await openArchive({ home: f.home, apiVersion: 1 });
+  try {
+    assert.deepEqual(await reader.listBoardEntries(board.id), await f.main.request('GET', `/v1/boards/${board.id}/entries`), '存档读取器与在线接口共用同一判定');
+  } finally { reader.close(); }
+  // 两条链再分别推进一步，末端仍是两条。
+  const e = await add(entryPost('contract', 'C 再改成 E', 4, { supersedes: [c.id] }));  // #5
+  entry = await read(a.id);
+  assert.deepEqual(entry.conflictHeads, [d.id, e.id]);
+  // 一条条目同时替代两个末端后只剩一个末端，冲突消失；菱形路径不重复计数。
+  const merged = await add(entryPost('contract', '合并 D 和 E', 5, { supersedes: [d.id, e.id] }));
+  entry = await read(a.id);
+  assert.equal(entry.conflict, false); assert.deepEqual(entry.conflictHeads, []);
+  assert.deepEqual(boardEntryNotes(entry), [`已被 ${b.id}、${c.id} 替代`]);
+  assert.equal((await read(merged.id)).conflict, false);
 });
 
 test('分页：最新一页、beforeSeq 向前、afterSeq 向后、kinds 过滤、ids；参数冲突返回 400', async t => {
@@ -192,6 +225,10 @@ test('权限：其他主会话看不到也写不了；host 读全部；host 发�
   assert.equal(missing.status, 404);
   assert.deepEqual(await f.audit(board.id), [['agora.board.post', 'host:pane', 'applied', null], ['agora.board.post', 'host:cli', 'rejected', 'invalid_params']]);
   assert.deepEqual(await f.audit('bd_missing'), [['agora.board.post', 'host:cli', 'rejected', 'not_found']]);
+  // docs/security.md 与实现一致：host 发条目成功返回 201，动作名在用户级操作的动作名列表里。
+  const security = await readFile(new URL('../docs/security.md', import.meta.url), 'utf8');
+  assert.match(security, /返回原操作的结果（spawn 和 board 发条目为 `201`，其他为 `200`）/);
+  assert.match(security.match(/^用户级操作的动作名：.*$/m)?.[0] ?? '', /`agora\.board\.post`/);
 
   // host 新建的 board 属于用户；主会话不是成员。
   const userBoard = await f.http(f.cli, 'POST', '/v1/boards', { title: '用户的 board' });
@@ -263,7 +300,33 @@ test('agora_board 工具：主会话注册，create/post/read/get 走真实 daem
   assert.deepEqual(latest.details.items.map(item => item.seq), [1, 2]);
   const got = await run('call-get', { action: 'get', boardId, ids: [posted.details.id] });
   assert.deepEqual(got.details.items.map(item => item.id), [posted.details.id]);
+  // 被大量条目替代时，按 id 取单条仍带正文：说明里的替代者 id 只列前几条并写明总数。
+  const long = await run('call-post-long', { action: 'post', boardId, kind: 'proposal', body: 'x'.repeat(16 * 1024), basedOnSeq: 2 });
+  for (let i = 0; i < 230; i++) {
+    const replaced = await f.post(f.cli, boardId, entryPost('proposal', `替代稿 ${i}`, 3, { supersedes: [long.details.id] }));
+    assert.equal(replaced.status, 201, JSON.stringify(replaced.body));
+  }
+  const single = await run('call-get-long', { action: 'get', boardId, ids: [long.details.id] });
+  assert.equal(single.details.items[0].supersededBy.length, 230);
+  assert.ok(single.content[0].text.includes('x'.repeat(16 * 1024)), '正文没有被省略');
+  assert.doesNotMatch(single.content[0].text, /已省略/);
+  assert.match(single.content[0].text, /冲突：存在多个最新版本 (be_\S+、){9}be_\S+ 等 230 条/);
   await assert.rejects(run('call-bad', { action: 'read' }), /boardId/);
   await assert.rejects(run('call-sealed', { action: 'post', boardId, kind: 'proposal', body: '密封', basedOnSeq: 2, sealed: true }), /invalid_params/);
-  assert.equal((await f.cli.request('GET', `/v1/boards/${boardId}`)).headSeq, 2);
+  assert.equal((await f.cli.request('GET', `/v1/boards/${boardId}`)).headSeq, 233);
+});
+
+test('agora_board 工具：受管子会话（协作会话）不注册', () => {
+  const registered = [];
+  const saved = { url: process.env.AGORA_URL, ticket: process.env.AGORA_LAUNCH_TICKET };
+  delete process.env.AGORA_URL; process.env.AGORA_LAUNCH_TICKET = 'ticket-for-registration-only';
+  try {
+    agoraExtension({ on() {}, registerTool: tool => registered.push(tool.name), appendEntry() {}, sendMessage() {},
+      getActiveTools: () => [], getAllTools: () => [], getThinkingLevel: () => 'off' });
+  } finally {
+    if (saved.url === undefined) delete process.env.AGORA_URL; else process.env.AGORA_URL = saved.url;
+    if (saved.ticket === undefined) delete process.env.AGORA_LAUNCH_TICKET; else process.env.AGORA_LAUNCH_TICKET = saved.ticket;
+  }
+  assert.ok(registered.includes('agora_task'), '确认按受管子会话注册');
+  assert.ok(!registered.includes('agora_board'), JSON.stringify(registered));
 });
