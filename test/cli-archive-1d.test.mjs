@@ -374,7 +374,7 @@ for (const version of [4, 5]) test(`离线删除真实 v${version} 旧库不依�
     assert.deepEqual(f.db.prepare("PRAGMA table_info(agora_sessions)").all().map(row => row.name), columns);
   } finally { await f.cleanup(); }
 });
-for (const version of [6, 7, 8]) test(`离线删除真实迁移的 v${version} 库，写入归档诊断字段，不迁移数据库`, async () => {
+for (const version of [6, 7, 8, 9]) test(`离线删除真实迁移的 v${version} 库，写入归档诊断字段，不迁移数据库`, async () => {
   const f = await maintenanceFixture(version, true);
   try {
     await releasedWriter(f.file);

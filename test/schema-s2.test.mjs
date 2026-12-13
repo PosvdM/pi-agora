@@ -39,9 +39,15 @@ function snapshot(db) {
 // v8 删除设备与待确认表及其设置项；迁移前后比较时去掉这些已删除的数据，其余数据应原样保留。
 const removedTables = ['devices', 'pending_confirmations'];
 const removedSettings = ['userConfirmation', 'everPaired', 'reTofuArmed', 'devicesFingerprint', 'devicesObservedFingerprint'];
+// v9 只新增 board 相关的空表；比较旧数据时确认它们为空后去掉。
+const addedTables = ['boards', 'board_members', 'board_entries', 'board_links', 'board_drafts'];
 function retained(snap) {
   const copy = { ...snap };
   for (const table of removedTables) delete copy[table];
+  for (const table of addedTables) {
+    if (table in copy) assert.deepEqual(copy[table], [], table);
+    delete copy[table];
+  }
   if (copy.settings) copy.settings = copy.settings.filter(row => !removedSettings.includes(row.key));
   // v8 删除审计列时重建 security_audit，空表在 sqlite_sequence 中留下 seq=0 的记录。
   if (copy.sqlite_sequence) copy.sqlite_sequence = copy.sqlite_sequence.filter(row => row.seq !== 0);
@@ -60,14 +66,16 @@ function assertIndex(db) {
     ['object_type', 'object_id', 'seq']);
 }
 
-test('v7 只追加 changes 三列索引，v6 保持在 v5 之后，v8 删除设备和待确认表', () => {
-  assert.equal(SCHEMA_VERSION, 8);
-  assert.equal(schemaMigrations.length, 8);
+test('v7 只追加 changes 三列索引，v6 保持在 v5 之后，v8 删除设备和待确认表，v9 只新增 board 表', () => {
+  assert.equal(SCHEMA_VERSION, 9);
+  assert.equal(schemaMigrations.length, 9);
   assert.match(schemaMigrations[4], /CREATE TABLE pending_confirmations/);
   assert.match(schemaMigrations[5], /CREATE TABLE archive_observed_messages/);
   assert.equal(schemaMigrations[6].trim(),
     'CREATE INDEX IF NOT EXISTS changes_object ON changes(object_type,object_id,seq);');
   for (const pattern of [/DROP TABLE pending_confirmations/, /DROP TABLE devices/, /RENAME COLUMN confirmed_by TO granted_as/, /RENAME COLUMN answer_proof TO answered_via/]) assert.match(schemaMigrations[7], pattern);
+  for (const table of addedTables) assert.match(schemaMigrations[8], new RegExp(`CREATE TABLE ${table} \\(`));
+  assert.doesNotMatch(schemaMigrations[8], /DROP|ALTER/);
 });
 
 for (const existingIndex of [false, true]) {

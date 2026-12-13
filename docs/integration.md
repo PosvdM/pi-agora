@@ -196,7 +196,7 @@ cleanup 在有未提交改动且未指定 `discard` 时返回 `409 worktree_dirt
 | | `POST /v1/requests/:id/answer`、`/escalate`、`/cancel` | 答复、逐级转交、取消；保留原 requestId，答案回原提问者 | 直接接收方、未转给用户前的提问者取消、host（以用户身份） |
 | board | `GET /v1/boards?limit=&cursor=` | board 列表 | `host:*` 全部；Agent 只列自己是成员的 |
 | | `GET /v1/boards/:id`、`GET /v1/boards/:id/entries?afterSeq=\|beforeSeq=&kinds=&limit=`、`?ids=` | 元数据、公开条目（按 `seq` 升序，带当前视图字段） | 成员、`host:*`；无权访问返回 404 |
-| | `POST /v1/boards/:id/entries` | 发条目（`sealed` 仅会议密封阶段） | 成员、召集人、`host:*`（作者为 user，用户级） |
+| | `POST /v1/boards/:id/entries` | 发条目；请求体不带密封参数，会议密封阶段的条目由 daemon 写成草稿 | 成员、召集人、`host:*`（作者为 user，用户级） |
 | | `POST /v1/boards` | 新建独立 board（非会议） | 主会话扩展、`host:*` |
 | 会议 | `POST /v1/meetings` | 召集；名额不足时返回 `queued` 和排队信息 | 主会话扩展、CLI、pane 插件 |
 | | `GET /v1/meetings/:id` | 状态、阶段、修订、认可、用量、排队位置 | 召集人、`host:*` |
