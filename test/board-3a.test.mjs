@@ -171,6 +171,97 @@ test('当前视图：冲突按替代链末端判定，只推进一条分支时�
   assert.equal((await read(merged.id)).conflict, false);
 });
 
+// 直接写库造大量条目：按 seq 插入条目和替代引用，并更新 head_seq。targetsOf(seq) 返回要替代的较早 seq。
+function seedEntries(store, boardId, count, targetsOf) {
+  const at = new Date().toISOString(), ids = [];
+  store.transaction(() => {
+    const entry = store.db.prepare("INSERT INTO board_entries(id,board_id,seq,kind,author_id,author_label,body,supersedes,based_on_seq,hash,created_at) VALUES(?,?,?,'contract','user','用户',?,?,?,'h',?)");
+    const link = store.db.prepare("INSERT INTO board_links(board_id,from_entry,to_entry,rel) VALUES(?,?,?,'supersedes')");
+    for (let seq = 1; seq <= count; seq++) {
+      const id = `be_seed${String(seq).padStart(6, '0')}`, targets = targetsOf(seq).map(n => ids[n - 1]);
+      entry.run(id, boardId, seq, `第 ${seq} 版`, JSON.stringify(targets), seq - 1, at);
+      for (const target of targets) link.run(boardId, id, target);
+      ids.push(id);
+    }
+    store.db.prepare('UPDATE boards SET head_seq=? WHERE id=?').run(count, boardId);
+  });
+  return ids;
+}
+
+test('当前视图：20,000 条顺次替代时读最早一页，末端计算不随页内起点数重复遍历长链', async t => {
+  const f = await setup(t);
+  const board = (await f.http(f.main, 'POST', '/v1/boards', { title: '长替代链' })).body;
+  const count = 20_000;
+  const ids = seedEntries(f.daemon.store, board.id, count, seq => seq > 1 ? [seq - 1] : []);
+  // 预热一次连接和语句缓存，只计读最早一页（200 个起点共享同一条长链）的用时。
+  await f.main.request('GET', `/v1/boards/${board.id}/entries?limit=1`);
+  const started = performance.now();
+  const page = await f.main.request('GET', `/v1/boards/${board.id}/entries?afterSeq=0&limit=200`);
+  const elapsed = performance.now() - started;
+  assert.equal(page.items.length, 200); assert.equal(page.hasMoreAfter, true);
+  assert.ok(elapsed < 1000, `读最早一页用时 ${Math.round(elapsed)} ms，上限 1000 ms`);
+  for (const [i, item] of page.items.entries()) {
+    assert.deepEqual(item.supersededBy, [ids[i + 1]]);
+    assert.equal(item.conflict, false); assert.deepEqual(item.conflictHeads, []);
+  }
+  // 存档读取器共用同一实现，离线读同样受上限约束。
+  const reader = await openArchive({ home: f.home, apiVersion: 1 });
+  try {
+    const offlineStarted = performance.now();
+    const offline = await reader.listBoardEntries(board.id, { afterSeq: 0, limit: 200 });
+    const offlineElapsed = performance.now() - offlineStarted;
+    assert.deepEqual(offline, page);
+    assert.ok(offlineElapsed < 1000, `离线读最早一页用时 ${Math.round(offlineElapsed)} ms，上限 1000 ms`);
+  } finally { reader.close(); }
+});
+
+test('当前视图：随机分叉与合并的替代图，末端与逐条深度遍历的结果一致', async t => {
+  const f = await setup(t);
+  const board = (await f.http(f.main, 'POST', '/v1/boards', { title: '分叉替代图' })).body;
+  // 固定种子的线性同余生成器，结果可复现。
+  let state = 20261213;
+  const random = () => (state = (state * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const count = 600, edges = new Map();
+  const ids = seedEntries(f.daemon.store, board.id, count, seq => {
+    if (seq === 1 || random() < 0.3) return [];
+    const targets = new Set();
+    const width = random() < 0.2 ? 2 + Math.floor(random() * 2) : 1;
+    // 多半替代最近的条目，形成长链；少数替代较早的条目，形成分叉。
+    for (let i = 0; i < width; i++) targets.add(random() < 0.7 ? Math.max(1, seq - 1 - Math.floor(random() * 3)) : 1 + Math.floor(random() * (seq - 1)));
+    for (const target of targets) edges.set(target, [...edges.get(target) ?? [], seq]);
+    return [...targets];
+  });
+  const headsOf = seq => {
+    const found = new Set(), seen = new Set(), stack = [...edges.get(seq) ?? []];
+    while (stack.length) {
+      const next = stack.pop();
+      if (seen.has(next)) continue;
+      seen.add(next);
+      if (edges.has(next)) stack.push(...edges.get(next)); else found.add(next);
+    }
+    return [...found].sort((a, b) => a - b).map(n => ids[n - 1]);
+  };
+  let conflicts = 0;
+  for (let after = 0; after < count; after += 200) {
+    const page = await f.main.request('GET', `/v1/boards/${board.id}/entries?afterSeq=${after}&limit=200`);
+    for (const item of page.items) {
+      const heads = headsOf(item.seq);
+      assert.deepEqual(item.conflictHeads, heads.length > 1 ? heads : [], `#${item.seq}`);
+      assert.equal(item.conflict, heads.length > 1, `#${item.seq}`);
+      if (item.conflict) conflicts++;
+    }
+  }
+  assert.ok(conflicts > 0, '生成的替代图里有冲突');
+  // 按 id 零散读取（起点不连续、彼此在同一链上）结果不变。
+  const sample = [1, 2, 50, 51, 300, 599].map(n => ids[n - 1]);
+  const scattered = await f.main.request('GET', `/v1/boards/${board.id}/entries?${sample.map(id => `ids=${id}`).join('&')}`);
+  assert.equal(scattered.items.length, sample.length);
+  for (const item of scattered.items) {
+    const heads = headsOf(item.seq);
+    assert.deepEqual(item.conflictHeads, heads.length > 1 ? heads : [], `ids #${item.seq}`);
+  }
+});
+
 test('分页：最新一页、beforeSeq 向前、afterSeq 向后、kinds 过滤、ids；参数冲突返回 400', async t => {
   const f = await setup(t);
   const board = (await f.http(f.main, 'POST', '/v1/boards', { title: '分页' })).body;

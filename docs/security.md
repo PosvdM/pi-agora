@@ -257,7 +257,7 @@ daemon 在 `security_alerts` 表里保存安全警告。唯一的警告是 `budg
 
 - 警告有 `alertId` 和 `revision`。再次放宽时 `revision` 加 1，内容更新，已有的知悉被清除。
 - 警告产生和更新都写审计（`action: "security.state_alert"`，附检测到的差异）。
-- pane 插件以持久横幅显示，见 [integration.md](integration.md#安全状态横幅)；`agora status` 的 `security.alerts` 列出未知悉的警告（含 `alertId` 和 `revision`），CLI 执行 `answer`、`task`、`config`、`takeover`、`alert` 命令后也在标准错误里列出。
+- pane 插件以持久横幅显示，见 [integration.md](integration.md#安全状态横幅)；`agora status` 的 `security.alerts` 列出未知悉的警告（含 `alertId` 和 `revision`），CLI 执行 `answer`、`task`、`config`、`takeover`、`alert`、`board post` 命令时，先在标准输出写操作结果，再查询并在标准错误里列出警告；查询失败或超过 5 秒只在标准错误提示，退出码仍为 0，避免已生效的操作被当成失败重试。
 
 **确认知悉**是用户级操作：`host:cli`（`agora alert ack <警告 ID> --revision <版本>`）或 `host:pane`（横幅上的“我已知悉”）调用 `POST /v1/security/alerts/:alertId/acknowledge`，带用户看到的 `revision`。daemon 在同一个事务里校验警告仍未知悉、`revision` 未变，记录知悉的时间和发起方，写审计并产生变更事件。警告已知悉或 `revision` 已变时返回 `409 conflict`，旧的知悉不能清掉新的警告。pane 插件收到警告状态变为已知悉的变更后清除横幅。
 

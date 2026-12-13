@@ -29,7 +29,10 @@ export const HELP = `agora：pi 协作引擎
   agora board show <board ID> [--before <序号> | --after <序号>] [--limit <数量>] [--json] [--home <目录>]
   agora board post <board ID> --kind <类型> (--body <正文> | --body-file <文件>) --based-on <序号> [--refs <JSON 数组>] [--supersedes <JSON 数组>] [--home <目录>]
 
-board post 的 --based-on 填你读过的最新条目序号。--body 和 --title 的下一个参数总是取作值，以 -- 开头也可以；带值的选项都可写成 --名称=<值>。
+board post 的 --based-on 填你读过的最新条目序号。
+带值的选项可写成 --名称 <值> 或 --名称=<值>，值不能为空。空格分隔的写法不接受以 -- 开头的值；
+以 -- 开头的值（如以 --- 开头的正文）请写成 --body=<正文>，或把正文写进文件用 --body-file。
+操作完成后先输出结果，再查询安全警告；警告和查询失败的提示写到 stderr，不影响退出码。
 查询和任务控制不自动启动 daemon。归档查询仅在健康连接不可达时读取离线存档。
 CLI 以用户身份执行答复提问、超过封顶的增额、接管、修改设置、删除存档和发 board 条目等操作，直接生效并写审计。
 任何能运行 agora 命令或读到 host.key 的进程都能以用户身份操作。
@@ -40,8 +43,8 @@ export interface CliIo { out(text: string): void; error(text: string): void }
 const FLAG_OPTIONS = ["--force", "--help", "--discard", "--tree", "--offline", "--json"];
 const VALUE_OPTIONS = ["--home", "--timeout", "--limit", "--cursor", "--before", "--after", "--answers", "--revision", "--mode", "--max-tokens",
   "--title", "--kind", "--body", "--body-file", "--refs", "--supersedes", "--based-on"];
-// 自由文本的选项：下一个参数总是取作值。Markdown 正文可能以 --- 分隔线或 YAML front matter 开头。
-const TEXT_OPTIONS = ["--title", "--body"];
+// 从安全警告查询开始最多等待的时间。查询在输出操作结果之后进行，超时只在 stderr 提示。
+const ALERT_QUERY_TIMEOUT_MS = 5_000;
 
 function parseArgs(argv: string[]): { words: string[]; options: Map<string, string | true> } {
   const words: string[] = [], options = new Map<string, string | true>();
@@ -50,16 +53,20 @@ function parseArgs(argv: string[]): { words: string[]; options: Map<string, stri
     if (!arg.startsWith("--")) { words.push(arg); continue; }
     const equals = arg.indexOf("=");
     if (equals > 0) {
-      // --name=value 的写法：值原样保留，可以为任意文字。
-      const name = arg.slice(0, equals);
+      // --name=value 的写法：值原样保留，可以以 -- 开头（如以 --- 开头的 Markdown 正文），但不能为空。
+      // 脚本里变量为空时会写出 --home= 或 --based-on=，空值直接报错，不能解析成当前目录或 0。
+      const name = arg.slice(0, equals), value = arg.slice(equals + 1);
       if (!VALUE_OPTIONS.includes(name)) throw new Error(`未知选项：${name}`);
-      options.set(name, arg.slice(equals + 1));
+      if (!value) throw new Error(`选项 ${name} 的值不能为空`);
+      options.set(name, value);
       continue;
     }
     if (FLAG_OPTIONS.includes(arg)) { options.set(arg, true); continue; }
     if (!VALUE_OPTIONS.includes(arg)) throw new Error(`未知选项：${arg}`);
+    // 空格分隔的写法：下一个参数以 -- 开头时按缺少参数拒绝，避免变量为空被 shell 省略后，把后面的选项当成值。
     const value = argv[++i];
-    if (value === undefined || !TEXT_OPTIONS.includes(arg) && (!value || value.startsWith("--"))) throw new Error(`选项 ${arg} 缺少参数`);
+    if (value === undefined || value.startsWith("--")) throw new Error(`选项 ${arg} 缺少参数`);
+    if (!value) throw new Error(`选项 ${arg} 的值不能为空`);
     options.set(arg, value);
   }
   return { words, options };
@@ -174,16 +181,17 @@ export async function runCli(argv: string[], io: CliIo = { out: console.log, err
       const timeoutMs = numberOption(options, "--timeout", 600, 1, 2_147_000) * 1000;
       result = await client.request("POST", "/v1/admin/shutdown", { force: options.has("--force"), timeoutMs }, { idempotencyKey: randomUUID(), timeoutMs: timeoutMs + 30_000 });
     }
+    // 先输出操作结果：操作已经生效，脚本在警告查询卡住时中止 CLI，也已拿到结果，不会因此重试再执行一次。
+    io.out(JSON.stringify(result, null, 2));
     if (["answer", "task", "config", "takeover", "alert"].includes(command!) || command === "board" && operand === "post") {
-      // 操作已经完成；查询安全警告失败只提示，不能把已生效的操作报告成失败，否则用户重试会再执行一次。
+      // 查询安全警告失败或超时只在 stderr 提示，退出码仍为 0。
       try {
-        const state = await client.request<{ alerts?: unknown[] }>("GET", "/v1/security/state");
+        const state = await client.request<{ alerts?: unknown[] }>("GET", "/v1/security/state", undefined, { timeoutMs: ALERT_QUERY_TIMEOUT_MS });
         if (state.alerts?.length) io.error(`安全警告：${JSON.stringify(state.alerts)}`);
       } catch (error) {
         io.error(`操作已完成，但查询安全警告失败：${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    io.out(JSON.stringify(result, null, 2));
     return 0;
   } catch (error) {
     io.error(error instanceof Error ? error.message : String(error));

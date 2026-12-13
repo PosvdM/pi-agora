@@ -114,9 +114,9 @@ node packages/cli/dist/main.js alert ack <警告 ID> --revision <版本> --home 
 node packages/cli/dist/main.js shutdown --timeout 600 --home <目录>
 ```
 
-只有 daemon start 自动启动 daemon。存档查询仅在没有发现记录或健康连接传输不可达时降级，不因身份、权限、协议或业务错误读取本地库。`tail` 在 `resync` 后重新取快照，凭证到期前按最后 cursor 续期重订阅；确认退出且流排空后退出，不明 cleanup 保持 `stopping`。离线只显示快照。CLI 输出 JSON，命令错误返回非零；校验结论以结果 `state` 为准，离线校验不写数据库。无 ID 的 `verify-archive` 自动跟随分页；在线端点接受 `limit` / `cursor`，默认及上限为 200，返回 `nextCursor`。
+只有 daemon start 自动启动 daemon。存档查询仅在没有发现记录或健康连接传输不可达时降级，不因身份、权限、协议或业务错误读取本地库。`tail` 在 `resync` 后重新取快照，凭证到期前按最后 cursor 续期重订阅；确认退出且流排空后退出，不明 cleanup 保持 `stopping`。离线只显示快照。CLI 输出 JSON，命令错误返回非零。带值的选项写成 `--名称 <值>` 或 `--名称=<值>`，值不能为空，空值在连接 daemon 前报错，不会把空的 `--home` 解析成当前目录。空格分隔的写法不接受以 `--` 开头的值，按缺少参数报错，避免变量为空被 shell 省略后把后面的选项当成值；以 `--` 开头的值只能写成 `--名称=<值>`。校验结论以结果 `state` 为准，离线校验不写数据库。无 ID 的 `verify-archive` 自动跟随分页；在线端点接受 `limit` / `cursor`，默认及上限为 200，返回 `nextCursor`。
 
-用户级命令（`answer`、`task recover|limits|takeover`、`takeover`、`config set`、`alert ack`、`archive delete`）以用户身份直接执行，输出原操作的结果。`archive delete` 默认只连接已运行的 daemon；显式 `--offline` 才进入维护，在线连接、鉴权或业务错误不会自动离线删除。原生 PowerShell 中 JSON 参数按当前 shell 的引号规则传入；机器可直接使用 HTTP API，避免 shell 转义。
+用户级命令（`answer`、`task recover|limits|takeover`、`takeover`、`config set`、`alert ack`、`archive delete`、`board post`）以用户身份直接执行，输出原操作的结果。`archive delete` 默认只连接已运行的 daemon；显式 `--offline` 才进入维护，在线连接、鉴权或业务错误不会自动离线删除。原生 PowerShell 中 JSON 参数按当前 shell 的引号规则传入；机器可直接使用 HTTP API，避免 shell 转义。
 
 
 shutdown 默认排空，超时后保留 daemon；force 中断并清理运行。停止固定先 clear_queue，再 abort 和 hostkit 清理；无法确认时保锁和诊断，不自动 assumeNoWriter。成功的重复 stop 不改已有终态结果、业务 revision 和更新时间。
@@ -173,7 +173,7 @@ shutdown 默认排空，超时后保留 daemon；force 中断并清理运行。�
 | `test/agent-refusals.test.mjs` | 真实 daemon / HTTP：[security.md](security.md#agent-的拒绝码)“Agent 的拒绝码”表中每个入口 × 拒绝码在其条件成立时返回该码，以及表中写明的审计；含已被接管的资源带旧版本时先返回 `task_taken_over`；主会话租约被用户清空后带幂等键的拒绝不写审计；同键重试在用户接管后返回第一次的结果、记录清理后重新检查、未结束时得到 `202`；操作执行期间释放租约，原请求仍得到结果，重新认领后同键重试得到保存的结果 |
 | `test/security-http-1c.test.mjs` | 真实 daemon / HTTP / CLI：host 以用户身份答复、取消、接管和修改设置并写审计，主 Agent 与子代理的 token 和伪造身份字段不能做用户级操作，已删除的端点返回 404，幂等与 revision 冲突 |
 | `test/legacy-db-upgrade.test.mjs` | 用 `ccdc301` 的 daemon 生成的 v7 数据库（`test/fixtures/legacy-db/`，生成脚本同目录）升级到当前版本：启动正常，board 表已建，遗留待确认结束并写审计、不执行，等待确认的幂等操作重放得 409，再次启动不重复迁移 |
-| `test/board-3a.test.mjs`、`cli-board-3a.test.mjs` | 真实 daemon / HTTP：seq 连续、hash 规范、条目只追加、变更流；引用、替代与类型校验，上限与未开放字段；当前视图（替代、合并、按替代链末端判定的冲突、基于旧版本）；`beforeSeq`/`afterSeq`/`kinds`/`ids` 分页；无权访问返回 404、host 以用户身份发帖并写审计；存档读取器与在线接口结果一致且不返回草稿；主会话 `agora_board` 工具走真实 daemon、toolCallId 作幂等键，替代者很多时按 id 读单条仍带正文，受管子会话不注册；CLI `board` 命令，`--based-on` 必填，以 `---` 开头的正文，发帖后查询安全警告失败仍按成功输出 |
+| `test/board-3a.test.mjs`、`cli-board-3a.test.mjs` | 真实 daemon / HTTP：seq 连续、hash 规范、条目只追加、变更流；引用、替代与类型校验，上限与未开放字段；当前视图（替代、合并、按替代链末端判定的冲突、基于旧版本）；`beforeSeq`/`afterSeq`/`kinds`/`ids` 分页；无权访问返回 404、host 以用户身份发帖并写审计；存档读取器与在线接口结果一致且不返回草稿；主会话 `agora_board` 工具走真实 daemon、toolCallId 作幂等键，替代者很多时按 id 读单条仍带正文，受管子会话不注册；CLI `board` 命令，`--based-on` 必填；选项值规则（`--名称=<值>` 接受以 `--` 开头的值，空格分隔的写法拒绝，空值一律报错，`--title` 不吞掉后面的 `--home=`）；先输出操作结果再查询安全警告，查询失败仍按成功输出；20,000 条顺次替代时读最早一页的耗时上限，随机分叉替代图的末端与逐条遍历一致 |
 | `test/task-security-1c.test.mjs` | main / child / host 资源矩阵、提问 ACL 与答复来源、可达召集人显式接管、host 超封顶授予与 Agent 封顶拒绝、接管边界 / 排队复核 / task_busy / outbox 回滚与重投、祖先替换保留接管；共享日授予与增额差额、settings 优先级和计数口径、整子树预算暂停与尾量去重、同代逐次暂停事件及分别确认、回滚立即重试、单名额与回收后的上级唤醒、quota 自动恢复门禁、逐项显式恢复及重启账本 |
 | `test/task-1b.test.mjs` | generation、幂等 steer / answer、送达追踪、中断旧代结果与用量、D14 七项规则、失败与额度通知唤醒、静默投递、直接停止孙任务、恢复后的提问路由及迁移提问的 revision 递增、父提交 worktree、回收、看门狗、配置及 v2 旧库至当前版本迁移 |
 | `test/task-d15.test.mjs`、`driver-d15.test.mjs`、`d15-e2e.test.mjs` | 子代理标记、skill 白名单与只读授权、同项目双主会话的提问路由、任务 / 代 / 树用量及 stop / interrupt 收尾记账、静默终态唤醒与未知重置时间提示的持久化恢复、相同重置时间下同代多次暂停通知、额度暂停与通知 / 自动恢复、v3 旧库备份和迁移回滚；真实 pi 的本地 429 与 skill 加载 |

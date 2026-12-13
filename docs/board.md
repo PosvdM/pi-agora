@@ -75,7 +75,7 @@ type EntryKind =
 - 替代链分叉时，当前视图显示为冲突，需要一条 `decision` 或新的合并条目解决。从一条条目出发，沿 `supersedes` 反向传递找到的替代条目中，自身没有再被替代的称为末端；末端有两条以上就是冲突。B、C 分别替代 A，D 只替代 B 时，A 的末端是 C 和 D，仍是冲突；一条条目同时替代 C 和 D 后末端只剩它，冲突消失。
 - `basedOnSeq` 让读者看到作者依据的是哪个版本。界面上对 `basedOnSeq` 落后于其引用目标的条目标注“基于旧版本”。
 
-“当前视图”是根据条目计算出的投影，不单独存储，可以随时重算。读取接口给每条附上 `supersededBy`（直接替代本条的条目）、`supersededByOther`、`conflict`、`conflictHeads`（冲突时的各个末端，否则为空）、`basedOnOutdated`。`basedOnOutdated` 的判定：某个引用目标的 `seq` 大于本条的 `basedOnSeq`，或该目标的某个替代条目的 `seq` 落在 `basedOnSeq` 与本条 `seq` 之间（作者写这条时没有看到更新的版本）。说明文字由 `boardEntryNotes()` 统一生成：冲突时列出末端，否则列出直接替代者；超过 10 条时只列前 10 条并写明总数。
+“当前视图”是根据条目计算出的投影，不单独存储，可以随时重算。读取接口给每条附上 `supersededBy`（直接替代本条的条目）、`supersededByOther`、`conflict`、`conflictHeads`（冲突时的各个末端，否则为空）、`basedOnOutdated`。`basedOnOutdated` 的判定：某个引用目标的 `seq` 大于本条的 `basedOnSeq`，或该目标的某个替代条目的 `seq` 落在 `basedOnSeq` 与本条 `seq` 之间（作者写这条时没有看到更新的版本）。说明文字由 `boardEntryNotes()` 统一生成：冲突时列出末端，否则列出直接替代者；超过 10 条时只列前 10 条并写明总数。末端由 `packages/archive/src/board.ts` 的 `chainHeads()` 计算：一条递归查询按条目 id 去重，取出本页条目之后的全部替代链段，再在内存里按 `seq` 从大到小记忆化合并末端。开销与涉及的链段长度成线性，与页内条目数无关；一页的条目共享同一条长链时不会重复遍历。查询在 daemon 里同步执行，期间不处理其他请求，修改时要保持这个性质。
 
 ## 可见性与密封草稿
 
@@ -145,7 +145,7 @@ type AgoraBoardParams =
 - `basedOnSeq` 必填，由 Agent 填写它最后看到的序号。daemon 不校验它是否真实，只用于展示。会议中判断条目是否属于当前阶段用的是 daemon 自己记录的 `phaseEpoch`，不是 `basedOnSeq`。
 - **不提供阻塞等待（wait）**。需要等别人发言时，Agent 结束本轮，由 daemon 在有新条目时唤醒。
 
-召集人和用户在 CLI 或 pi-pane 里发条目时走同一个 HTTP 接口，作者是对应的 principal。CLI 的 `agora board post` 必须用 `--based-on` 给出用户读过的最新序号：CLI 不知道用户读到了哪一条，用当前最新序号会把没读过的新版本记成依据，所以缺少时报错退出，提示里附上当前最新序号供参考。正文用 `--body` 或 `--body-file` 给出，`--body` 后的参数总是取作正文，以 `---` 开头也可以，也可写成 `--body=<正文>`。以 user 为作者的条目是用户级操作，只能由 `host:cli`、`host:pane` 以用户身份写入（见 [security.md](security.md#用户级操作的执行)）。各角色的读写权限见 [security.md](security.md#board)。
+召集人和用户在 CLI 或 pi-pane 里发条目时走同一个 HTTP 接口，作者是对应的 principal。CLI 的 `agora board post` 必须用 `--based-on` 给出用户读过的最新序号：CLI 不知道用户读到了哪一条，用当前最新序号会把没读过的新版本记成依据，所以缺少时报错退出，提示里附上当前最新序号供参考。正文用 `--body` 或 `--body-file` 给出。`--body <正文>` 不接受以 `--` 开头的正文，以 `---` 分隔线或 YAML front matter 开头的正文要写成 `--body=<正文>` 或放进文件用 `--body-file`；正文和其他选项值都不能为空（选项写法见 [development.md](development.md)）。以 user 为作者的条目是用户级操作，只能由 `host:cli`、`host:pane` 以用户身份写入（见 [security.md](security.md#用户级操作的执行)）。各角色的读写权限见 [security.md](security.md#board)。
 
 会议中的条目还要通过阶段 fencing 检查（`phaseEpoch`、目标修订），旧阶段的晚到条目照常追加但标为过时，见 [meetings.md](meetings.md#阶段-fencing)。
 
